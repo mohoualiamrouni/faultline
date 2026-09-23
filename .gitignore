@@ -1,0 +1,29 @@
+# secrets
+.env
+.env.local
+
+# data and artifacts
+data/
+evals/runs/
+mlruns/
+wandb/
+
+# python
+__pycache__/
+*.py[cod]
+.venv/
+.mypy_cache/
+.ruff_cache/
+.pytest_cache/
+.coverage
+htmlcov/
+
+# node
+node_modules/
+ui/dist/
+
+# claude code personal settings
+.claude/settings.local.json
+
+# os
+.DS_Store
