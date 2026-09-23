@@ -16,6 +16,8 @@ injected on purpose, so the true root cause is known.
 - `docs/adr/`: decisions already made. Never silently reverse one; propose a new ADR instead.
 - `docs/ENVIRONMENT.md`: the machine this is built on (ARM64, WSL 2, 11 GB VM, tight disk) and the
   image pinning and packaging traps that follow from it. Read it before choosing images or ML deps.
+- `docs/REFERENCES.md`: verified prior work, numbered. Cite a number when a design choice, a metric or
+  a threshold comes from the literature, instead of asserting it.
 
 ## Architecture in one paragraph
 Alertmanager webhook -> ingest and correlation -> job queue -> LangGraph orchestrator (Triage -> Hypothesize
