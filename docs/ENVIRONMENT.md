@@ -33,6 +33,21 @@ torch CPU virtual environment and the case snapshots. The distro disk (`ext4.vhd
 `C:` and does not shrink by itself unless the distro is converted with `wsl --manage Ubuntu --set-sparse true`.
 Budget disk before any `docker pull`, and prune images after each campaign.
 
+### Measured image footprint (2026-09-23)
+
+Read from the registry manifests of the pinned versions, without pulling anything: the 28 images of the
+demo compose files plus Postgres, pgvector, Redis, Phoenix, Prometheus, Grafana and Alertmanager come to
+**4.93 GB of compressed layers**, so roughly **11 GB on disk** after extraction. All 34 resolve to a
+`linux/arm64` manifest. The largest are `demo:*-opensearch` 863 MB, `demo:*-load-generator` 584 MB,
+grafana 439 MB, phoenix 351 MB and `demo:*-kafka` 260 MB, all compressed.
+
+Working budget for M0: about 11 GB of images, 2 to 5 GB of volumes once the load generator has been
+running (OpenSearch indices and the Prometheus TSDB), 0.5 GB for the uv environment, plus headroom for
+the WSL disk and Windows. Do not start `make demo-up` with less than 20 GB free on C:.
+
+The measurement also confirmed the pinning trap below: resolving the compose files of tag 3.1.0 with the
+`.env` they ship produced `ghcr.io/open-telemetry/demo:latest-*` references, not `3.1.0-*`.
+
 ## Architecture: everything is native arm64
 
 Checked against the registries and package indexes: Docker Engine and Compose, the 25
