@@ -7,7 +7,7 @@ Estimates assume roughly 10 to 15 hours a week with Claude Code doing most of th
 
 | ID | Name | Status | Started | Done | Evidence (run ids, PRs) |
 |---|---|---|---|---|---|
-| M0 | Foundations | Not started | | | |
+| M0 | Foundations | In progress | 2026-09-23 | | |
 | M1 | Tools, MCP, snapshot and replay | Not started | | | |
 | M2 | Chaos lab and case factory | Not started | | | |
 | M3 | Baseline investigator and eval harness v1 | Not started | | | |
