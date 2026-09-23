@@ -14,6 +14,8 @@ injected on purpose, so the true root cause is known.
 - `docs/SPEC.md`: behavior and architecture. Read the sections the milestone references, not the whole file.
 - `docs/EVALS.md`: how quality is measured. Evals are the product spec.
 - `docs/adr/`: decisions already made. Never silently reverse one; propose a new ADR instead.
+- `docs/ENVIRONMENT.md`: the machine this is built on (ARM64, WSL 2, 11 GB VM, tight disk) and the
+  image pinning and packaging traps that follow from it. Read it before choosing images or ML deps.
 
 ## Architecture in one paragraph
 Alertmanager webhook -> ingest and correlation -> job queue -> LangGraph orchestrator (Triage -> Hypothesize
