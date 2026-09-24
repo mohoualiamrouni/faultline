@@ -16,6 +16,10 @@ All notable changes to this project are recorded here. Format:
 - Configuration: `faultline.config.settings.Settings` (SPEC 14, secrets masked, `require()` fails only
   when a secret is used), `config/models.yaml`, `config/pricing.yaml` (verified 2026-09-24),
   `config/budgets.yaml`, a complete `.env.example`, and `faultline config show`.
+- Self-telemetry: structlog JSON logs with ISO-8601 UTC timestamps, `investigation_id` and `case_id`
+  bound per context, standard library logs rendered the same way, secret-looking keys masked; an
+  OpenTelemetry tracer provider for service `faultline` that exports to Phoenix over OTLP/HTTP only
+  when `FAULTLINE_OTLP_ENDPOINT` is set.
 - `faultline.llm.types.RepairCause` and `ValidationFailure`: the cause of each validation repair
   (invalid JSON, extra field, missing field, invalid type, constraint).
 - `faultline.evals.manifest`: SHA-256 manifest check of the frozen evaluation data, run in CI and pre-commit.
