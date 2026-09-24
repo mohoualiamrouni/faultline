@@ -183,7 +183,10 @@ plus Faultline-specific ones:
 `hallucinated_interpretation`, `incomplete_exploration`, `symptom_as_cause`, `limited_telemetry_coverage`,
 `timestamp_error`, `no_cross_validation`, `misattributed_evidence`, `meaningless_repetition`,
 `budget_or_step_exhaustion`, `query_or_code_error` (SQL ablation only), `instruction_mismatch`,
-`decoy_fooled`, `premature_convergence`, `retrieval_miss`, `injection_influenced`, `label_or_case_issue`.
+`decoy_fooled`, `premature_convergence`, `retrieval_miss`, `injection_influenced`, `label_or_case_issue`,
+`missing_tool`.
+
+`missing_tool`: the agent would have needed a tool that does not exist in the registry (ADR 0003).
 
 Track counts over time in `docs/ERROR_ANALYSIS.md`. The two dominant modes drive the next iteration.
 The project owner reads the failing trajectories personally before accepting any summary.

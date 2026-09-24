@@ -34,4 +34,5 @@ ablation A7.
 ## Revisit if
 - Ablation A7 shows templated tools plus SQL beating templated tools only by more than the 95 percent
   confidence interval on the dev split.
-- Error analysis attributes more than 10 percent of failed cases to a missing tool.
+- `missing_tool` (EVALS.md section 7) represents more than 10 percent of the labelled failures over
+  two consecutive dev runs, with at least 40 labelled failures in total.
