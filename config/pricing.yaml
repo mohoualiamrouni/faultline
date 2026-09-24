@@ -1,0 +1,31 @@
+# USD per million tokens. Cache write prices are 1.25x (5 minutes) and 2x (1 hour) the input price.
+# Re-verify on every model change and at each milestone.
+currency: USD
+source_url: https://platform.claude.com/docs/en/about-claude/pricing
+verified_on: 2026-09-24
+models:
+  claude-haiku-4-5-20251001:
+    input: "1.00"
+    output: "5.00"
+    cache_write_5m: "1.25"
+    cache_write_1h: "2.00"
+    cache_read: "0.10"
+  claude-sonnet-5:
+    input: "2.00"
+    output: "10.00"
+    cache_write_5m: "2.50"
+    cache_write_1h: "4.00"
+    cache_read: "0.20"
+  claude-opus-5:
+    input: "5.00"
+    output: "25.00"
+    cache_write_5m: "6.25"
+    cache_write_1h: "10.00"
+    cache_read: "0.50"
+  # Self-hosted, no per-token charge.
+  local-model:
+    input: "0"
+    output: "0"
+    cache_write_5m: "0"
+    cache_write_1h: "0"
+    cache_read: "0"

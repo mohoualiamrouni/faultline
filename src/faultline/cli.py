@@ -1,12 +1,16 @@
 """Command-line entry point: `uv run faultline --help`."""
 
+import json
 from pathlib import Path
 from typing import Annotated
 
 import typer
+from pydantic import ValidationError
 
 from faultline import __version__
-from faultline.domain.errors import FrozenManifestMismatch
+from faultline.config.models import load_config
+from faultline.config.settings import Settings
+from faultline.domain.errors import ConfigError, FrozenManifestMismatch
 from faultline.evals.manifest import FROZEN_DIR, verify_frozen
 
 app = typer.Typer(
@@ -15,6 +19,8 @@ app = typer.Typer(
     no_args_is_help=True,
     add_completion=False,
 )
+config_app = typer.Typer(help="Inspect the resolved configuration.", no_args_is_help=True)
+app.add_typer(config_app, name="config")
 
 
 @app.callback()
@@ -44,3 +50,19 @@ def verify_frozen_command(
         typer.echo(f"verify-frozen: no frozen split yet (M2), {root or FROZEN_DIR} does not exist")
     else:
         typer.echo(f"verify-frozen: OK, {checked} files match {root or FROZEN_DIR}/MANIFEST.sha256")
+
+
+@config_app.command("show")
+def config_show() -> None:
+    """Print the resolved settings and YAML configuration as JSON. Secrets are masked."""
+    try:
+        settings = Settings()
+        config = load_config(settings)
+    except (ConfigError, ValidationError) as error:
+        typer.echo(f"config: FAILED: {error}", err=True)
+        raise typer.Exit(code=1) from error
+    resolved = {
+        "settings": settings.model_dump(mode="json"),
+        "config": config.model_dump(mode="json"),
+    }
+    typer.echo(json.dumps(resolved, indent=2, sort_keys=True))

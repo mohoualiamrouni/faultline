@@ -1,0 +1,32 @@
+# Model tiers (SPEC 6.2). Tiers are configuration, not code. Environment overrides:
+# FAULTLINE_MODEL_FAST, FAULTLINE_MODEL_REASONING, FAULTLINE_MODEL_JUDGE.
+# Anthropic model ids checked against platform.claude.com/docs on 2026-09-24.
+# The fast tier pins the dated snapshot of Haiku 4.5 (CLAUDE.md rule 11).
+tiers:
+  fast:
+    provider: anthropic
+    model: claude-haiku-4-5-20251001
+    fallback: null # M3 (ADR 0001)
+    max_output_tokens: 4096
+    timeout_seconds: 60
+  reasoning:
+    provider: anthropic
+    model: claude-sonnet-5
+    fallback: null
+    max_output_tokens: 16000
+    timeout_seconds: 300
+  judge:
+    # SPEC 6.2 prefers a judge from a different model family than the system under test. Only
+    # Anthropic models are configured in M0; the judge is picked on the audited set in M4.
+    provider: anthropic
+    model: claude-opus-5
+    fallback: null
+    max_output_tokens: 4096
+    timeout_seconds: 120
+  local:
+    # OpenAI-compatible endpoint at FAULTLINE_LOCAL_LLM_BASE_URL. The distilled model arrives in M8.
+    provider: openai_compat
+    model: local-model
+    fallback: null
+    max_output_tokens: 2048
+    timeout_seconds: 120

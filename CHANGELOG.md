@@ -13,6 +13,9 @@ All notable changes to this project are recorded here. Format:
   `UtcDatetime` type (naive timestamps rejected, others normalized to UTC). No floating claim: every
   claim in a report reaches evidence through its citations. `Budget.deadline()` fixes the absolute
   deadline once per investigation.
+- Configuration: `faultline.config.settings.Settings` (SPEC 14, secrets masked, `require()` fails only
+  when a secret is used), `config/models.yaml`, `config/pricing.yaml` (verified 2026-09-24),
+  `config/budgets.yaml`, a complete `.env.example`, and `faultline config show`.
 - `faultline.llm.types.RepairCause` and `ValidationFailure`: the cause of each validation repair
   (invalid JSON, extra field, missing field, invalid type, constraint).
 - `faultline.evals.manifest`: SHA-256 manifest check of the frozen evaluation data, run in CI and pre-commit.
