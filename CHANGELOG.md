@@ -10,7 +10,11 @@ All notable changes to this project are recorded here. Format:
 - `faultline` CLI with `version` and `verify-frozen`.
 - Typed error hierarchy in `faultline.domain.errors`.
 - Domain contracts from SPEC 6.8 in `faultline.domain.contracts`, plus `Budget` and the
-  `UtcDatetime` type (naive timestamps rejected, others normalized to UTC).
+  `UtcDatetime` type (naive timestamps rejected, others normalized to UTC). No floating claim: every
+  claim in a report reaches evidence through its citations. `Budget.deadline()` fixes the absolute
+  deadline once per investigation.
+- `faultline.llm.types.RepairCause` and `ValidationFailure`: the cause of each validation repair
+  (invalid JSON, extra field, missing field, invalid type, constraint).
 - `faultline.evals.manifest`: SHA-256 manifest check of the frozen evaluation data, run in CI and pre-commit.
 - GitHub Actions CI (`check`, `verify-frozen`) and pre-commit hooks.
 - `make check-frozen-diff`: pull requests fail on any change under `evals/datasets/frozen/`;

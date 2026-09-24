@@ -6,10 +6,14 @@ Names, fields and semantics follow the SPEC skeleton. Extensions, all stricter t
   `model_copy(update=...)`), because agents exchange these objects, never free text (CLAUDE.md
   rule 3);
 - ids are non-empty; probabilities lie in [0, 1]; ranks start at 1; usage counters are non-negative;
-- windows end at or after their start; an observation claim cites at least one evidence id;
+- windows end at or after their start;
+- no floating claim: an observation cites evidence, an inference or a recommendation cites evidence
+  or other claims (`claim_ids`, an extension), and in a report every claim reaches evidence through
+  its citations;
 - `Budget` holds the per-investigation limits that SPEC 6.2 names but the skeleton omits.
 """
 
+from datetime import UTC, datetime, timedelta
 from enum import StrEnum
 from typing import Annotated, Literal, Self
 
@@ -147,16 +151,36 @@ class CritiqueDecision(Contract):
     next_tests: list[PlannedTest]
 
 
+ClaimKind = Literal["observation", "inference", "recommendation"]
+
+
 class Claim(Contract):
+    """One statement in a report. Every claim is attached to evidence, directly or through claims.
+
+    An observation states what the evidence shows, so it cites evidence and no other claim (a
+    statement derived from claims is an inference). An inference or a recommendation cites at least
+    one evidence id or one other claim id.
+    """
+
     id: NonEmptyStr
-    kind: Literal["observation", "inference", "recommendation"]
+    kind: ClaimKind
     text: NonEmptyStr
     evidence_ids: list[NonEmptyStr]
+    claim_ids: list[NonEmptyStr] = Field(default_factory=list)
 
     @model_validator(mode="after")
-    def _observation_cites_evidence(self) -> Self:
-        if self.kind == "observation" and not self.evidence_ids:
-            raise ValueError("an observation claim must cite at least one evidence id")
+    def _attached(self) -> Self:
+        if self.id in self.claim_ids:
+            raise ValueError(f"claim {self.id} cites itself")
+        if self.kind == "observation":
+            if not self.evidence_ids:
+                raise ValueError("an observation claim must cite at least one evidence id")
+            if self.claim_ids:
+                raise ValueError(
+                    "an observation cites evidence only; derived claims are inferences"
+                )
+        elif not (self.evidence_ids or self.claim_ids):
+            raise ValueError(f"an {self.kind} claim must cite at least one evidence id or claim id")
         return self
 
 
@@ -207,8 +231,10 @@ class BudgetUsage(Contract):
 class Budget(Contract):
     """Per-investigation limits (SPEC 6.2). The gateway and tools charge usage against them.
 
-    The deadline is relative (`max_wall_seconds` from the investigation start), so one budget
-    written in `config/budgets.yaml` serves every investigation.
+    The limit on time is relative (`max_wall_seconds`), so one budget written in
+    `config/budgets.yaml` serves every investigation. The absolute deadline is computed once, with
+    `deadline(started_at)`, when the investigation starts, and the budget tracker carries it: the
+    parallel specialists then share one clock instead of each starting its own.
     """
 
     max_llm_calls: Annotated[int, Field(gt=0)]
@@ -216,6 +242,12 @@ class Budget(Contract):
     max_tokens: Annotated[int, Field(gt=0)]
     max_usd: Annotated[float, Field(gt=0.0)]
     max_wall_seconds: Annotated[float, Field(gt=0.0)]
+
+    def deadline(self, started_at: datetime) -> datetime:
+        """Absolute deadline for an investigation that started at `started_at` (aware, UTC)."""
+        if started_at.utcoffset() is None:
+            raise ValueError("started_at must be timezone-aware")
+        return started_at.astimezone(UTC) + timedelta(seconds=self.max_wall_seconds)
 
 
 class RCAReport(Contract):
@@ -238,6 +270,30 @@ class RCAReport(Contract):
         ranks = [candidate.rank for candidate in self.root_causes]
         if ranks != list(range(1, len(ranks) + 1)):
             raise ValueError(f"root cause ranks must be 1..n in order, got {ranks}")
+        return self
+
+    @model_validator(mode="after")
+    def _claims_resolve_and_reach_evidence(self) -> Self:
+        by_id = {claim.id: claim for claim in self.claims}
+        if len(by_id) != len(self.claims):
+            raise ValueError("claim ids must be unique within a report")
+        cited = {cid for claim in self.claims for cid in claim.claim_ids} | {
+            cid for candidate in self.root_causes for cid in candidate.supporting_claim_ids
+        }
+        if unknown := sorted(cited - by_id.keys()):
+            raise ValueError(f"cited claim ids not in the report: {unknown}")
+        grounded = {claim.id for claim in self.claims if claim.evidence_ids}
+        changed = True
+        while changed:
+            reached = {
+                claim.id
+                for claim in self.claims
+                if claim.id not in grounded and grounded.intersection(claim.claim_ids)
+            }
+            grounded |= reached
+            changed = bool(reached)
+        if floating := sorted(by_id.keys() - grounded):
+            raise ValueError(f"claims that reach no evidence through their citations: {floating}")
         return self
 
 

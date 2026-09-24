@@ -1,3 +1,4 @@
+import re
 from datetime import UTC, datetime, timedelta, timezone
 from typing import Any
 
@@ -15,6 +16,7 @@ from faultline.domain import (
     RootCauseCandidate,
     TimeWindow,
 )
+from faultline.domain.contracts import ClaimKind
 
 T0 = datetime(2026, 9, 24, 12, 0, tzinfo=UTC)
 PARIS_SUMMER = timezone(timedelta(hours=2))
@@ -128,10 +130,78 @@ def test_budget_limits_must_be_positive() -> None:
                max_wall_seconds=60.0)  # fmt: skip
 
 
+def observation(claim_id: str) -> Claim:
+    return Claim(id=claim_id, kind="observation", text="p99 of cart rose 12x", evidence_ids=["e1"])
+
+
+def inference(claim_id: str, claim_ids: list[str]) -> Claim:
+    return Claim(
+        id=claim_id, kind="inference", text="redis is the cause", evidence_ids=[],
+        claim_ids=claim_ids,
+    )  # fmt: skip
+
+
 def test_observation_claim_needs_evidence() -> None:
-    with pytest.raises(ValidationError, match="evidence id"):
+    with pytest.raises(ValidationError, match="observation claim must cite"):
         Claim(id="c1", kind="observation", text="p99 of cart rose 12x", evidence_ids=[])
-    assert Claim(id="c2", kind="inference", text="redis is the cause", evidence_ids=[])
+
+
+def test_observation_cannot_cite_claims() -> None:
+    with pytest.raises(ValidationError, match="evidence only"):
+        Claim(id="c2", kind="observation", text="x", evidence_ids=["e1"], claim_ids=["c1"])
+
+
+@pytest.mark.parametrize("kind", ["inference", "recommendation"])
+def test_floating_claim_rejected(kind: ClaimKind) -> None:
+    with pytest.raises(ValidationError, match="at least one evidence id or claim id"):
+        Claim(id="c1", kind=kind, text="redis is the cause", evidence_ids=[])
+
+
+def test_inference_may_cite_a_claim_or_evidence() -> None:
+    assert inference("c2", ["c1"]).claim_ids == ["c1"]
+    assert Claim(id="c3", kind="inference", text="x", evidence_ids=["e2"]).evidence_ids == ["e2"]
+
+
+def test_claim_cannot_cite_itself() -> None:
+    with pytest.raises(ValidationError, match="cites itself"):
+        inference("c1", ["c1"])
+
+
+def test_report_accepts_a_chain_that_reaches_evidence() -> None:
+    chain = [observation("c1"), inference("c2", ["c1"]), inference("c3", ["c2"])]
+    assert len(report(claims=chain).claims) == 3
+
+
+def test_report_rejects_a_cycle_with_no_evidence() -> None:
+    cycle = [observation("c1"), inference("c2", ["c3"]), inference("c3", ["c2"])]
+    with pytest.raises(ValidationError, match=re.escape("reach no evidence") + r".*c2.*c3"):
+        report(claims=cycle)
+
+
+def test_report_rejects_unknown_cited_claim() -> None:
+    with pytest.raises(ValidationError, match="not in the report"):
+        report(claims=[inference("c2", ["c9"])])
+
+
+def test_report_rejects_root_cause_citing_unknown_claim() -> None:
+    cause = candidate(1).model_copy(update={"supporting_claim_ids": ["c9"]})
+    with pytest.raises(ValidationError, match="not in the report"):
+        report(claims=[observation("c1")], root_causes=[cause])
+
+
+def test_report_rejects_duplicate_claim_ids() -> None:
+    with pytest.raises(ValidationError, match="unique"):
+        report(claims=[observation("c1"), observation("c1")])
+
+
+def test_budget_deadline_is_absolute_utc() -> None:
+    budget = Budget(max_llm_calls=10, max_tool_calls=10, max_tokens=1000, max_usd=1.0,
+                    max_wall_seconds=90.0)  # fmt: skip
+    started = datetime(2026, 9, 24, 14, 0, tzinfo=PARIS_SUMMER)
+    assert budget.deadline(started) == T0 + timedelta(seconds=90)
+    assert budget.deadline(started).tzinfo is UTC
+    with pytest.raises(ValueError, match="timezone-aware"):
+        budget.deadline(datetime(2026, 9, 24, 12, 0))  # noqa: DTZ001
 
 
 def test_empty_id_rejected() -> None:

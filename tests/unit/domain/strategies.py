@@ -1,6 +1,7 @@
 """Hypothesis strategies that build valid contracts."""
 
 from datetime import UTC, datetime, timedelta
+from typing import get_args
 
 from hypothesis import strategies as st
 from pydantic import JsonValue
@@ -29,6 +30,7 @@ from faultline.domain import (
     TimelineEvent,
     TimeWindow,
 )
+from faultline.domain.contracts import ClaimKind
 
 ids = st.text(alphabet="abcdefghijklmnopqrstuvwxyz0123456789-_", min_size=1, max_size=16)
 texts = st.text(min_size=1, max_size=40)
@@ -139,12 +141,39 @@ critiques = st.builds(
     coverage_gaps=st.lists(texts, max_size=2),
     next_tests=st.lists(planned_tests, max_size=2),
 )
-claims = st.one_of(
-    st.builds(Claim, id=ids, kind=st.just("observation"), text=texts,
-              evidence_ids=st.lists(ids, min_size=1, max_size=3)),
-    st.builds(Claim, id=ids, kind=st.sampled_from(["inference", "recommendation"]), text=texts,
-              evidence_ids=st.lists(ids, max_size=3)),
-)  # fmt: skip
+
+
+@st.composite
+def claims(
+    draw: st.DrawFn, claim_id: str | None = None, citable: tuple[str, ...] | None = None
+) -> Claim:
+    """A valid claim. Inside a report, `citable` holds the earlier claim ids it may cite."""
+    kind: ClaimKind = draw(st.sampled_from(get_args(ClaimKind)))
+    identifier = claim_id if claim_id is not None else draw(ids)
+    if kind == "observation":
+        evidence_ids = draw(st.lists(ids, min_size=1, max_size=3))
+        claim_ids: list[str] = []
+    else:
+        others = (
+            ids.filter(lambda i: i != identifier) if citable is None else st.sampled_from(citable)
+        )
+        evidence_ids = draw(st.lists(ids, max_size=2))
+        claim_ids = draw(st.lists(others, max_size=2)) if citable != () else []
+        if not (evidence_ids or claim_ids):
+            evidence_ids = [draw(ids)]
+    text = draw(texts)
+    return Claim(
+        id=identifier, kind=kind, text=text, evidence_ids=evidence_ids, claim_ids=claim_ids
+    )
+
+
+@st.composite
+def grounded_claim_lists(draw: st.DrawFn) -> list[Claim]:
+    size = draw(st.integers(0, 4))
+    claim_ids = [f"c{index}" for index in range(size)]
+    return [draw(claims(claim_ids[i], tuple(claim_ids[:i]))) for i in range(size)]
+
+
 verdicts = st.builds(
     ClaimVerdict, claim_id=ids, supported=st.booleans(), reason=st.text(max_size=40)
 )
@@ -189,7 +218,9 @@ budgets = st.builds(
 
 
 @st.composite
-def root_cause_lists(draw: st.DrawFn) -> list[RootCauseCandidate]:
+def root_cause_lists(
+    draw: st.DrawFn, claim_ids: tuple[str, ...] = ("c0",)
+) -> list[RootCauseCandidate]:
     size = draw(st.integers(0, 3))
     return [
         RootCauseCandidate(
@@ -197,28 +228,37 @@ def root_cause_lists(draw: st.DrawFn) -> list[RootCauseCandidate]:
             service=draw(ids),
             fault_category=draw(st.sampled_from(FaultCategory)),
             confidence=draw(probabilities),
-            supporting_claim_ids=draw(st.lists(ids, max_size=2)),
+            supporting_claim_ids=draw(st.lists(st.sampled_from(claim_ids), max_size=2))
+            if claim_ids
+            else [],
         )
         for rank in range(1, size + 1)
     ]
 
 
-reports = st.builds(
-    RCAReport,
-    investigation_id=ids,
-    summary=st.text(max_size=80),
-    root_causes=root_cause_lists(),
-    propagation_path=st.lists(ids, max_size=3),
-    timeline=st.lists(timeline_events, max_size=2),
-    blast_radius=st.lists(ids, max_size=3),
-    claims=st.lists(claims, max_size=3),
-    open_questions=st.lists(texts, max_size=2),
-    remediation=st.lists(remediations, max_size=2),
-    abstained=st.booleans(),
-    degraded=st.booleans(),
-    usage=usages,
-    versions=string_maps,
-)
+@st.composite
+def reports(draw: st.DrawFn) -> RCAReport:
+    report_claims = draw(grounded_claim_lists())
+    return draw(report_fields(report_claims))
+
+
+def report_fields(report_claims: list[Claim]) -> st.SearchStrategy[RCAReport]:
+    return st.builds(
+        RCAReport,
+        investigation_id=ids,
+        summary=st.text(max_size=80),
+        root_causes=root_cause_lists(tuple(claim.id for claim in report_claims)),
+        propagation_path=st.lists(ids, max_size=3),
+        timeline=st.lists(timeline_events, max_size=2),
+        blast_radius=st.lists(ids, max_size=3),
+        claims=st.just(report_claims),
+        open_questions=st.lists(texts, max_size=2),
+        remediation=st.lists(remediations, max_size=2),
+        abstained=st.booleans(),
+        degraded=st.booleans(),
+        usage=usages,
+        versions=string_maps,
+    )
 
 
 @st.composite
@@ -262,14 +302,14 @@ ALL_CONTRACTS = {
     "EvidenceAssessment": assessments,
     "IncidentBrief": briefs,
     "CritiqueDecision": critiques,
-    "Claim": claims,
+    "Claim": claims(),
     "ClaimVerdict": verdicts,
     "TimelineEvent": timeline_events,
     "RemediationProposal": remediations,
     "RootCauseCandidate": root_cause_lists().filter(bool).map(lambda causes: causes[0]),
     "BudgetUsage": usages,
     "Budget": budgets,
-    "RCAReport": reports,
+    "RCAReport": reports(),
     "GroundTruthCause": ground_truth_causes,
     "CaseLabel": case_labels(),
 }
