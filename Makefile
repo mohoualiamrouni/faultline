@@ -19,8 +19,9 @@ help: ## List targets
 ## Development
 
 .PHONY: setup
-setup: ## Install locked dependencies
+setup: ## Install locked dependencies and the pre-commit hooks
 	$(UV) sync --locked
+	$(RUN) pre-commit install
 
 .PHONY: fmt
 fmt: ## Format and autofix Python code
@@ -56,7 +57,7 @@ test-live: ## Live tests (network and paid API, needs .env)
 
 .PHONY: verify-frozen
 verify-frozen: ## Checksum the frozen test split
-	$(call not_implemented,M0 slice 1b)
+	$(RUN) faultline verify-frozen
 
 ## Services
 

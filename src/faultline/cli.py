@@ -1,8 +1,13 @@
 """Command-line entry point: `uv run faultline --help`."""
 
+from pathlib import Path
+from typing import Annotated
+
 import typer
 
+from evals.manifest import FROZEN_DIR, verify_frozen
 from faultline import __version__
+from faultline.domain.errors import FrozenManifestMismatch
 
 app = typer.Typer(
     name="faultline",
@@ -21,3 +26,19 @@ def main() -> None:
 def version() -> None:
     """Print the installed Faultline version."""
     typer.echo(__version__)
+
+
+@app.command("verify-frozen")
+def verify_frozen_command(
+    root: Annotated[Path, typer.Option(help="Frozen data directory.")] = FROZEN_DIR,
+) -> None:
+    """Check the frozen evaluation data against its SHA-256 manifest."""
+    try:
+        checked = verify_frozen(root)
+    except FrozenManifestMismatch as error:
+        typer.echo(f"verify-frozen: FAILED: {error}", err=True)
+        raise typer.Exit(code=1) from error
+    if checked is None:
+        typer.echo(f"verify-frozen: no frozen split yet (M2), {root} does not exist")
+    else:
+        typer.echo(f"verify-frozen: OK, {checked} files match {root}/MANIFEST.sha256")

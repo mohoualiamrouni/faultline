@@ -10,6 +10,7 @@ def test_help_lists_commands() -> None:
     result = runner.invoke(app, ["--help"])
     assert result.exit_code == 0
     assert "version" in result.output
+    assert "verify-frozen" in result.output
 
 
 def test_no_args_shows_help() -> None:
