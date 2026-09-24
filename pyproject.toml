@@ -3,6 +3,8 @@ name = "faultline"
 version = "0.1.0.dev0"
 description = "Evidence-grounded, multi-agent incident investigator for microservices, evaluated with chaos engineering."
 readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
 requires-python = ">=3.12,<3.13"
 authors = [{ name = "Amrouni MohOuali" }]
 dependencies = [
