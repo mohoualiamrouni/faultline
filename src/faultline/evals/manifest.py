@@ -111,13 +111,20 @@ def diff_manifest(expected: dict[str, str], actual: dict[str, str]) -> ManifestD
     )
 
 
-def verify_frozen(root: Path = FROZEN_DIR) -> int | None:
-    """Verify `root` against its manifest and return the number of files checked.
+def verify_frozen(root: Path | None = None) -> int | None:
+    """Check `root` (default `FROZEN_DIR`) against its manifest; return the number of files checked.
 
     Returns None when `root` does not exist (no frozen split yet). Raises `FrozenManifestMismatch`
+    when the default root is used outside a source checkout (the no-op would then be meaningless),
     when `root` is a symlink, or when the manifest is absent, empty, malformed, or does not match
     the files.
     """
+    if root is None:
+        if not (REPO_ROOT / "pyproject.toml").is_file():
+            raise FrozenManifestMismatch(
+                f"{REPO_ROOT} is not a source checkout; pass the frozen directory explicitly"
+            )
+        root = FROZEN_DIR
     if root.is_symlink():
         raise FrozenManifestMismatch(f"{root} is a symlink")
     if not root.exists():

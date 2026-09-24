@@ -45,3 +45,12 @@ jobs:
         env:
           BASE_REF: ${{ github.base_ref }}
         run: make check-frozen-diff BASE="origin/$BASE_REF"
+      # Direct pushes skip the pull request check, so diff against the previous tip too. A new branch
+      # has no previous tip (all zeros) and is compared with main instead.
+      - name: Frozen data unchanged by this push
+        if: github.event_name == 'push'
+        env:
+          BEFORE: ${{ github.event.before }}
+        run: |
+          if [ "$BEFORE" = "0000000000000000000000000000000000000000" ]; then BEFORE=origin/main; fi
+          make check-frozen-diff BASE="$BEFORE"

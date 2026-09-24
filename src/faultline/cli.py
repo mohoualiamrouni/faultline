@@ -30,7 +30,9 @@ def version() -> None:
 
 @app.command("verify-frozen")
 def verify_frozen_command(
-    root: Annotated[Path, typer.Option(help="Frozen data directory.")] = FROZEN_DIR,
+    root: Annotated[
+        Path | None, typer.Option(help=f"Frozen data directory. Default: {FROZEN_DIR}")
+    ] = None,
 ) -> None:
     """Check the frozen evaluation data against its SHA-256 manifest."""
     try:
@@ -39,6 +41,6 @@ def verify_frozen_command(
         typer.echo(f"verify-frozen: FAILED: {error}", err=True)
         raise typer.Exit(code=1) from error
     if checked is None:
-        typer.echo(f"verify-frozen: no frozen split yet (M2), {root} does not exist")
+        typer.echo(f"verify-frozen: no frozen split yet (M2), {root or FROZEN_DIR} does not exist")
     else:
-        typer.echo(f"verify-frozen: OK, {checked} files match {root}/MANIFEST.sha256")
+        typer.echo(f"verify-frozen: OK, {checked} files match {root or FROZEN_DIR}/MANIFEST.sha256")

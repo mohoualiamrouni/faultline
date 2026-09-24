@@ -10,6 +10,7 @@ from typer.testing import CliRunner
 
 from faultline.cli import app
 from faultline.domain.errors import FrozenManifestMismatch
+from faultline.evals import manifest
 from faultline.evals.manifest import (
     FROZEN_DIR,
     MANIFEST_NAME,
@@ -182,3 +183,24 @@ def test_special_file_fails(tmp_path: Path) -> None:
     os.mkfifo(tmp_path / "pipe")
     with pytest.raises(FrozenManifestMismatch, match="not a regular file"):
         verify_frozen(tmp_path)
+
+
+def test_default_root_outside_source_checkout_fails(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # A non-editable install puts the module under site-packages, where no frozen data can exist.
+    monkeypatch.setattr(manifest, "REPO_ROOT", tmp_path / "site-packages")
+    monkeypatch.setattr(manifest, "FROZEN_DIR", tmp_path / "site-packages" / "evals")
+    with pytest.raises(FrozenManifestMismatch, match="not a source checkout"):
+        verify_frozen()
+
+
+def test_default_root_in_source_checkout_is_used(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    (tmp_path / "pyproject.toml").write_text("", encoding="utf-8")
+    frozen = tmp_path / "evals" / "datasets" / "frozen"
+    write_frozen(frozen, FILES)
+    monkeypatch.setattr(manifest, "REPO_ROOT", tmp_path)
+    monkeypatch.setattr(manifest, "FROZEN_DIR", frozen)
+    assert verify_frozen() == len(FILES)
