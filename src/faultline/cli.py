@@ -58,7 +58,14 @@ def config_show() -> None:
     try:
         settings = Settings()
         config = load_config(settings)
-    except (ConfigError, ValidationError) as error:
+    except ValidationError as error:
+        # Field paths and messages only: str(error) would echo the offending input values.
+        details = error.errors(include_url=False, include_input=False, include_context=False)
+        for detail in details:
+            location = ".".join(str(part) for part in detail["loc"])
+            typer.echo(f"config: FAILED: {location}: {detail['msg']}", err=True)
+        raise typer.Exit(code=1) from error
+    except ConfigError as error:
         typer.echo(f"config: FAILED: {error}", err=True)
         raise typer.Exit(code=1) from error
     resolved = {

@@ -121,4 +121,11 @@ def load_config(settings: Settings) -> FaultlineConfig:
             }
         )
     except ValidationError as error:
-        raise ConfigError(f"invalid configuration in {directory}: {error}") from error
+        # Field paths and messages only, never the offending input values.
+        problems = "; ".join(
+            f"{'.'.join(str(part) for part in detail['loc'])}: {detail['msg']}"
+            for detail in error.errors(
+                include_url=False, include_input=False, include_context=False
+            )
+        )
+        raise ConfigError(f"invalid configuration in {directory}: {problems}") from error

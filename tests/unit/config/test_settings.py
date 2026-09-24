@@ -136,3 +136,23 @@ def test_env_example_loads_as_an_env_file() -> None:
     assert current.anthropic_api_key is None
     assert current.local_llm_base_url is None
     assert str(current.otlp_endpoint) == "http://localhost:6006/"
+
+
+def test_config_show_does_not_echo_invalid_values(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("FAULTLINE_OTLP_ENDPOINT", f"not a url {SECRET}")
+    monkeypatch.setenv("FAULTLINE_CONFIG_DIR", str(CONFIG_DIR))
+    result = CliRunner().invoke(app, ["config", "show"])
+    assert result.exit_code == 1
+    assert "otlp_endpoint" in result.output
+    assert SECRET not in result.output
+
+
+def test_config_error_does_not_echo_invalid_values(tmp_path: Path) -> None:
+    for name in ("models.yaml", "pricing.yaml"):
+        (tmp_path / name).write_text((CONFIG_DIR / name).read_text(), encoding="utf-8")
+    (tmp_path / "budgets.yaml").write_text(
+        f"investigation:\n  max_llm_calls: {SECRET}\n", encoding="utf-8"
+    )
+    with pytest.raises(ConfigError, match="max_llm_calls") as caught:
+        load_config(settings(config_dir=tmp_path))
+    assert SECRET not in str(caught.value)

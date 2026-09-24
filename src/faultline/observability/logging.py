@@ -2,14 +2,14 @@
 
 Every line is one JSON object with an ISO-8601 UTC `timestamp`, `level`, `event`, and the
 `investigation_id` and `case_id` bound to the current context. Standard library loggers (httpx, the
-provider SDKs) go through the same renderer, so their lines carry the same ids. Values under
-secret-looking keys are masked before rendering.
+provider SDKs) go through the same renderer, so their lines carry the same ids. Secrets are masked
+before rendering (`redact_secret_keys`), and exception frames are rendered without their locals.
 """
 
 import logging
 import re
 import sys
-from collections.abc import Iterator, MutableMapping
+from collections.abc import Iterator, Mapping
 from contextlib import contextmanager
 from typing import Any, TextIO
 
@@ -20,21 +20,40 @@ REDACTED = "[REDACTED]"
 _SECRET_KEY = re.compile(
     r"(api[_-]?key|token|secret|password|passwd|authorization|cookie|credential)", re.IGNORECASE
 )
+# Last-resort net for secrets inside free text, such as a formatted standard library message.
+_SECRET_VALUES: tuple[tuple[re.Pattern[str], str], ...] = (
+    (re.compile(r"(?i)\b(bearer|basic)\s+[A-Za-z0-9._~+/=-]+"), rf"\1 {REDACTED}"),
+    (re.compile(r"://[^/\s:@]+:[^/\s@]+@"), f"://{REDACTED}@"),
+    (re.compile(r"\b(sk-[A-Za-z0-9_-]{8,}|hf_[A-Za-z0-9]{8,})"), REDACTED),
+)
 
 
 def redact_secret_keys(logger: Any, method_name: str, event_dict: EventDict) -> EventDict:
-    """Mask the value of every key that names a secret, at any depth of nested mappings."""
+    """Mask secrets anywhere in the event: values under secret-looking keys, at any depth of nested
+    mappings, lists and tuples, and secret-shaped substrings (bearer tokens, URL credentials, `sk-`
+    and `hf_` keys) in every string, including the event message.
+    """
     del logger, method_name
-    return _redact(event_dict)
+    redacted: EventDict = _redact(event_dict)
+    return redacted
 
 
-def _redact(mapping: MutableMapping[str, Any]) -> EventDict:
-    for key, value in mapping.items():
-        if _SECRET_KEY.search(str(key)):
-            mapping[key] = REDACTED
-        elif isinstance(value, MutableMapping):
-            mapping[key] = _redact(dict(value))
-    return dict(mapping)
+def _redact(value: Any) -> Any:
+    if isinstance(value, Mapping):
+        return {
+            key: REDACTED if _SECRET_KEY.search(str(key)) else _redact(item)
+            for key, item in value.items()
+        }
+    if isinstance(value, list):
+        return [_redact(item) for item in value]
+    if isinstance(value, tuple) and not hasattr(value, "_fields"):
+        # Keep tuples as tuples: `exc_info` is a (type, value, traceback) tuple.
+        return tuple(_redact(item) for item in value)
+    if isinstance(value, str):
+        for pattern, replacement in _SECRET_VALUES:
+            value = pattern.sub(replacement, value)
+        return value
+    return value
 
 
 def _shared_processors() -> list[Processor]:
@@ -60,7 +79,12 @@ def configure_logging(level: int | str = logging.INFO, stream: TextIO | None = N
         foreign_pre_chain=shared,
         processors=[
             structlog.stdlib.ProcessorFormatter.remove_processors_meta,
-            structlog.processors.dict_tracebacks,
+            # Frame locals would carry secrets past redaction, so they are never rendered.
+            structlog.processors.ExceptionRenderer(
+                structlog.tracebacks.ExceptionDictTransformer(show_locals=False)
+            ),
+            # Again after rendering the exception: its messages are new strings.
+            redact_secret_keys,
             structlog.processors.JSONRenderer(sort_keys=True),
         ],
     )

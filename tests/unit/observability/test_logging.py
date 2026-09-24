@@ -109,3 +109,57 @@ def test_redaction_masks_every_secret_and_keeps_the_rest(
         assert result["nested"][key] == REDACTED
     for key, value in plain.items():
         assert result[key] == value
+
+
+def test_exception_locals_are_never_rendered(output: io.StringIO) -> None:
+    def call_provider() -> None:
+        api_key = "sk-live-local-0123456789"
+        db_url = "postgresql://user:hunter2@db/x"
+        raise RuntimeError(f"connect failed for {db_url} with {api_key}")
+
+    try:
+        call_provider()
+    except RuntimeError:
+        get_logger("faultline.test").exception("failed")
+    text = output.getvalue()
+    assert "hunter2" not in text
+    assert "sk-live-local" not in text
+    [line] = lines(output)
+    assert all("locals" not in frame for frame in line["exception"][0]["frames"])
+
+
+def test_secrets_inside_lists_are_masked(output: io.StringIO) -> None:
+    requests = [{"api_key": "sk-live-abc12345"}, {"Authorization": "Bearer zzz"}]
+    get_logger("faultline.test").info("provider.calls", requests=requests)
+    [line] = lines(output)
+    assert line["requests"] == [{"api_key": REDACTED}, {"Authorization": REDACTED}]
+
+
+@pytest.mark.parametrize(
+    ("message", "leaked"),
+    [
+        ("connecting with Authorization: Bearer abc.def-123", "abc.def-123"),
+        ("dsn postgresql://faultline:hunter2@db:5432/x", "hunter2"),
+        ("key sk-ant-api03-abcdefgh1234 rejected", "sk-ant-api03-abcdefgh1234"),
+        ("hub token hf_abcdefgh12345678 expired", "hf_abcdefgh12345678"),
+    ],
+)
+def test_secret_shaped_text_in_stdlib_messages_is_masked(
+    output: io.StringIO, message: str, leaked: str
+) -> None:
+    logging.getLogger("httpx").warning("%s", message)
+    assert leaked not in output.getvalue()
+    assert REDACTED in lines(output)[0]["event"]
+
+
+def test_ordinary_text_is_unchanged() -> None:
+    event = {"event": "p99 of cart rose from 120 ms to 1.4 s", "tool": "metrics.compare"}
+    assert redact_secret_keys(None, "info", dict(event)) == event
+
+
+@given(secret=st.lists(st.dictionaries(secret_keys, values, min_size=1), min_size=1, max_size=3))
+def test_redaction_walks_lists_of_mappings(secret: list[dict[str, str]]) -> None:
+    result = redact_secret_keys(None, "info", {"items": secret, "pair": tuple(secret)})
+    for masked in (*result["items"], *result["pair"]):
+        assert set(masked.values()) == {REDACTED}
+    assert isinstance(result["pair"], tuple)
