@@ -16,8 +16,10 @@ tiers:
     max_output_tokens: 16000
     timeout_seconds: 300
   judge:
-    # SPEC 6.2 prefers a judge from a different model family than the system under test. Only
-    # Anthropic models are configured in M0; the judge is picked on the audited set in M4.
+    # Provisional. This default violates the SPEC 6.2 preference for a judge from a different model
+    # family than the system under test (fast and reasoning tiers are Anthropic models too), and
+    # REFERENCES 24 documents the self-preference bias this invites. Decided in M4 on the audited
+    # judge set; the serious candidate is a non-Anthropic model served by the openai_compat provider.
     provider: anthropic
     model: claude-opus-5
     fallback: null
