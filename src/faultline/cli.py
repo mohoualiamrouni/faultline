@@ -5,9 +5,9 @@ from typing import Annotated
 
 import typer
 
-from evals.manifest import FROZEN_DIR, verify_frozen
 from faultline import __version__
 from faultline.domain.errors import FrozenManifestMismatch
+from faultline.evals.manifest import FROZEN_DIR, verify_frozen
 
 app = typer.Typer(
     name="faultline",

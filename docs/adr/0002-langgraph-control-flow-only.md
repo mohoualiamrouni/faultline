@@ -20,6 +20,10 @@ Faultline gateway and the Faultline tool registry directly, and passes typed Pyd
 A check that `langchain` and `langchain_*` model packages are not imported under `src/` is added when
 LangGraph enters the dependencies (M3).
 
+The orchestration overhead is measured from the moment the graph is written, in the same change: the
+orchestrator span minus the sum of its child spans (node, gateway and tool spans), per investigation,
+reported in RESULTS.md with each eval run. Without that measurement the threshold below is decorative.
+
 ## Alternatives considered
 - A hand-written state machine over asyncio: fewer dependencies, but checkpoint and resume, interrupts
   and parallel branches with state merging would be rebuilt and tested from scratch.
@@ -39,4 +43,5 @@ LangGraph enters the dependencies (M3).
 ## Revisit if
 - Ablation A1 shows the single agent within 2 points of the multi-agent graph at less than half the
   cost.
-- LangGraph overhead exceeds 5 percent of investigation wall time in Phoenix traces.
+- Orchestration overhead exceeds 5 percent of investigation wall time or 2 s at p95, measured as the
+  orchestrator span minus the sum of its child spans, reported in RESULTS.md.

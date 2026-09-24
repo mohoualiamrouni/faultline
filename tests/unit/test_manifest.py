@@ -8,17 +8,18 @@ from hypothesis import given
 from hypothesis import strategies as st
 from typer.testing import CliRunner
 
-from evals.manifest import (
+from faultline.cli import app
+from faultline.domain.errors import FrozenManifestMismatch
+from faultline.evals.manifest import (
     FROZEN_DIR,
     MANIFEST_NAME,
+    REPO_ROOT,
     compute_manifest,
     diff_manifest,
     parse_manifest,
     render_manifest,
     verify_frozen,
 )
-from faultline.cli import app
-from faultline.domain.errors import FrozenManifestMismatch
 
 FILES = {"labels/case-001.json": b'{"root_cause": "cart"}\n', "splits.yaml": b"test: [1]\n"}
 
@@ -142,6 +143,7 @@ def test_default_root_does_not_depend_on_working_directory(
     monkeypatch.chdir(tmp_path)
     assert FROZEN_DIR.is_absolute()
     assert FROZEN_DIR.parts[-3:] == ("evals", "datasets", "frozen")
+    assert (REPO_ROOT / "pyproject.toml").is_file()
 
 
 def test_empty_manifest_fails(tmp_path: Path) -> None:

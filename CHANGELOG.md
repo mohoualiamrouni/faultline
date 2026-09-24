@@ -9,7 +9,9 @@ All notable changes to this project are recorded here. Format:
 - uv project skeleton with ruff, mypy strict and pytest; Makefile with every documented target.
 - `faultline` CLI with `version` and `verify-frozen`.
 - Typed error hierarchy in `faultline.domain.errors`.
-- `evals/manifest.py`: SHA-256 manifest check of the frozen evaluation data, run in CI and pre-commit.
+- `faultline.evals.manifest`: SHA-256 manifest check of the frozen evaluation data, run in CI and pre-commit.
 - GitHub Actions CI (`check`, `verify-frozen`) and pre-commit hooks.
+- `make check-frozen-diff`: pull requests fail on any change under `evals/datasets/frozen/`;
+  `.github/CODEOWNERS` covers that directory.
 - ADRs 0001 to 0003 (Proposed).
 - MIT license.

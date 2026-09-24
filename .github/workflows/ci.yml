@@ -21,6 +21,7 @@ jobs:
       - uses: astral-sh/setup-uv@c18668ad3cf93ea998bef934396af7bb5c839dc7 # v10.2.0
         with:
           python-version: "3.12"
+          cache-suffix: check
       - run: uv sync --locked
       - run: make check
 
@@ -29,8 +30,18 @@ jobs:
     timeout-minutes: 5
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
       - uses: astral-sh/setup-uv@c18668ad3cf93ea998bef934396af7bb5c839dc7 # v10.2.0
         with:
           python-version: "3.12"
+          cache-suffix: verify-frozen
       - run: uv sync --locked
       - run: make verify-frozen
+      # The manifest only proves self-consistency: a PR can edit a label and regenerate it. Any change
+      # under the frozen directory fails here; adding or changing frozen data is an owner decision.
+      - name: Frozen data unchanged against the base branch
+        if: github.event_name == 'pull_request'
+        env:
+          BASE_REF: ${{ github.base_ref }}
+        run: make check-frozen-diff BASE="origin/$BASE_REF"

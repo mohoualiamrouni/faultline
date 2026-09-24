@@ -7,6 +7,7 @@ SHELL := /bin/bash
 
 UV ?= uv
 RUN := $(UV) run
+BASE ?= origin/main
 
 define not_implemented
 	@echo "$@: not implemented yet ($(1))"
@@ -54,6 +55,10 @@ test-int: ## Integration tests (replay snapshots, FakeLLM, no paid API)
 .PHONY: test-live
 test-live: ## Live tests (network and paid API, needs .env)
 	$(call not_implemented,M0 slice 7)
+
+.PHONY: check-frozen-diff
+check-frozen-diff: ## Fail if evals/datasets/frozen/ differs from BASE (default origin/main)
+	git diff --exit-code --stat "$(BASE)...HEAD" -- evals/datasets/frozen/
 
 .PHONY: verify-frozen
 verify-frozen: ## Checksum the frozen test split

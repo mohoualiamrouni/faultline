@@ -1,0 +1,3 @@
+# Frozen evaluation data and the CI that guards it need the owner's review (EVALS.md section 2).
+/evals/datasets/frozen/ @mohoualiamrouni
+/.github/ @mohoualiamrouni

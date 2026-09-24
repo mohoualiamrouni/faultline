@@ -14,9 +14,11 @@ from pathlib import Path
 
 from faultline.domain.errors import FrozenManifestMismatch
 
-# Resolved from this file, not the working directory, so the check cannot miss the data by being
-# run from another directory.
-FROZEN_DIR = Path(__file__).resolve().parent / "datasets" / "frozen"
+# The frozen data lives in the repository, not in the package: resolve it from this file's place in
+# the source checkout (src/faultline/evals/), never from the working directory, so the check cannot
+# miss the data by being run from another directory.
+REPO_ROOT = Path(__file__).resolve().parents[3]
+FROZEN_DIR = REPO_ROOT / "evals" / "datasets" / "frozen"
 MANIFEST_NAME = "MANIFEST.sha256"
 
 _LINE = re.compile(r"^(?P<digest>[0-9a-f]{64})  (?P<path>[^\n\r]+)$")
