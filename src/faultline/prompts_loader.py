@@ -25,7 +25,7 @@ from typing import Annotated, Any
 
 import yaml
 from jinja2 import StrictUndefined, Template, TemplateError, meta
-from jinja2.sandbox import SandboxedEnvironment
+from jinja2.sandbox import ImmutableSandboxedEnvironment
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from faultline.config.models import TierName
@@ -44,7 +44,8 @@ _PROMPT_ID = r"^[a-z][a-z0-9_]*/[a-z][a-z0-9_]*$"
 _OUTPUT_MODEL = r"^faultline(\.[A-Za-z][A-Za-z0-9_]*)+$"
 
 # Prompts are plain text for a model, not HTML: escaping would corrupt quotes and angle brackets.
-_ENV = SandboxedEnvironment(
+# Immutable: a template cannot mutate the objects it is given (`{{ items.append(1) }}`).
+_ENV = ImmutableSandboxedEnvironment(
     undefined=StrictUndefined,
     autoescape=False,
     keep_trailing_newline=True,
@@ -106,9 +107,11 @@ class Prompt:
             return RenderedPrompt(
                 system=self._system.render(variables), user=self._user.render(variables)
             )
-        except TemplateError as error:
-            # The message names the template construct, never a variable value.
-            raise PromptError(f"prompt {self.id} failed to render: {error.message}") from error
+        except (TemplateError, TypeError, ValueError, ArithmeticError, LookupError) as error:
+            # Class name only: Jinja messages can quote a key or value taken from a variable.
+            raise PromptError(
+                f"prompt {self.id} failed to render: {type(error).__name__}"
+            ) from error
 
 
 def content_hash(spec: PromptSpec) -> str:
@@ -136,6 +139,9 @@ def load_all_prompts(root: Path = DEFAULT_PROMPTS_DIR) -> dict[str, Prompt]:
 
 def load_prompt_file(path: Path, root: Path) -> Prompt:
     """Load one prompt file. Its `id` must match its path relative to `root`."""
+    # A symlink could point at `.env` or another secret file (CLAUDE.md rule 10).
+    if path.is_symlink() or not path.resolve().is_relative_to(root.resolve()):
+        raise PromptError(f"{path}: prompt files must be regular files inside {root}")
     spec = _parse_spec(path)
     expected_id = path.relative_to(root).with_suffix("").as_posix()
     if spec.id != expected_id:
@@ -176,7 +182,8 @@ def _parse_spec(path: Path) -> PromptSpec:
     except FileNotFoundError as error:
         raise PromptError(f"prompt file not found: {path}") from error
     except yaml.YAMLError as error:
-        raise PromptError(f"invalid YAML in {path}: {error}") from error
+        # Problem and position only: PyYAML's full message quotes the offending line.
+        raise PromptError(f"invalid YAML in {path}: {_describe_yaml_error(error)}") from error
     if not isinstance(raw, dict):
         raise PromptError(f"{path}: a prompt file must be a mapping")
     try:
@@ -198,3 +205,10 @@ def _compile(source: str, name: str) -> tuple[Template, set[str]]:
         return _ENV.from_string(source), variables
     except TemplateError as error:
         raise PromptError(f"template {name} does not compile: {error.message}") from error
+
+
+def _describe_yaml_error(error: yaml.YAMLError) -> str:
+    if isinstance(error, yaml.MarkedYAMLError) and error.problem_mark is not None:
+        mark = error.problem_mark
+        return f"{error.problem} at line {mark.line + 1}, column {mark.column + 1}"
+    return type(error).__name__
