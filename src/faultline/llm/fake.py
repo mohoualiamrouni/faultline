@@ -33,6 +33,10 @@ class FakeLLM:
         return self._name
 
     @property
+    def attempts_per_call(self) -> int:
+        return 1
+
+    @property
     def remaining_steps(self) -> int:
         return len(self._script)
 

@@ -12,7 +12,7 @@
   and connection errors `max_retries` times with backoff; the gateway's timeout bounds the total.
 - Errors map to `ProviderTimeout`, `ProviderUnavailable` (retrying later may help) or
   `ProviderError`, with the status code and request id only. Response bodies can quote the prompt,
-  so they never reach a message, and the SDK exception is not chained (`from None`).
+  so they never reach a message, and the SDK exception is not kept as the error's context.
 """
 
 import anthropic
@@ -20,12 +20,19 @@ import httpx2
 from anthropic import Omit, omit
 from anthropic.types import Message, OutputConfigParam, Usage
 
-from faultline.domain.errors import ProviderError, ProviderTimeout, ProviderUnavailable
+from faultline.domain.errors import (
+    ProviderError,
+    ProviderRejected,
+    ProviderTimeout,
+    ProviderUnavailable,
+)
 from faultline.llm.types import LLMRequest, LLMResponse, TokenUsage
 from faultline.observability.logging import get_logger
 
 PROVIDER_NAME = "anthropic"
+API_BASE_URL = "https://api.anthropic.com"
 MAX_RETRIES = 2
+RETRYABLE_STATUS = frozenset({408, 409, 429})
 
 log = get_logger(__name__)
 
@@ -35,20 +42,28 @@ class AnthropicProvider:
         self,
         api_key: str,
         *,
+        base_url: str = API_BASE_URL,
         max_retries: int = MAX_RETRIES,
         http_client: httpx2.AsyncClient | None = None,
     ) -> None:
-        # The key is passed explicitly, so no other credential source (profile, auth token) is used.
+        # Key and base URL are explicit, so no other credential source (profile, auth token) and
+        # no `ANTHROPIC_BASE_URL` can redirect prompts; the factory also refuses those variables.
         self._client = anthropic.AsyncAnthropic(
-            api_key=api_key, max_retries=max_retries, http_client=http_client
+            api_key=api_key, base_url=base_url, max_retries=max_retries, http_client=http_client
         )
+        self._attempts = max_retries + 1
 
     @property
     def name(self) -> str:
         return PROVIDER_NAME
 
+    @property
+    def attempts_per_call(self) -> int:
+        return self._attempts
+
     async def complete(self, request: LLMRequest) -> LLMResponse:
         output_config: OutputConfigParam | Omit = omit
+        failure: ProviderError
         try:
             schema = anthropic.transform_schema(dict(request.output_schema))
             output_config = {"format": {"type": "json_schema", "schema": schema}}
@@ -73,18 +88,26 @@ class AnthropicProvider:
                 output_config=output_config,
                 timeout=request.timeout_seconds,
             )
-        except anthropic.APITimeoutError:
-            raise ProviderTimeout(f"{PROVIDER_NAME}: request timed out") from None
-        except anthropic.APIConnectionError:
-            raise ProviderUnavailable(f"{PROVIDER_NAME}: connection failed") from None
-        except anthropic.APIStatusError as error:
-            detail = f"{PROVIDER_NAME}: HTTP {error.status_code} (request {error.request_id})"
-            if error.status_code in {408, 409, 429} or error.status_code >= 500:
-                raise ProviderUnavailable(detail) from None
-            raise ProviderError(detail) from None
         except anthropic.AnthropicError as error:
-            raise ProviderError(f"{PROVIDER_NAME}: {type(error).__name__}") from None
-        return _to_response(message, constrained=not isinstance(output_config, Omit))
+            failure = _to_provider_error(error)
+        else:
+            return _to_response(message, constrained=not isinstance(output_config, Omit))
+        # Raised outside the handler: the SDK error is not kept as `__context__`.
+        raise failure
+
+
+def _to_provider_error(error: anthropic.AnthropicError) -> ProviderError:
+    """Status code and request id only: a response body can quote the prompt."""
+    if isinstance(error, anthropic.APITimeoutError):
+        return ProviderTimeout(f"{PROVIDER_NAME}: request timed out")
+    if isinstance(error, anthropic.APIConnectionError):
+        return ProviderUnavailable(f"{PROVIDER_NAME}: connection failed")
+    if isinstance(error, anthropic.APIStatusError):
+        detail = f"{PROVIDER_NAME}: HTTP {error.status_code} (request {error.request_id})"
+        if error.status_code in RETRYABLE_STATUS or error.status_code >= 500:
+            return ProviderUnavailable(detail)
+        return ProviderRejected(detail)
+    return ProviderError(f"{PROVIDER_NAME}: {type(error).__name__}")
 
 
 def _to_response(message: Message, *, constrained: bool) -> LLMResponse:

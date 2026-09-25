@@ -21,11 +21,17 @@ from openai.types.chat import (
 )
 from openai.types.shared_params import ResponseFormatJSONSchema
 
-from faultline.domain.errors import ProviderError, ProviderTimeout, ProviderUnavailable
+from faultline.domain.errors import (
+    ProviderError,
+    ProviderRejected,
+    ProviderTimeout,
+    ProviderUnavailable,
+)
 from faultline.llm.types import LLMRequest, LLMResponse, Message, TokenUsage
 
 PROVIDER_NAME = "openai_compat"
 MAX_RETRIES = 2
+RETRYABLE_STATUS = frozenset({408, 409, 429})
 # Local servers ignore the key, but the SDK requires one.
 LOCAL_API_KEY = "not-needed"
 
@@ -39,15 +45,23 @@ class OpenAICompatProvider:
         max_retries: int = MAX_RETRIES,
         http_client: httpx2.AsyncClient | None = None,
     ) -> None:
+        # `OPENAI_ORG_ID`, `OPENAI_PROJECT_ID` and `OPENAI_CUSTOM_HEADERS` would still be read from
+        # the environment and sent to the local server: the factory refuses them at startup.
         self._client = openai.AsyncOpenAI(
             base_url=base_url, api_key=api_key, max_retries=max_retries, http_client=http_client
         )
+        self._attempts = max_retries + 1
 
     @property
     def name(self) -> str:
         return PROVIDER_NAME
 
+    @property
+    def attempts_per_call(self) -> int:
+        return self._attempts
+
     async def complete(self, request: LLMRequest) -> LLMResponse:
+        failure: ProviderError
         try:
             completion = await self._client.chat.completions.create(
                 model=request.model,
@@ -66,18 +80,26 @@ class OpenAICompatProvider:
                 ),
                 timeout=request.timeout_seconds,
             )
-        except openai.APITimeoutError:
-            raise ProviderTimeout(f"{PROVIDER_NAME}: request timed out") from None
-        except openai.APIConnectionError:
-            raise ProviderUnavailable(f"{PROVIDER_NAME}: connection failed") from None
-        except openai.APIStatusError as error:
-            detail = f"{PROVIDER_NAME}: HTTP {error.status_code} (request {error.request_id})"
-            if error.status_code in {408, 409, 429} or error.status_code >= 500:
-                raise ProviderUnavailable(detail) from None
-            raise ProviderError(detail) from None
         except openai.OpenAIError as error:
-            raise ProviderError(f"{PROVIDER_NAME}: {type(error).__name__}") from None
-        return _to_response(completion)
+            failure = _to_provider_error(error)
+        else:
+            return _to_response(completion)
+        # Raised outside the handler: the SDK error is not kept as `__context__`.
+        raise failure
+
+
+def _to_provider_error(error: openai.OpenAIError) -> ProviderError:
+    """Status code and request id only: a response body can quote the prompt."""
+    if isinstance(error, openai.APITimeoutError):
+        return ProviderTimeout(f"{PROVIDER_NAME}: request timed out")
+    if isinstance(error, openai.APIConnectionError):
+        return ProviderUnavailable(f"{PROVIDER_NAME}: connection failed")
+    if isinstance(error, openai.APIStatusError):
+        detail = f"{PROVIDER_NAME}: HTTP {error.status_code} (request {error.request_id})"
+        if error.status_code in RETRYABLE_STATUS or error.status_code >= 500:
+            return ProviderUnavailable(detail)
+        return ProviderRejected(detail)
+    return ProviderError(f"{PROVIDER_NAME}: {type(error).__name__}")
 
 
 def _message(message: Message) -> ChatCompletionMessageParam:

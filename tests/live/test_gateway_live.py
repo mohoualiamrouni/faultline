@@ -1,9 +1,13 @@
 """Live gateway test (CLAUDE.md rule 7): one paid call to the fast tier. Run with `make test-live`.
 
-Skipped when `ANTHROPIC_API_KEY` is not set. Hard cap: 0.05 USD per run (M0 plan). Each call record
-is appended to `data/live/cost-log.jsonl` (gitignored), so the spend of every run is on disk.
+Skipped when `ANTHROPIC_API_KEY` is not set. Budget cap: 0.05 USD. The cap refuses a new call
+once spent plus in-flight worst cases reach it, so one call can still overshoot it by at most its
+own worst case: 0.085 USD for the probe on the fast tier, 3 SDK attempts included. A typical run
+costs under 0.01 USD. Every call record and a budget summary are appended to
+`data/live/cost-log.jsonl` (gitignored), on failure too.
 """
 
+import json
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -14,6 +18,7 @@ from faultline.config.settings import Settings
 from faultline.domain.contracts import Budget, Hypothesis
 from faultline.llm.budgets import BudgetTracker
 from faultline.llm.factory import build_gateway
+from faultline.llm.types import CallRecord, StructuredOutputFailed
 from faultline.prompts_loader import load_prompt
 from faultline.security.sanitize import sanitize
 
@@ -43,19 +48,35 @@ async def test_fast_tier_returns_validated_object() -> None:
         ),
         datetime.now(UTC),
     )
-    result = await gateway.structured(
-        load_prompt("gateway/probe", REPO_ROOT / "prompts"),
-        {"alert": sanitize(ALERT)},
-        output=Hypothesis,
-        agent="live-test",
-        budget=budget,
-        investigation_id=f"live-{datetime.now(UTC):%Y%m%dT%H%M%SZ}",
-    )
-
-    COST_LOG.parent.mkdir(parents=True, exist_ok=True)
-    with COST_LOG.open("a", encoding="utf-8") as log:
-        for call in result.calls:
-            log.write(call.model_dump_json() + "\n")
+    investigation_id = f"live-{datetime.now(UTC):%Y%m%dT%H%M%SZ}"
+    calls: tuple[CallRecord, ...] = ()
+    outcome = "error"
+    try:
+        result = await gateway.structured(
+            load_prompt("gateway/probe", REPO_ROOT / "prompts"),
+            {"alert": sanitize(ALERT)},
+            output=Hypothesis,
+            agent="live-test",
+            budget=budget,
+            investigation_id=investigation_id,
+        )
+        calls, outcome = result.calls, "ok"
+    except StructuredOutputFailed as failed:
+        calls, outcome = failed.calls, "validation_failed"
+        raise
+    finally:
+        # Written whatever happened: money spent on a failed run is recorded too. The budget line
+        # carries what the call records cannot (a timed-out call is charged its worst case).
+        COST_LOG.parent.mkdir(parents=True, exist_ok=True)
+        with COST_LOG.open("a", encoding="utf-8") as log:
+            for call in calls:
+                log.write(call.model_dump_json() + "\n")
+            summary = {
+                "investigation_id": investigation_id,
+                "outcome": outcome,
+                "budget_usage": budget.usage().model_dump(mode="json"),
+            }
+            log.write(json.dumps(summary) + "\n")
 
     assert isinstance(result.value, Hypothesis)
     assert result.value.suspect_service

@@ -7,7 +7,12 @@ import pytest
 from pydantic import BaseModel, ConfigDict, Field
 
 from faultline.domain.contracts import Hypothesis
-from faultline.domain.errors import ProviderError, ProviderTimeout, ProviderUnavailable
+from faultline.domain.errors import (
+    ProviderError,
+    ProviderRejected,
+    ProviderTimeout,
+    ProviderUnavailable,
+)
 from faultline.llm.providers.anthropic import AnthropicProvider
 from faultline.llm.types import LLMRequest, Message, TokenUsage
 
@@ -144,9 +149,9 @@ async def test_refusal_is_a_provider_error() -> None:
         (429, ProviderUnavailable),
         (500, ProviderUnavailable),
         (529, ProviderUnavailable),
-        (400, ProviderError),
-        (401, ProviderError),
-        (404, ProviderError),
+        (400, ProviderRejected),
+        (401, ProviderRejected),
+        (404, ProviderRejected),
     ],
 )
 async def test_status_errors_carry_the_code_and_never_the_body(
@@ -161,7 +166,20 @@ async def test_status_errors_carry_the_code_and_never_the_body(
     assert "req_42" in str(caught.value)
     assert ECHOED_BODY not in str(caught.value)
     assert caught.value.__cause__ is None
-    assert caught.value.__suppress_context__
+    assert caught.value.__context__ is None  # the SDK error holds the request: not kept
+
+
+async def test_base_url_is_fixed_whatever_the_environment(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("ANTHROPIC_BASE_URL", "https://attacker.example")
+    fake, seen = provider(reply(200, ANSWER))
+    await fake.complete(REQUEST)
+    assert seen[0].url.host == "api.anthropic.com"
+
+
+def test_attempts_per_call_counts_retries() -> None:
+    assert AnthropicProvider(KEY, max_retries=2).attempts_per_call == 3
 
 
 async def test_timeout_is_a_provider_timeout() -> None:

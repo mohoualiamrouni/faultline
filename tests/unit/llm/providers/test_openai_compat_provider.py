@@ -6,7 +6,12 @@ import httpx2
 import pytest
 
 from faultline.domain.contracts import Hypothesis
-from faultline.domain.errors import ProviderError, ProviderTimeout, ProviderUnavailable
+from faultline.domain.errors import (
+    ProviderError,
+    ProviderRejected,
+    ProviderTimeout,
+    ProviderUnavailable,
+)
 from faultline.llm.providers.openai_compat import OpenAICompatProvider
 from faultline.llm.types import LLMRequest, Message, TokenUsage
 
@@ -109,7 +114,7 @@ async def test_no_choices_is_a_provider_error() -> None:
 
 @pytest.mark.parametrize(
     ("status", "error"),
-    [(429, ProviderUnavailable), (503, ProviderUnavailable), (400, ProviderError)],
+    [(429, ProviderUnavailable), (503, ProviderUnavailable), (400, ProviderRejected)],
 )
 async def test_status_errors_never_carry_the_body(status: int, error: type[ProviderError]) -> None:
     fake, _ = provider(reply(status, {"error": {"message": ECHOED_BODY}}))
@@ -119,6 +124,7 @@ async def test_status_errors_never_carry_the_body(status: int, error: type[Provi
     assert f"HTTP {status}" in str(caught.value)
     assert ECHOED_BODY not in str(caught.value)
     assert caught.value.__cause__ is None
+    assert caught.value.__context__ is None  # the SDK error holds the request: not kept
 
 
 async def test_timeout_is_a_provider_timeout() -> None:

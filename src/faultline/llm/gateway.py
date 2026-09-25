@@ -18,17 +18,16 @@ prompt id, version and hash, investigation id, cost, attempt, truncated variable
 `llm.call` log line. Neither carries prompt or response text, nor exception messages. A variable
 cut by the length cap is recorded on the call record (`truncations`), the span and a warning log.
 
-Budget: every attempt reserves its worst case (`worst_case_usage`) before the call, so parallel
-callers cannot overshoot a cap together. The reservation is settled with the actual usage when the
-call returns, with the worst case when it times out (the provider may still bill it), and with
-nothing when the provider rejects it.
+Budget: every attempt reserves its worst case (`worst_case_usage`, SDK retries included) before
+the call, so parallel callers cannot overshoot a cap together. The reservation is settled with the
+actual usage when the call returns, with nothing when the provider rejected it unprocessed, and
+with the worst case on any other failure, which may have been billed.
 
 Deferred to M3 (ADR 0001): circuit breaker, fallback model per tier, dev-only response cassette.
 """
 
 import asyncio
 import json
-import math
 import time
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
@@ -41,7 +40,13 @@ from opentelemetry.trace import SpanKind, Status, StatusCode, Tracer
 from pydantic import BaseModel, ValidationError
 
 from faultline.config.models import FaultlineConfig, ModelTier
-from faultline.domain.errors import ConfigError, PromptError, ProviderError, ProviderTimeout
+from faultline.domain.errors import (
+    ConfigError,
+    PromptError,
+    ProviderError,
+    ProviderRejected,
+    ProviderTimeout,
+)
 from faultline.llm import semconv
 from faultline.llm.budgets import BudgetTracker, utc_now
 from faultline.llm.pricing import cost_usd
@@ -178,21 +183,26 @@ class LLMGateway:
         attempt: int,
         truncations: tuple[Truncation, ...],
     ) -> _Attempt[T]:
-        worst = worst_case_usage(request)
+        worst = worst_case_usage(request, context.provider.attempts_per_call)
         worst_usd = cost_usd(request.model, worst, self._config.pricing)
         reservation = await context.budget.reserve_llm_call(worst.total_tokens, worst_usd)
-        # Charged nothing unless the call returns (actual usage) or times out (worst case, since a
-        # timed-out call may still be billed). `settle` never awaits, so this holds on cancellation.
-        charge, charge_usd = TokenUsage(), Decimal(0)
+        # Charged the actual usage when the call returns and nothing when the provider rejected it
+        # unprocessed. Any other failure (timeout, overload, refusal, cancellation, a bug) may have
+        # been billed, so it is charged the worst case. `settle` never awaits: it runs on
+        # cancellation too.
+        charge, charge_usd = worst, worst_usd
         try:
             result = await self._call(context, request, output, attempt, truncations)
-        except ProviderTimeout:
-            charge, charge_usd = worst, worst_usd
+        except ProviderRejected:
+            charge, charge_usd = TokenUsage(), Decimal(0)
+            raise
+        except BaseException as error:
             log.warning(
-                "llm.timeout_charged_worst_case",
+                "llm.failure_charged_worst_case",
                 investigation_id=context.investigation_id,
                 prompt_id=context.prompt.id,
                 attempt=attempt,
+                error_type=type(error).__name__,
                 usd=str(worst_usd),
             )
             raise
@@ -359,22 +369,23 @@ class LLMGateway:
         )
 
 
-# Deliberately pessimistic: about 4 characters make a token in English, so counting one token per
-# 2 characters overestimates the input about twice. Used only to hold a worst case on the budget.
-CHARS_PER_TOKEN_FLOOR = 2
+# An upper bound, not an estimate: one token per character (CJK text and symbol-heavy logs come
+# close to that), a fixed overhead for the hidden structured-output and formatting tokens, and
+# every input token priced as a 1-hour cache write, the highest input price in pricing.yaml.
+WORST_CASE_OVERHEAD_TOKENS = 1024
 
 
-def worst_case_usage(request: LLMRequest) -> TokenUsage:
-    """An upper bound on one call's usage: every input character counted, at the uncached price, and
-    the full `max_output_tokens`. Pure."""
+def worst_case_usage(request: LLMRequest, attempts: int = 1) -> TokenUsage:
+    """An upper bound on the billable usage of one call that may make `attempts` HTTP attempts,
+    each with the full input and `max_output_tokens`. Pure."""
     characters = (
         len(request.system)
         + sum(len(message.content) for message in request.messages)
         + len(json.dumps(request.output_schema))
     )
     return TokenUsage(
-        input_tokens=math.ceil(characters / CHARS_PER_TOKEN_FLOOR),
-        output_tokens=request.max_output_tokens,
+        cache_write_1h_input_tokens=(characters + WORST_CASE_OVERHEAD_TOKENS) * attempts,
+        output_tokens=request.max_output_tokens * attempts,
     )
 
 

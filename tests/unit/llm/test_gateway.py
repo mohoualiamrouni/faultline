@@ -22,6 +22,7 @@ from faultline.domain.errors import (
     ConfigError,
     PromptError,
     ProviderError,
+    ProviderRejected,
     ProviderTimeout,
     SchemaValidationFailed,
 )
@@ -292,8 +293,59 @@ async def test_provider_error_marks_the_span_without_its_message(
     assert span.events == ()  # the exception message is not recorded
     assert secret not in str(attributes(span)) + str(span.status.description)
     assert budget.usage().llm_calls == 1  # a failed call still counts
-    assert budget.usage().usd == 0  # a rejected call is not billed, and its hold is released
-    assert budget.remaining().usd == Decimal("0.50")
+    # Not a rejection: it may have been billed, so the worst case is charged.
+    worst = cost_usd(MODEL, worst_case_usage(fake.requests[0]), config.pricing)
+    assert Decimal(str(budget.usage().usd)) == worst
+
+
+async def test_rejected_call_is_charged_nothing(
+    config: FaultlineConfig, probe: Prompt, spans: InMemorySpanExporter
+) -> None:
+    fake = FakeLLM([ProviderRejected("anthropic: HTTP 400 (request req_1)")])
+    budget = tracker()
+    with pytest.raises(ProviderRejected):
+        await run_probe(make_gateway(config, fake, spans), probe, budget)
+    assert budget.usage().llm_calls == 1
+    assert budget.usage().usd == 0
+    assert budget.remaining().usd == Decimal("0.50")  # the hold was released
+
+
+async def test_cancelled_call_is_charged_its_worst_case(
+    config: FaultlineConfig, probe: Prompt, spans: InMemorySpanExporter
+) -> None:
+    started = asyncio.Event()
+
+    async def hang(request: LLMRequest) -> str:
+        started.set()
+        await asyncio.sleep(5)
+        return VALID
+
+    fake = FakeLLM([hang])
+    budget = tracker()
+    task = asyncio.create_task(run_probe(make_gateway(config, fake, spans), probe, budget))
+    await started.wait()
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    worst = cost_usd(MODEL, worst_case_usage(fake.requests[0]), config.pricing)
+    assert Decimal(str(budget.usage().usd)) == worst
+
+
+def test_worst_case_bounds_every_attempt() -> None:
+    request = LLMRequest(
+        model=MODEL,
+        system="s" * 100,
+        messages=(),
+        max_output_tokens=500,
+        timeout_seconds=1,
+        output_name="X",
+        output_schema={},
+    )
+    one = worst_case_usage(request)
+    three = worst_case_usage(request, attempts=3)
+    assert one.output_tokens == 500
+    assert one.total_input_tokens >= 100  # at least one token per character
+    assert three.total_tokens == 3 * one.total_tokens
 
 
 async def test_plain_string_variable_is_rejected(

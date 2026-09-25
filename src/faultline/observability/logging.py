@@ -19,7 +19,7 @@ from structlog.typing import EventDict, Processor
 from faultline.security.redaction import REDACTED, redact_secrets
 
 # Provider SDKs and their HTTP stacks.
-QUIET_LOGGERS = ("anthropic", "openai", "httpx", "httpx2", "httpcore")
+QUIET_LOGGERS = ("anthropic", "openai", "httpx", "httpx2", "httpcore", "httpcore2")
 _SECRET_KEY = re.compile(
     r"(api[_-]?key|token|secret|password|passwd|authorization|cookie|credential)", re.IGNORECASE
 )

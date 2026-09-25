@@ -33,6 +33,11 @@ class ProviderUnavailable(ProviderError):
     """A model provider is unreachable, timed out, or kept failing after retries."""
 
 
+class ProviderRejected(ProviderError):
+    """The provider refused the request before processing it (a 4xx other than 408, 409 and 429).
+    Nothing was generated, so nothing is billed."""
+
+
 class ProviderTimeout(ProviderUnavailable):
     """A model call timed out. The provider may still bill it: the budget charges the worst case."""
 

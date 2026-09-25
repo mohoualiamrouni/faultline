@@ -6,7 +6,12 @@ from pydantic import AnyHttpUrl, SecretStr
 from faultline.config.models import load_config
 from faultline.config.settings import Settings
 from faultline.domain.errors import ConfigError
-from faultline.llm.factory import build_gateway, build_providers, check_sdk_logging
+from faultline.llm.factory import (
+    FORBIDDEN_SDK_VARIABLES,
+    build_gateway,
+    build_providers,
+    check_sdk_environment,
+)
 from faultline.llm.providers.anthropic import AnthropicProvider
 from faultline.llm.providers.openai_compat import OpenAICompatProvider
 from faultline.observability.logging import QUIET_LOGGERS, configure_logging
@@ -17,11 +22,17 @@ def settings(**overrides: object) -> Settings:
     return Settings(_env_file=None, config_dir=REPO_ROOT / "config").model_copy(update=overrides)
 
 
-@pytest.mark.parametrize("variable", ["ANTHROPIC_LOG", "OPENAI_LOG"])
-def test_sdk_debug_logging_refuses_to_start(variable: str) -> None:
+@pytest.mark.parametrize("variable", sorted(FORBIDDEN_SDK_VARIABLES))
+def test_forbidden_sdk_variables_refuse_to_start(variable: str) -> None:
     with pytest.raises(ConfigError, match=f"unset {variable}"):
-        check_sdk_logging({variable: "debug"})
-    check_sdk_logging({variable: ""})
+        check_sdk_environment({variable: "set"})
+    check_sdk_environment({variable: ""})
+
+
+def test_forbidden_list_covers_redirects_and_debug_logs() -> None:
+    assert {"ANTHROPIC_LOG", "OPENAI_LOG", "ANTHROPIC_BASE_URL", "OPENAI_ORG_ID"} <= set(
+        FORBIDDEN_SDK_VARIABLES
+    )
 
 
 def test_providers_are_built_only_when_configured() -> None:
@@ -55,5 +66,8 @@ def test_sdk_loggers_stay_at_warning_even_at_debug() -> None:
         configure_logging(logging.DEBUG)
         for name in QUIET_LOGGERS:
             assert logging.getLogger(name).getEffectiveLevel() == logging.WARNING
+        # Child loggers inherit it, including the real HTTP stack names.
+        assert logging.getLogger("httpcore2.http11").getEffectiveLevel() >= logging.WARNING
+        assert logging.getLogger("anthropic._base_client").getEffectiveLevel() >= logging.WARNING
     finally:
         root.handlers, root.level = saved
