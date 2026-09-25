@@ -39,6 +39,9 @@ All notable changes to this project are recorded here. Format:
   start with `ANTHROPIC_LOG` or `OPENAI_LOG` set. The budget holds each call's worst case while
   it is in flight, and charges a timed-out call at its worst case. `make test-live` runs one paid
   fast-tier call and appends its cost to `data/live/cost-log.jsonl`.
+- Call records carry `reserved_tokens` and `reserved_usd` (the worst case held on the budget)
+  next to the actual usage and cost. ADR 0003 records typed parameters per tool, implemented
+  in M1.
 - `faultline.security.sanitize`: prompt variables must be `SanitizedText` (invisible and control
   and format characters removed after NFKC normalization, secrets and e-mail addresses masked,
   length capped with the cut recorded on the call record). Secret patterns moved

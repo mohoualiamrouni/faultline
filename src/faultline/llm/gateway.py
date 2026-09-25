@@ -48,7 +48,7 @@ from faultline.domain.errors import (
     ProviderTimeout,
 )
 from faultline.llm import semconv
-from faultline.llm.budgets import BudgetTracker, utc_now
+from faultline.llm.budgets import BudgetTracker, Reservation, utc_now
 from faultline.llm.pricing import cost_usd
 from faultline.llm.provider import LLMProvider
 from faultline.llm.types import (
@@ -192,7 +192,7 @@ class LLMGateway:
         # cancellation too.
         charge, charge_usd = worst, worst_usd
         try:
-            result = await self._call(context, request, output, attempt, truncations)
+            result = await self._call(context, request, output, attempt, truncations, reservation)
         except ProviderRejected:
             charge, charge_usd = TokenUsage(), Decimal(0)
             raise
@@ -219,6 +219,7 @@ class LLMGateway:
         output: type[T],
         attempt: int,
         truncations: tuple[Truncation, ...],
+        reservation: Reservation,
     ) -> _Attempt[T]:
         timeout = min(request.timeout_seconds, context.budget.seconds_left())
         request = request.model_copy(update={"timeout_seconds": max(timeout, 0.001)})
@@ -274,6 +275,8 @@ class LLMGateway:
                 latency_seconds=latency,
                 usage=response.usage,
                 usd=usd,
+                reserved_tokens=reservation.tokens,
+                reserved_usd=reservation.usd,
                 validation_failure=failure,
                 truncations=truncations,
                 constrained_decoding=response.constrained,

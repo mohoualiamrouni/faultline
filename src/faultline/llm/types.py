@@ -175,7 +175,11 @@ class CallRecord(_Frozen):
     started_at: UtcDatetime
     latency_seconds: Annotated[float, Field(ge=0)]
     usage: TokenUsage
-    usd: Annotated[Decimal, Field(ge=0)]
+    usd: Annotated[Decimal, Field(ge=0)]  # charged: the actual cost of this call
+    # Held on the budget while the call was in flight (`worst_case_usage`). The gap between the two
+    # measures how loose the worst case is (M0 plan, risk 16).
+    reserved_tokens: Annotated[int, Field(ge=0)] = 0
+    reserved_usd: Annotated[Decimal, Field(ge=0)] = Decimal(0)
     validation_failure: ValidationFailure | None = None
     truncations: tuple[Truncation, ...] = ()
     constrained_decoding: bool = True

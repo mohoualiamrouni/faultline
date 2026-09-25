@@ -30,6 +30,7 @@ FORBIDDEN_SDK_VARIABLES: dict[str, str] = {
     "ANTHROPIC_BASE_URL": "it could redirect prompts and the API key to another host",
     "ANTHROPIC_CUSTOM_HEADERS": "it adds headers to every request",
     "OPENAI_CUSTOM_HEADERS": "it adds headers to every request",
+    "OPENAI_BASE_URL": "the local tier's URL comes from FAULTLINE_LOCAL_LLM_BASE_URL only",
     "OPENAI_ORG_ID": "it is sent to the local server as a header",
     "OPENAI_PROJECT_ID": "it is sent to the local server as a header",
 }

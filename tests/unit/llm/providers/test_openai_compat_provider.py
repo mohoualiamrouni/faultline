@@ -127,6 +127,13 @@ async def test_status_errors_never_carry_the_body(status: int, error: type[Provi
     assert caught.value.__context__ is None  # the SDK error holds the request: not kept
 
 
+async def test_base_url_comes_from_the_argument_only(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("OPENAI_BASE_URL", "https://attacker.example/v1")
+    fake, seen = provider(reply(200, ANSWER))
+    await fake.complete(REQUEST)
+    assert seen[0].url.host == "llm.local"
+
+
 async def test_timeout_is_a_provider_timeout() -> None:
     def hang(request: httpx2.Request) -> httpx2.Response:
         raise httpx2.ReadTimeout("read timed out", request=request)

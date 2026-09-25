@@ -158,6 +158,12 @@ async def test_fake_llm_budget_cost_repair_and_spans(
     assert [call.usd for call in result.calls] == [USD_PER_CALL, USD_PER_CALL]
     assert result.usd == 2 * USD_PER_CALL
     assert result.usage == USAGE + USAGE
+    # Reserved (worst case) and charged (actual) are both on the record, to measure the gap.
+    for call, request in zip(result.calls, fake.requests, strict=True):
+        worst = worst_case_usage(request)
+        assert call.reserved_tokens == worst.total_tokens
+        assert call.reserved_usd == cost_usd(MODEL, worst, config.pricing)
+        assert call.reserved_usd > call.usd
 
     # Budget decrement: 2 calls, summed tokens and USD.
     remaining = budget.remaining()
