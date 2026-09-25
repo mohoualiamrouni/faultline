@@ -53,7 +53,8 @@ All notable changes to this project are recorded here. Format:
   pinned with their digests in `deploy/images.txt`; `make up`, `make down`, `make check-arch`,
   `make compose-config`, and a free-disk guard.
 - OpenTelemetry Demo 3.1.0 (`deploy/otel-demo/`): `fetch.sh` downloads the release and checks
-  its SHA-256, `demo.env` pins `DEMO_VERSION` and `IMAGE_VERSION`, and an overlay adds
+  its SHA-256 and the commit its tar header embeds (`verify_archive.sh` compares an archive
+  with that commit before a checksum is ever updated), `demo.env` pins `DEMO_VERSION` and `IMAGE_VERSION`, and an overlay adds
   Alertmanager with an always-firing watchdog rule and publishes six loopback-only ports. All 29
   images are pinned with digests. New targets: `make demo-fetch`, `demo-config`, `demo-up`,
   `demo-down`, `demo-alert-test`.
@@ -61,5 +62,6 @@ All notable changes to this project are recorded here. Format:
 - GitHub Actions CI (`check`, `verify-frozen`) and pre-commit hooks.
 - `make check-frozen-diff`: pull requests fail on any change under `evals/datasets/frozen/`;
   `.github/CODEOWNERS` covers that directory.
+- README quickstart: requirements, installation, configuration, and every command.
 - ADRs 0001 to 0003 (Proposed).
 - MIT license.

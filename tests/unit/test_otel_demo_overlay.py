@@ -2,10 +2,12 @@
 
 import hashlib
 import importlib.util
+import io
 import os
 import re
 import stat
 import subprocess
+import tarfile
 from datetime import UTC, datetime
 from pathlib import Path
 from types import ModuleType
@@ -209,17 +211,32 @@ def test_alert_names_are_read_from_labels() -> None:
     assert "FaultlineWatchdog" in names
 
 
-# fetch.sh, offline: a fake curl on PATH, a temporary data root
+# fetch.sh and verify_archive.sh, offline: a fake curl on PATH, local archives and repositories
+
+PINNED_COMMIT = (DEMO / "COMMIT").read_text(encoding="utf-8").strip()
 
 
-def run_fetch(tmp_path: Path, curl_body: str) -> subprocess.CompletedProcess[str]:
+def make_archive(path: Path, commit: str, files: dict[str, str]) -> Path:
+    """A .tar.gz whose pax header embeds `commit`, as `git archive` (and GitHub) write it."""
+    with tarfile.open(
+        path, "w:gz", format=tarfile.PAX_FORMAT, pax_headers={"comment": commit}
+    ) as tar:
+        for name, content in files.items():
+            data = content.encode()
+            info = tarfile.TarInfo(f"opentelemetry-demo-{VERSION}/{name}")
+            info.size = len(data)
+            tar.addfile(info, io.BytesIO(data))
+    return path
+
+
+def run_fetch(tmp_path: Path, archive: Path) -> subprocess.CompletedProcess[str]:
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir(exist_ok=True)
     fake_curl = bin_dir / "curl"
-    # Writes `curl_body` to the file after -o, like curl would write the tarball.
+    # Copies the prepared archive to the file after -o, like curl would write the download.
     fake_curl.write_text(
         "#!/usr/bin/env bash\nwhile [[ $# -gt 0 ]]; do\n"
-        '  if [[ $1 == -o ]]; then printf %s "$FAKE_BODY" > "$2"; shift; fi; shift\ndone\n',
+        '  if [[ $1 == -o ]]; then cp "$FAKE_ARCHIVE" "$2"; shift; fi; shift\ndone\n',
         encoding="utf-8",
     )
     fake_curl.chmod(fake_curl.stat().st_mode | stat.S_IEXEC)
@@ -227,7 +244,7 @@ def run_fetch(tmp_path: Path, curl_body: str) -> subprocess.CompletedProcess[str
         **os.environ,
         "PATH": f"{bin_dir}:{os.environ['PATH']}",
         "FAULTLINE_DATA_ROOT": str(tmp_path / "data"),
-        "FAKE_BODY": curl_body,
+        "FAKE_ARCHIVE": str(archive),
     }
     return subprocess.run(  # noqa: S603 (fixed script path)
         ["bash", str(DEMO / "fetch.sh")],  # noqa: S607
@@ -239,11 +256,36 @@ def run_fetch(tmp_path: Path, curl_body: str) -> subprocess.CompletedProcess[str
     )
 
 
-def test_fetch_rejects_a_tarball_with_the_wrong_checksum(tmp_path: Path) -> None:
-    result = run_fetch(tmp_path, "not the release")
+def test_commit_file_is_a_full_sha() -> None:
+    assert re.fullmatch(r"[0-9a-f]{40}", PINNED_COMMIT)
+
+
+def test_mismatch_with_the_pinned_commit_points_to_verification(tmp_path: Path) -> None:
+    archive = make_archive(tmp_path / "regenerated.tar.gz", PINNED_COMMIT, {"README.md": "x"})
+    result = run_fetch(tmp_path, archive)
     assert result.returncode == 1
     assert "checksum mismatch" in result.stderr
+    assert f"still embeds the pinned commit {PINNED_COMMIT}" in result.stderr
+    assert "Do not update SHA256 yet" in result.stderr
+    assert "verify_archive.sh" in result.stderr
     assert not (tmp_path / "data" / "otel-demo" / VERSION).exists()
+
+
+def test_mismatch_with_another_commit_is_not_the_release(tmp_path: Path) -> None:
+    other = "0" * 40
+    archive = make_archive(tmp_path / "other.tar.gz", other, {"README.md": "x"})
+    result = run_fetch(tmp_path, archive)
+    assert result.returncode == 1
+    assert f"embeds commit '{other}', not the pinned" in result.stderr
+    assert "not the pinned release" in result.stderr
+
+
+def test_mismatch_without_a_commit_header_is_not_the_release(tmp_path: Path) -> None:
+    archive = tmp_path / "plain.tar.gz"
+    archive.write_bytes(b"not even a tarball")
+    result = run_fetch(tmp_path, archive)
+    assert result.returncode == 1
+    assert "embeds commit 'none'" in result.stderr
 
 
 def test_fetch_is_idempotent_when_already_verified(tmp_path: Path) -> None:
@@ -251,18 +293,104 @@ def test_fetch_is_idempotent_when_already_verified(tmp_path: Path) -> None:
     dest = tmp_path / "data" / "otel-demo" / VERSION
     dest.mkdir(parents=True)
     (dest / ".faultline-sha256").write_text(expected + "\n", encoding="utf-8")
-    result = run_fetch(tmp_path, "would fail the checksum if downloaded")
+    missing = tmp_path / "never-downloaded.tar.gz"
+    result = run_fetch(tmp_path, missing)
     assert result.returncode == 0, result.stderr
     assert "already fetched and verified" in result.stdout
 
 
-def test_fetch_refetches_when_the_marker_does_not_match(tmp_path: Path) -> None:
+def test_fetch_keeps_the_old_copy_when_a_download_fails(tmp_path: Path) -> None:
     dest = tmp_path / "data" / "otel-demo" / VERSION
     dest.mkdir(parents=True)
     (dest / ".faultline-sha256").write_text(hashlib.sha256(b"old").hexdigest(), encoding="utf-8")
-    result = run_fetch(tmp_path, "tampered")
+    archive = make_archive(tmp_path / "tampered.tar.gz", "1" * 40, {"README.md": "x"})
+    result = run_fetch(tmp_path, archive)
     assert result.returncode == 1
-    assert (dest / ".faultline-sha256").exists()  # the old copy is left alone on failure
+    assert (dest / ".faultline-sha256").exists()
+
+
+def git(repo: Path, *args: str) -> str:
+    return subprocess.run(  # noqa: S603
+        ["git", "-C", str(repo), *args],  # noqa: S607
+        capture_output=True,
+        text=True,
+        check=True,
+        timeout=30,
+        env={
+            **os.environ,
+            "GIT_AUTHOR_NAME": "t",
+            "GIT_AUTHOR_EMAIL": "t@example.invalid",
+            "GIT_COMMITTER_NAME": "t",
+            "GIT_COMMITTER_EMAIL": "t@example.invalid",
+        },
+    ).stdout.strip()
+
+
+@pytest.fixture
+def upstream(tmp_path: Path) -> tuple[Path, str]:
+    """A local stand-in for the upstream repository, with one commit."""
+    repo = tmp_path / "upstream"
+    repo.mkdir()
+    git(repo, "init", "-q")
+    git(repo, "config", "uploadpack.allowAnySHA1InWant", "true")
+    (repo / "README.md").write_text("demo\n", encoding="utf-8")
+    (repo / "src").mkdir()
+    (repo / "src" / "app.py").write_text("print('shop')\n", encoding="utf-8")
+    git(repo, "add", ".")
+    git(repo, "commit", "-q", "-m", "release")
+    return repo, git(repo, "rev-parse", "HEAD")
+
+
+def run_verify(archive: Path, commit: str, repo: Path) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(  # noqa: S603
+        ["bash", str(DEMO / "verify_archive.sh"), str(archive), commit],  # noqa: S607
+        capture_output=True,
+        text=True,
+        timeout=60,
+        check=False,
+        env={**os.environ, "FAULTLINE_DEMO_REPO": f"file://{repo}"},
+    )
+
+
+def test_verify_accepts_an_archive_with_the_commit_content(
+    tmp_path: Path, upstream: tuple[Path, str]
+) -> None:
+    repo, commit = upstream
+    archive = tmp_path / "release.tar.gz"
+    archive.write_bytes(
+        subprocess.run(  # noqa: S603
+            [  # noqa: S607
+                "git",
+                "-C",
+                str(repo),
+                "archive",
+                "--format=tar.gz",
+                f"--prefix=opentelemetry-demo-{VERSION}/",
+                commit,
+            ],
+            capture_output=True,
+            check=True,
+            timeout=30,
+        ).stdout
+    )
+    result = run_verify(archive, commit, repo)
+    assert result.returncode == 0, result.stderr
+    assert f"identical content: the archive is commit {commit}" in result.stdout
+    assert hashlib.sha256(archive.read_bytes()).hexdigest() in result.stdout
+
+
+def test_verify_rejects_an_archive_with_different_content(
+    tmp_path: Path, upstream: tuple[Path, str]
+) -> None:
+    repo, commit = upstream
+    archive = make_archive(
+        tmp_path / "altered.tar.gz",
+        commit,
+        {"README.md": "demo\n", "src/app.py": "print('evil')\n"},
+    )
+    result = run_verify(archive, commit, repo)
+    assert result.returncode == 1
+    assert "do not update SHA256" in result.stderr
 
 
 # Makefile

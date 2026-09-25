@@ -1,26 +1,104 @@
 # Faultline
 
 Evidence-grounded, multi-agent incident investigator for microservices, evaluated with chaos
-engineering. Work in progress: milestone M0 (foundations), see `docs/MILESTONES.md`.
+engineering. When an alert fires, specialist agents gather evidence from metrics, logs, traces,
+change history and source code, test competing root-cause hypotheses, and write a report in which
+every claim cites a replayable query. Every evaluation incident is injected on purpose, so the true
+root cause is known.
+
+Status: milestone M0 (foundations) in progress, see `docs/MILESTONES.md`. What runs today needs no
+container and no paid API: the domain contracts, configuration, the prompt loader, and the LLM
+gateway with its budgets, cost accounting, validation repair and traces, driven by a scripted fake
+model in the tests.
+
+## Requirements
+
+- Linux or WSL 2. Developed on ARM64 under WSL 2 (`docs/ENVIRONMENT.md`); x86-64 Linux runs the CI.
+- [uv](https://docs.astral.sh/uv/) 0.12 or later. It installs Python 3.12 if needed.
+- GNU make, bash, git, curl.
+- Later, not for the quickstart: Docker Engine with Compose 2.24 or later (for the service stacks),
+  and an Anthropic API key (for `make test-live` only).
 
 ## Quickstart
 
-Requirements: Linux or WSL 2, [uv](https://docs.astral.sh/uv/) 0.12 or later, GNU make, git.
-
 ```bash
-make setup    # install locked dependencies and the pre-commit hooks
-make check    # format check, lint, typecheck, unit tests
+git clone https://github.com/mohoualiamrouni/faultline.git
+cd faultline
+make setup    # install the locked dependencies and the pre-commit hooks
+make check    # format check, lint, strict type check, unit tests
 uv run faultline --help
 ```
 
-`make help` lists every target. Targets for later milestones print `not implemented yet (<milestone>)`.
+`make check` makes no network call, starts no container and calls no paid API (CLAUDE.md rule 7).
+It is the command CI runs on every push.
+
+## Configuration
+
+Settings come from environment variables, then from a `.env` file in the working directory, then
+from defaults (`src/faultline/config/settings.py`). Model tiers, prices and budgets live in
+`config/*.yaml`.
+
+```bash
+cp .env.example .env               # every variable, documented; never commit .env
+uv run faultline config show       # resolved settings and YAML configuration, secrets masked
+```
+
+Nothing in the quickstart needs a secret. `ANTHROPIC_API_KEY` is read only when a model is called.
+The provider factory refuses to start when `ANTHROPIC_LOG`, `OPENAI_LOG`, `ANTHROPIC_BASE_URL`,
+`OPENAI_BASE_URL` or the SDKs' custom header and organization variables are set, since those would
+log prompts or send them elsewhere.
+
+## Commands
+
+`make help` prints this list from the Makefile.
+
+### Development: no container, no paid API
+
+| Command | What it does |
+| --- | --- |
+| `make setup` | Install the locked dependencies (`uv sync --locked`) and the pre-commit hooks |
+| `make check` | Format check, lint (ruff), type check (mypy, strict on `src/`), unit tests |
+| `make fmt` | Format and autofix the Python code |
+| `make test` | Unit tests only |
+| `make verify-frozen` | Check the frozen evaluation data against its SHA-256 manifest (no data until M2) |
+| `make check-frozen-diff` | Fail if `evals/datasets/frozen/` differs from `BASE` (default `origin/main`) |
+| `make compose-config` | Validate the compose files, pulling nothing |
+| `uv run faultline version` | Print the installed version |
+| `uv run faultline config show` | Print the resolved configuration, secrets masked |
+| `uv run faultline verify-frozen` | Same check as `make verify-frozen` |
+
+### Paid API
+
+| Command | What it does |
+| --- | --- |
+| `make test-live` | One call to the fast tier through the real gateway; skipped without `ANTHROPIC_API_KEY`. Worst case 0.035 USD per run, typically under 0.01 USD; each run appends its cost to `data/live/cost-log.jsonl` |
+
+### Containers: written, not yet run on the development machine
+
+These start local services on 127.0.0.1 only. Both refuse to start when the Windows disk that backs
+WSL has too little free space (`deploy/disk_guard.sh`).
+
+| Command | What it does |
+| --- | --- |
+| `make up` / `make down` | Postgres with pgvector and Redis; Phoenix (LLM traces, port 6006), Prometheus (19090) and Grafana (13000) for Faultline itself. Needs 8 GB free |
+| `make check-arch` | Check every pinned image against its registry: same digest, `linux/arm64` still present |
+| `make demo-fetch` | Download the OpenTelemetry Demo 3.1.0 and verify its SHA-256 and commit |
+| `make demo-config` | Render the Faultline overlay and fail if any resolved image is not pinned |
+| `make demo-up` / `make demo-down` | The demo with Alertmanager added; shop at http://localhost:8080/, flags at `/feature`. Needs 20 GB free |
+| `make demo-alert-test` | Post a synthetic alert and wait for it and the always-firing watchdog in Alertmanager |
+
+### Later milestones
+
+`make test-int` (M1), `make chaos-campaign` (M2), `make eval-smoke` and `make eval-dev` (M3) print
+`not implemented yet (<milestone>)` and exit 0.
 
 ## Documentation
 
 - `docs/SPEC.md`: behavior and architecture
 - `docs/EVALS.md`: how quality is measured
-- `docs/MILESTONES.md`: plan and status
+- `docs/MILESTONES.md`: plan and status; `docs/plans/M0.md`: the current milestone in detail
 - `docs/adr/`: architecture decisions
+- `docs/ENVIRONMENT.md`: the development machine and its constraints
 
 ## License
 
