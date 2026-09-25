@@ -8,12 +8,18 @@ One call to `structured`:
 3. reserves the call on the investigation budget, calls the provider under a timeout capped by the
    time left before the deadline, prices the usage and records it on the budget;
 4. validates the response against the output model; on failure, sends the repair turn
-   (`prompts/gateway/repair.yaml`) with the validation errors and tries once more, then raises
-   `StructuredOutputFailed`.
+   (`prompts/gateway/repair.yaml`) and tries once more, then raises `StructuredOutputFailed`. The
+   invalid answer is untrusted (it may echo hostile telemetry): it goes back sanitized and
+   JSON-encoded inside the repair prompt, never as an assistant turn, and the error list is built
+   from the schema only (`describe_errors_for_repair`).
 
 Each attempt is one span with the OpenTelemetry GenAI attributes and Faultline's own (agent,
-prompt id, version and hash, investigation id, cost, attempt), and one `llm.call` log line. Neither
-carries prompt or response text. Every attempt is charged to the budget, including failed ones.
+prompt id, version and hash, investigation id, cost, attempt, truncated variables), and one
+`llm.call` log line. Neither carries prompt or response text, nor exception messages. Every attempt
+counts as a call on the budget; the tokens and USD of an attempt that returned are charged, while an
+attempt that failed or timed out has no reported usage and is charged nothing (slice 7 revisits
+timeouts, which a provider may still bill). A variable cut by the length cap is recorded on the
+call record (`truncations`), the span and a warning log line.
 
 Deferred to M3 (ADR 0001): circuit breaker, fallback model per tier, dev-only response cassette.
 """
@@ -42,6 +48,7 @@ from faultline.llm.types import (
     Message,
     StructuredOutputFailed,
     StructuredResult,
+    Truncation,
     ValidationFailure,
     describe_errors_for_repair,
     describe_validation_error,
@@ -83,6 +90,10 @@ class LLMGateway:
         tracer: Tracer | None = None,
         clock: Callable[[], datetime] = utc_now,
     ) -> None:
+        for name, tier in config.models.tiers.items():
+            # Fail at startup, not after a paid call: an unpriced call cannot be charged.
+            if tier.model not in config.pricing.models:
+                raise ConfigError(f"tier {name}: no price for model {tier.model!r} in pricing.yaml")
         self._config = config
         self._providers = dict(providers)
         self._repair = load_prompt(REPAIR_PROMPT_ID, prompts_dir)
@@ -120,6 +131,7 @@ class LLMGateway:
         context = _CallContext(prompt, tier, provider, agent, investigation_id, budget)
 
         messages = [Message(role="user", content=rendered.user)]
+        truncations = _truncations(variables)
         calls: list[CallRecord] = []
         for attempt in range(1, MAX_ATTEMPTS + 1):
             request = LLMRequest(
@@ -131,20 +143,20 @@ class LLMGateway:
                 output_name=output.__name__,
                 output_schema=output.model_json_schema(),
             )
-            result = await self._attempt(context, request, output, attempt)
+            result = await self._attempt(context, request, output, attempt, truncations)
             calls.append(result.record)
             if not isinstance(result.outcome, ValidationError):
                 return StructuredResult(value=result.outcome, calls=tuple(calls))
+            repair_variables = {
+                "output_name": sanitize(output.__name__),
+                "previous_answer": sanitize(result.response.text),
+                "errors": sanitize(describe_errors_for_repair(result.outcome, output)),
+            }
             repair = self._repair.render(
-                {
-                    "output_name": output.__name__,
-                    "errors": sanitize(describe_errors_for_repair(result.outcome)).text,
-                }
+                {name: value.text for name, value in repair_variables.items()}
             )
-            messages += [
-                Message(role="assistant", content=result.response.text),
-                Message(role="user", content=repair.user),
-            ]
+            messages = [messages[0], Message(role="user", content=repair.user)]
+            truncations = _truncations(variables) + _truncations(repair_variables, "repair.")
         raise StructuredOutputFailed(
             f"prompt {prompt.id}: output failed {output.__name__} validation "
             f"after {MAX_ATTEMPTS} attempts",
@@ -152,7 +164,12 @@ class LLMGateway:
         )
 
     async def _attempt[T: BaseModel](
-        self, context: _CallContext, request: LLMRequest, output: type[T], attempt: int
+        self,
+        context: _CallContext,
+        request: LLMRequest,
+        output: type[T],
+        attempt: int,
+        truncations: tuple[Truncation, ...],
     ) -> _Attempt[T]:
         await context.budget.reserve_llm_call()
         timeout = min(request.timeout_seconds, context.budget.seconds_left())
@@ -178,6 +195,10 @@ class LLMGateway:
                 raise error from timeout_error
             except ProviderError as provider_error:
                 self._fail_span(span, provider_error, context, attempt)
+                raise
+            except Exception as unexpected:
+                # Not a provider error: still marked on the span by class name, then re-raised.
+                self._fail_span(span, unexpected, context, attempt)
                 raise
             latency = time.perf_counter() - started
 
@@ -207,6 +228,7 @@ class LLMGateway:
                 usage=response.usage,
                 usd=usd,
                 validation_failure=failure,
+                truncations=truncations,
             )
             span.set_attributes(self._response_attributes(response, record))
         log.info(
@@ -224,6 +246,16 @@ class LLMGateway:
             latency_seconds=round(latency, 3),
             validation_causes=[str(cause) for cause in failure.causes] if failure else [],
         )
+        for truncation in truncations:
+            log.warning(
+                "llm.variable_truncated",
+                investigation_id=context.investigation_id,
+                prompt_id=context.prompt.id,
+                attempt=attempt,
+                variable=truncation.variable,
+                original_chars=truncation.original_chars,
+                truncated_chars=truncation.truncated_chars,
+            )
         return _Attempt(response, record, outcome)
 
     @staticmethod
@@ -263,6 +295,10 @@ class LLMGateway:
             attributes[semconv.GEN_AI_RESPONSE_ID] = response.response_id
         if response.finish_reason:
             attributes[semconv.GEN_AI_RESPONSE_FINISH_REASONS] = [response.finish_reason]
+        if record.truncations:
+            attributes[semconv.FAULTLINE_TRUNCATED_VARIABLES] = [
+                truncation.variable for truncation in record.truncations
+            ]
         if record.validation_failure:
             attributes[semconv.FAULTLINE_VALIDATION_CAUSES] = [
                 str(cause) for cause in record.validation_failure.causes
@@ -270,9 +306,7 @@ class LLMGateway:
         return attributes
 
     @staticmethod
-    def _fail_span(
-        span: trace.Span, error: ProviderError, context: _CallContext, attempt: int
-    ) -> None:
+    def _fail_span(span: trace.Span, error: Exception, context: _CallContext, attempt: int) -> None:
         error_type = type(error).__name__
         span.set_attribute(semconv.ERROR_TYPE, error_type)
         span.set_status(Status(StatusCode.ERROR, error_type))
@@ -284,3 +318,17 @@ class LLMGateway:
             attempt=attempt,
             error_type=error_type,
         )
+
+
+def _truncations(
+    variables: Mapping[str, SanitizedText], prefix: str = ""
+) -> tuple[Truncation, ...]:
+    return tuple(
+        Truncation(
+            variable=f"{prefix}{name}",
+            original_chars=value.original_chars,
+            truncated_chars=value.truncated_chars,
+        )
+        for name, value in sorted(variables.items())
+        if value.truncated
+    )

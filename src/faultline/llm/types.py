@@ -148,6 +148,14 @@ def describe_validation_error(error: ValidationError) -> ValidationFailure:
     )
 
 
+class Truncation(_Frozen):
+    """A prompt variable that the length cap cut (`SanitizedText.truncated`). Never silent."""
+
+    variable: str  # repair variables are prefixed `repair.`
+    original_chars: Annotated[int, Field(ge=0)]
+    truncated_chars: Annotated[int, Field(gt=0)]
+
+
 class CallRecord(_Frozen):
     """One provider call (one attempt), as the gateway accounts for it."""
 
@@ -166,6 +174,12 @@ class CallRecord(_Frozen):
     usage: TokenUsage
     usd: Annotated[Decimal, Field(ge=0)]
     validation_failure: ValidationFailure | None = None
+    truncations: tuple[Truncation, ...] = ()
+
+    @property
+    def truncated(self) -> bool:
+        """True when any variable of this call was cut by the length cap."""
+        return bool(self.truncations)
 
 
 @dataclass(frozen=True)
@@ -192,9 +206,47 @@ class StructuredOutputFailed(SchemaValidationFailed):
         self.calls = tuple(calls)
 
 
-def describe_errors_for_repair(error: ValidationError) -> str:
-    """One line per error, `path: message`, without the input values. Pure."""
-    return "\n".join(
-        f"{'.'.join(str(part) for part in detail['loc']) or '(root)'}: {detail['msg']}"
-        for detail in error.errors(include_url=False, include_input=False, include_context=False)
-    )
+_REPAIR_MESSAGES: dict[str, str] = {
+    "json_invalid": "not valid JSON",
+    "missing": "required field is missing",
+    "extra_forbidden": "unexpected field",
+}
+_UNKNOWN_FIELD = "<unknown field>"
+
+
+def schema_field_names(schema: JsonValue) -> frozenset[str]:
+    """Every property name anywhere in a JSON schema, including `$defs`. Pure."""
+    names: set[str] = set()
+    if isinstance(schema, dict):
+        properties = schema.get("properties")
+        if isinstance(properties, dict):
+            names.update(properties)
+        for value in schema.values():
+            names |= schema_field_names(value)
+    elif isinstance(schema, list):
+        for item in schema:
+            names |= schema_field_names(item)
+    return frozenset(names)
+
+
+def describe_errors_for_repair(error: ValidationError, output: type[BaseModel]) -> str:
+    """One `path: problem` line per error, built only from the schema and pydantic's error type.
+
+    The model wrote the invalid answer, possibly echoing hostile telemetry, so nothing it wrote is
+    copied: not the input values, not pydantic's messages (a custom validator can quote the input),
+    and not the names of fields the schema does not define (an extra key can be an instruction).
+    Pure.
+    """
+    known = schema_field_names(output.model_json_schema())
+    lines = []
+    for detail in error.errors(include_url=False, include_input=False, include_context=False):
+        location = detail["loc"]
+        if detail["type"] == "extra_forbidden":
+            location = location[:-1]  # the extra key itself is model text
+        path = ".".join(
+            str(part) if isinstance(part, int) or part in known else _UNKNOWN_FIELD
+            for part in location
+        )
+        problem = _REPAIR_MESSAGES.get(detail["type"], f"invalid value ({detail['type']})")
+        lines.append(f"{path or '(root)'}: {problem}")
+    return "\n".join(lines)

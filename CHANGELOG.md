@@ -33,7 +33,8 @@ All notable changes to this project are recorded here. Format:
   GenAI attributes plus prompt id, version, hash, cost and attempt. `FakeLLM` scripts providers
   in tests.
 - `faultline.security.sanitize`: prompt variables must be `SanitizedText` (invisible and control
-  characters removed, secrets and e-mail addresses masked, length capped). Secret patterns moved
+  and format characters removed after NFKC normalization, secrets and e-mail addresses masked,
+  length capped with the cut recorded on the call record). Secret patterns moved
   to `faultline.security.redaction`, shared with the log renderer.
 - `faultline.llm.types.RepairCause` and `ValidationFailure`: the cause of each validation repair
   (invalid JSON, extra field, missing field, invalid type, constraint).
