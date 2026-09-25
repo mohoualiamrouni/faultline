@@ -86,6 +86,9 @@ class LLMResponse(_Frozen):
     model: str | None = None  # the model that answered, as the provider reports it
     response_id: str | None = None
     finish_reason: str | None = None
+    # False when the provider could not constrain decoding to the output schema (see
+    # `faultline.llm.providers.anthropic`); the gateway's validation and repair still apply.
+    constrained: bool = True
 
 
 class RepairCause(StrEnum):
@@ -175,6 +178,7 @@ class CallRecord(_Frozen):
     usd: Annotated[Decimal, Field(ge=0)]
     validation_failure: ValidationFailure | None = None
     truncations: tuple[Truncation, ...] = ()
+    constrained_decoding: bool = True
 
     @property
     def truncated(self) -> bool:

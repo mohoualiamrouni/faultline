@@ -33,6 +33,10 @@ class ProviderUnavailable(ProviderError):
     """A model provider is unreachable, timed out, or kept failing after retries."""
 
 
+class ProviderTimeout(ProviderUnavailable):
+    """A model call timed out. The provider may still bill it: the budget charges the worst case."""
+
+
 class PromptError(FaultlineError):
     """A prompt file is missing, invalid, or failed to render."""
 

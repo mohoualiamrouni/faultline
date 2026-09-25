@@ -32,6 +32,13 @@ All notable changes to this project are recorded here. Format:
   repair turn (`prompts/gateway/repair.yaml`), and emits one span per attempt with OpenTelemetry
   GenAI attributes plus prompt id, version, hash, cost and attempt. `FakeLLM` scripts providers
   in tests.
+- Providers (`faultline.llm.providers`): Anthropic through the async SDK (structured output via
+  `output_config`, prompt caching on the system prompt, cache writes split by TTL) and any
+  OpenAI-compatible endpoint (vLLM, llama.cpp, Ollama). Errors carry the status code and request
+  id only. `faultline.llm.factory.build_gateway` builds the configured providers and refuses to
+  start with `ANTHROPIC_LOG` or `OPENAI_LOG` set. The budget holds each call's worst case while
+  it is in flight, and charges a timed-out call at its worst case. `make test-live` runs one paid
+  fast-tier call and appends its cost to `data/live/cost-log.jsonl`.
 - `faultline.security.sanitize`: prompt variables must be `SanitizedText` (invisible and control
   and format characters removed after NFKC normalization, secrets and e-mail addresses masked,
   length capped with the cut recorded on the call record). Secret patterns moved

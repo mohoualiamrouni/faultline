@@ -15,20 +15,25 @@ One call to `structured`:
 
 Each attempt is one span with the OpenTelemetry GenAI attributes and Faultline's own (agent,
 prompt id, version and hash, investigation id, cost, attempt, truncated variables), and one
-`llm.call` log line. Neither carries prompt or response text, nor exception messages. Every attempt
-counts as a call on the budget; the tokens and USD of an attempt that returned are charged, while an
-attempt that failed or timed out has no reported usage and is charged nothing (slice 7 revisits
-timeouts, which a provider may still bill). A variable cut by the length cap is recorded on the
-call record (`truncations`), the span and a warning log line.
+`llm.call` log line. Neither carries prompt or response text, nor exception messages. A variable
+cut by the length cap is recorded on the call record (`truncations`), the span and a warning log.
+
+Budget: every attempt reserves its worst case (`worst_case_usage`) before the call, so parallel
+callers cannot overshoot a cap together. The reservation is settled with the actual usage when the
+call returns, with the worst case when it times out (the provider may still bill it), and with
+nothing when the provider rejects it.
 
 Deferred to M3 (ADR 0001): circuit breaker, fallback model per tier, dev-only response cassette.
 """
 
 import asyncio
+import json
+import math
 import time
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from datetime import datetime
+from decimal import Decimal
 from pathlib import Path
 
 from opentelemetry import trace
@@ -36,7 +41,7 @@ from opentelemetry.trace import SpanKind, Status, StatusCode, Tracer
 from pydantic import BaseModel, ValidationError
 
 from faultline.config.models import FaultlineConfig, ModelTier
-from faultline.domain.errors import ConfigError, PromptError, ProviderError, ProviderUnavailable
+from faultline.domain.errors import ConfigError, PromptError, ProviderError, ProviderTimeout
 from faultline.llm import semconv
 from faultline.llm.budgets import BudgetTracker, utc_now
 from faultline.llm.pricing import cost_usd
@@ -48,6 +53,7 @@ from faultline.llm.types import (
     Message,
     StructuredOutputFailed,
     StructuredResult,
+    TokenUsage,
     Truncation,
     ValidationFailure,
     describe_errors_for_repair,
@@ -126,7 +132,8 @@ class LLMGateway:
         provider = self._providers.get(tier.provider)
         if provider is None:
             raise ConfigError(
-                f"no provider configured for {tier.provider!r} (tier {prompt.model_tier})"
+                f"no provider configured for {tier.provider!r} (tier {prompt.model_tier}): "
+                "set its key or base URL in .env"
             )
         context = _CallContext(prompt, tier, provider, agent, investigation_id, budget)
 
@@ -171,7 +178,38 @@ class LLMGateway:
         attempt: int,
         truncations: tuple[Truncation, ...],
     ) -> _Attempt[T]:
-        await context.budget.reserve_llm_call()
+        worst = worst_case_usage(request)
+        worst_usd = cost_usd(request.model, worst, self._config.pricing)
+        reservation = await context.budget.reserve_llm_call(worst.total_tokens, worst_usd)
+        # Charged nothing unless the call returns (actual usage) or times out (worst case, since a
+        # timed-out call may still be billed). `settle` never awaits, so this holds on cancellation.
+        charge, charge_usd = TokenUsage(), Decimal(0)
+        try:
+            result = await self._call(context, request, output, attempt, truncations)
+        except ProviderTimeout:
+            charge, charge_usd = worst, worst_usd
+            log.warning(
+                "llm.timeout_charged_worst_case",
+                investigation_id=context.investigation_id,
+                prompt_id=context.prompt.id,
+                attempt=attempt,
+                usd=str(worst_usd),
+            )
+            raise
+        else:
+            charge, charge_usd = result.record.usage, result.record.usd
+        finally:
+            context.budget.settle(reservation, charge, charge_usd)
+        return result
+
+    async def _call[T: BaseModel](
+        self,
+        context: _CallContext,
+        request: LLMRequest,
+        output: type[T],
+        attempt: int,
+        truncations: tuple[Truncation, ...],
+    ) -> _Attempt[T]:
         timeout = min(request.timeout_seconds, context.budget.seconds_left())
         request = request.model_copy(update={"timeout_seconds": max(timeout, 0.001)})
         with self._tracer.start_as_current_span(
@@ -188,7 +226,7 @@ class LLMGateway:
                 async with asyncio.timeout(request.timeout_seconds):
                     response = await context.provider.complete(request)
             except TimeoutError as timeout_error:
-                error = ProviderUnavailable(
+                error = ProviderTimeout(
                     f"{context.provider.name} timed out after {request.timeout_seconds:.1f}s"
                 )
                 self._fail_span(span, error, context, attempt)
@@ -203,7 +241,6 @@ class LLMGateway:
             latency = time.perf_counter() - started
 
             usd = cost_usd(request.model, response.usage, self._config.pricing)
-            await context.budget.record_llm_usage(response.usage, usd)
             outcome: T | ValidationError
             failure: ValidationFailure | None = None
             try:
@@ -229,6 +266,7 @@ class LLMGateway:
                 usd=usd,
                 validation_failure=failure,
                 truncations=truncations,
+                constrained_decoding=response.constrained,
             )
             span.set_attributes(self._response_attributes(response, record))
         log.info(
@@ -288,6 +326,7 @@ class LLMGateway:
             semconv.GEN_AI_USAGE_CACHE_READ_INPUT_TOKENS: usage.cache_read_input_tokens,
             semconv.GEN_AI_USAGE_CACHE_WRITE_INPUT_TOKENS: usage.cache_write_input_tokens,
             semconv.FAULTLINE_COST_USD: float(record.usd),
+            semconv.FAULTLINE_CONSTRAINED_DECODING: record.constrained_decoding,
         }
         if response.model:
             attributes[semconv.GEN_AI_RESPONSE_MODEL] = response.model
@@ -318,6 +357,25 @@ class LLMGateway:
             attempt=attempt,
             error_type=error_type,
         )
+
+
+# Deliberately pessimistic: about 4 characters make a token in English, so counting one token per
+# 2 characters overestimates the input about twice. Used only to hold a worst case on the budget.
+CHARS_PER_TOKEN_FLOOR = 2
+
+
+def worst_case_usage(request: LLMRequest) -> TokenUsage:
+    """An upper bound on one call's usage: every input character counted, at the uncached price, and
+    the full `max_output_tokens`. Pure."""
+    characters = (
+        len(request.system)
+        + sum(len(message.content) for message in request.messages)
+        + len(json.dumps(request.output_schema))
+    )
+    return TokenUsage(
+        input_tokens=math.ceil(characters / CHARS_PER_TOKEN_FLOOR),
+        output_tokens=request.max_output_tokens,
+    )
 
 
 def _truncations(

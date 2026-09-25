@@ -53,8 +53,8 @@ test-int: ## Integration tests (replay snapshots, FakeLLM, no paid API)
 	$(call not_implemented,M1)
 
 .PHONY: test-live
-test-live: ## Live tests (network and paid API, needs .env)
-	$(call not_implemented,M0 slice 7)
+test-live: ## Live tests (network and paid API, needs .env; about 0.01 USD per run)
+	$(RUN) pytest tests/live -m live -v
 
 .PHONY: check-frozen-diff
 check-frozen-diff: ## Fail if evals/datasets/frozen/ differs from BASE (default origin/main)

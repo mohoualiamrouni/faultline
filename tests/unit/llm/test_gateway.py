@@ -2,6 +2,7 @@ import asyncio
 import io
 import json
 import logging
+import math
 from collections.abc import Iterator
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
@@ -21,12 +22,13 @@ from faultline.domain.errors import (
     ConfigError,
     PromptError,
     ProviderError,
-    ProviderUnavailable,
+    ProviderTimeout,
     SchemaValidationFailed,
 )
 from faultline.llm.budgets import BudgetTracker
 from faultline.llm.fake import FakeLLM
-from faultline.llm.gateway import LLMGateway
+from faultline.llm.gateway import LLMGateway, worst_case_usage
+from faultline.llm.pricing import cost_usd
 from faultline.llm.types import LLMRequest, RepairCause, StructuredOutputFailed, TokenUsage
 from faultline.observability.logging import configure_logging
 from faultline.observability.tracing import build_tracer_provider
@@ -262,11 +264,17 @@ async def test_timeout_is_capped_by_the_deadline(
         return VALID
 
     fake = FakeLLM([hang])
-    with pytest.raises(ProviderUnavailable, match="timed out"):
-        await run_probe(make_gateway(config, fake, spans, clock), probe, tracker(clock))
-    assert fake.requests[0].timeout_seconds == pytest.approx(0.05)
+    budget = tracker(clock)
+    with pytest.raises(ProviderTimeout, match="timed out"):
+        await run_probe(make_gateway(config, fake, spans, clock), probe, budget)
+    request = fake.requests[0]
+    assert request.timeout_seconds == pytest.approx(0.05)
     [span] = spans.get_finished_spans()
-    assert attributes(span)["error.type"] == "ProviderUnavailable"
+    assert attributes(span)["error.type"] == "ProviderTimeout"
+    # A timed-out call may still be billed: its worst case is charged, not zero.
+    worst = worst_case_usage(request)
+    assert budget.usage().output_tokens == 4096
+    assert Decimal(str(budget.usage().usd)) == cost_usd(MODEL, worst, config.pricing)
     assert span.status.status_code is StatusCode.ERROR
 
 
@@ -284,6 +292,8 @@ async def test_provider_error_marks_the_span_without_its_message(
     assert span.events == ()  # the exception message is not recorded
     assert secret not in str(attributes(span)) + str(span.status.description)
     assert budget.usage().llm_calls == 1  # a failed call still counts
+    assert budget.usage().usd == 0  # a rejected call is not billed, and its hold is released
+    assert budget.remaining().usd == Decimal("0.50")
 
 
 async def test_plain_string_variable_is_rejected(
@@ -452,3 +462,26 @@ def test_unpriced_tier_model_fails_at_startup(config: FaultlineConfig) -> None:
     broken = config.model_copy(update={"models": models})
     with pytest.raises(ConfigError, match="tier fast: no price for model 'unpriced-model'"):
         LLMGateway(broken, {}, prompts_dir=PROMPTS)
+
+
+async def test_parallel_calls_cannot_overshoot_the_usd_cap_together(
+    config: FaultlineConfig, probe: Prompt, spans: InMemorySpanExporter
+) -> None:
+    async def slow(request: LLMRequest) -> str:
+        await asyncio.sleep(0.01)  # every call is in flight before any returns
+        return VALID
+
+    fake = FakeLLM([slow] * 10, usage=USAGE)
+    gateway = make_gateway(config, fake, spans)
+    budget = tracker(max_usd=0.05)
+    results = await asyncio.gather(
+        *(run_probe(gateway, probe, budget) for _ in range(10)), return_exceptions=True
+    )
+    worst = cost_usd(MODEL, worst_case_usage(fake.requests[0]), config.pricing)
+    # Holds of 0, w, 2w, ... are admitted while below the cap: ceil(cap / w) calls.
+    expected = math.ceil(Decimal("0.05") / worst)
+    granted = sum(not isinstance(r, BaseException) for r in results)
+    assert granted == expected < 10
+    assert sum(isinstance(r, BudgetExceeded) for r in results) == 10 - granted
+    assert len(fake.requests) == granted
+    # Without holds, all 10 would have been sent: each check saw nothing spent yet.
