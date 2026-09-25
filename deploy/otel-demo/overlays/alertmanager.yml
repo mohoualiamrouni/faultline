@@ -1,0 +1,11 @@
+# Alertmanager for the demo. A null receiver for now: the webhook to Faultline's /v1/alerts
+# arrives with the ingest service. Timestamps in the API are UTC (CLAUDE.md rule 13).
+route:
+  receiver: "null"
+  group_by: [alertname]
+  group_wait: 10s
+  group_interval: 1m
+  repeat_interval: 4h
+
+receivers:
+  - name: "null"

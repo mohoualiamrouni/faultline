@@ -56,18 +56,19 @@ def check(ref: str, index: str, arm64: str) -> list[str]:
     return problems
 
 
-def main(path: Path) -> int:
+def main(paths: list[Path]) -> int:
     problems: list[str] = []
     count = 0
-    for line in path.read_text(encoding="utf-8").splitlines():
-        if not line.strip() or line.startswith("#"):
-            continue
-        match = LINE.match(line)
-        if match is None:
-            problems.append(f"malformed line: {line}")
-            continue
-        count += 1
-        problems += check(match["ref"], match["index"], match["arm64"])
+    for path in paths:
+        for line in path.read_text(encoding="utf-8").splitlines():
+            if not line.strip() or line.startswith("#"):
+                continue
+            match = LINE.match(line)
+            if match is None:
+                problems.append(f"{path}: malformed line: {line}")
+                continue
+            count += 1
+            problems += check(match["ref"], match["index"], match["arm64"])
     for problem in problems:
         print(problem, file=sys.stderr)
     print(f"{count} images checked, {len(problems)} problems")
@@ -75,4 +76,4 @@ def main(path: Path) -> int:
 
 
 if __name__ == "__main__":
-    sys.exit(main(Path(sys.argv[1]) if len(sys.argv) > 1 else Path("deploy/images.txt")))
+    sys.exit(main([Path(arg) for arg in sys.argv[1:]] or [Path("deploy/images.txt")]))

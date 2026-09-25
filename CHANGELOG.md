@@ -52,6 +52,11 @@ All notable changes to this project are recorded here. Format:
   (Phoenix, Prometheus, Grafana), loopback-only ports, health checks and memory limits; images
   pinned with their digests in `deploy/images.txt`; `make up`, `make down`, `make check-arch`,
   `make compose-config`, and a free-disk guard.
+- OpenTelemetry Demo 3.1.0 (`deploy/otel-demo/`): `fetch.sh` downloads the release and checks
+  its SHA-256, `demo.env` pins `DEMO_VERSION` and `IMAGE_VERSION`, and an overlay adds
+  Alertmanager with an always-firing watchdog rule and publishes six loopback-only ports. All 29
+  images are pinned with digests. New targets: `make demo-fetch`, `demo-config`, `demo-up`,
+  `demo-down`, `demo-alert-test`.
 - `faultline.evals.manifest`: SHA-256 manifest check of the frozen evaluation data, run in CI and pre-commit.
 - GitHub Actions CI (`check`, `verify-frozen`) and pre-commit hooks.
 - `make check-frozen-diff`: pull requests fail on any change under `evals/datasets/frozen/`;

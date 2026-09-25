@@ -1,0 +1,11 @@
+# Merged into the demo's own prometheus-config.yaml by deploy/otel-demo/render.py. The upstream file
+# has no `alerting` and no `rule_files` (docs/ENVIRONMENT.md, trap 5); rendering fails if it gains
+# either, rather than overwriting them.
+global:
+  evaluation_interval: 15s
+rule_files:
+  - /etc/prometheus/faultline-rules/*.yml
+alerting:
+  alertmanagers:
+    - static_configs:
+        - targets: ["alertmanager:9093"]

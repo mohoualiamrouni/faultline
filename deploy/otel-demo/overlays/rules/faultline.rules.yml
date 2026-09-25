@@ -1,0 +1,12 @@
+# Faultline alert rules for the demo's Prometheus. Loaded from /etc/prometheus/faultline-rules.
+groups:
+  - name: faultline-watchdog
+    rules:
+      # Always firing: proves the Prometheus to Alertmanager path end to end (`make demo-alert-test`).
+      - alert: FaultlineWatchdog
+        expr: vector(1)
+        labels:
+          severity: none
+          source: faultline
+        annotations:
+          summary: Always firing. Proves that Prometheus evaluates Faultline rules and reaches Alertmanager.

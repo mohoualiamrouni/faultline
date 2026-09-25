@@ -11,6 +11,16 @@ BASE ?= origin/main
 CORE_COMPOSE := docker compose -f deploy/compose/core.yml -f deploy/compose/llmops.yml
 # Free GB required on C: before `make up` pulls about 2.4 GB of images (docs/ENVIRONMENT.md).
 UP_MIN_FREE_GB ?= 8
+# OpenTelemetry Demo (docs/ENVIRONMENT.md: pinning traps, memory budget, 20 GB disk floor).
+DEMO_VERSION := $(shell tr -d '[:space:]' < deploy/otel-demo/VERSION)
+DEMO_DIR := data/otel-demo/$(DEMO_VERSION)
+DEMO_MIN_FREE_GB ?= 20
+# DEMO_LITE=1 drops compose.full.yaml (Kafka, accounting, fraud-detection) to save about 1 GB of RAM.
+DEMO_FILES := -f $(DEMO_DIR)/compose.yaml $(if $(DEMO_LITE),,-f $(DEMO_DIR)/compose.full.yaml) \
+	-f $(DEMO_DIR)/compose.observability.yaml -f deploy/otel-demo/overlays/compose.faultline.yaml
+DEMO_COMPOSE := docker compose -p otel-demo --project-directory $(DEMO_DIR) \
+	--env-file $(DEMO_DIR)/.env --env-file $(DEMO_DIR)/.env.override \
+	--env-file deploy/otel-demo/demo.env $(DEMO_FILES)
 
 define not_implemented
 	@echo "$@: not implemented yet ($(1))"
@@ -82,27 +92,39 @@ down: ## Stop Faultline core and LLMOps services (volumes are kept)
 
 .PHONY: check-arch
 check-arch: ## Fail if a pinned image moved or lost its linux/arm64 manifest (network)
-	$(RUN) python deploy/check_images.py deploy/images.txt
+	$(RUN) python deploy/check_images.py deploy/images.txt deploy/otel-demo/images.txt
 
 .PHONY: compose-config
 compose-config: ## Validate the compose files (no pulls, no network)
 	$(CORE_COMPOSE) config --quiet
 
 .PHONY: demo-fetch
-demo-fetch: ## Download the pinned OpenTelemetry Demo release
-	$(call not_implemented,M0 slice 9)
+demo-fetch: ## Download the pinned OpenTelemetry Demo release and verify its checksum
+	deploy/otel-demo/fetch.sh
+
+.PHONY: demo-config
+demo-config: demo-fetch ## Render the overlay files; fail if an image is not pinned (no pulls)
+	$(RUN) python deploy/otel-demo/render.py $(DEMO_DIR)
+	@unpinned=$$(comm -23 <($(DEMO_COMPOSE) config --images | sort -u) \
+		<(grep -v '^#' deploy/otel-demo/images.txt | awk 'NF {print $$1}' | sort -u)); \
+	if [[ -n "$$unpinned" ]]; then echo "images not in deploy/otel-demo/images.txt:"; \
+		echo "$$unpinned"; exit 1; fi; echo "every demo image is pinned"
 
 .PHONY: demo-up
-demo-up: ## Start the OpenTelemetry Demo with the Faultline overlay
-	$(call not_implemented,M0 slice 9)
+demo-up: ## Start the OpenTelemetry Demo with the Faultline overlay and wait until healthy
+	deploy/disk_guard.sh $(DEMO_MIN_FREE_GB)
+	@docker network inspect faultline >/dev/null 2>&1 || docker network create faultline
+	$(MAKE) demo-config
+	$(DEMO_COMPOSE) up -d --wait --wait-timeout 900
+	$(DEMO_COMPOSE) ps --format 'table {{.Service}}\t{{.Status}}\t{{.Ports}}'
 
 .PHONY: demo-down
-demo-down: ## Stop the OpenTelemetry Demo
-	$(call not_implemented,M0 slice 9)
+demo-down: ## Stop the OpenTelemetry Demo (volumes are kept)
+	$(DEMO_COMPOSE) down
 
 .PHONY: demo-alert-test
-demo-alert-test: ## Send a test alert to Alertmanager and read it back
-	$(call not_implemented,M0 slice 9)
+demo-alert-test: ## Send a test alert to Alertmanager and read it back with the watchdog
+	$(RUN) python deploy/otel-demo/alert_test.py
 
 ## Evaluation and chaos
 
