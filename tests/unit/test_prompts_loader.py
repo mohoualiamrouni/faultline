@@ -1,3 +1,4 @@
+import json
 from pathlib import Path
 from typing import Any
 
@@ -109,10 +110,33 @@ def test_undefined_attribute_raises_at_render(tmp_path: Path) -> None:
         prompt.render({"service": "a", "alert": {}})
 
 
-def test_variable_values_are_never_evaluated(tmp_path: Path) -> None:
-    hostile = "{{ 7 * 7 }} {% for x in range(3) %}x{% endfor %}"
-    rendered = load(tmp_path).render({"service": "a", "alert": hostile})
+# In Faultline the variable is the hostile part, never the template: templates are versioned files
+# in the repository, while variables carry telemetry. These payloads must come out as literal text.
+HOSTILE_VALUES = [
+    "{{ 7*7 }}",
+    "{% for x in range(3) %}x{% endfor %}",
+    "{% for %}",  # unterminated: would be a syntax error if it were ever parsed
+    "{{ ''|attr('format') }}",
+    '{{ "{0.__class__.__mro__}"|attr("format")(1) }}',  # CVE-2025-27516 shape
+    "{{ cycler.__init__.__globals__ }}",
+]
+
+
+@pytest.mark.parametrize("hostile", HOSTILE_VALUES)
+def test_hostile_variable_values_render_literally(tmp_path: Path, hostile: str) -> None:
+    rendered = load(tmp_path).render({"service": hostile, "alert": hostile})
+    assert rendered.system == f"You triage {hostile} alerts."
     assert rendered.user == f"Alert: {hostile}"
+    assert "49" not in rendered.user
+    assert "xxx" not in rendered.user
+
+
+def test_hostile_values_survive_the_probe_json_encoding() -> None:
+    probe = load_prompt("gateway/probe", REPO_ROOT / "prompts")
+    for hostile in HOSTILE_VALUES:
+        user = probe.render({"alert": hostile}).user
+        payload = user.removeprefix("<alert>\n").removesuffix("\n</alert>\n")
+        assert json.loads(payload) == hostile
 
 
 def test_sandbox_blocks_attribute_escape(tmp_path: Path) -> None:
