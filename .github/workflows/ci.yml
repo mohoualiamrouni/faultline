@@ -24,6 +24,9 @@ jobs:
           cache-suffix: check
       - run: uv sync --locked
       - run: make check
+      # Syntax and interpolation of the compose files. Pulls nothing: images are arm64-checked
+      # locally with `make check-arch`, since the runners are amd64.
+      - run: make compose-config
 
   verify-frozen:
     runs-on: ubuntu-24.04

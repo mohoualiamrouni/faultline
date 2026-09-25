@@ -8,6 +8,9 @@ SHELL := /bin/bash
 UV ?= uv
 RUN := $(UV) run
 BASE ?= origin/main
+CORE_COMPOSE := docker compose -f deploy/compose/core.yml -f deploy/compose/llmops.yml
+# Free GB required on C: before `make up` pulls about 2.4 GB of images (docs/ENVIRONMENT.md).
+UP_MIN_FREE_GB ?= 8
 
 define not_implemented
 	@echo "$@: not implemented yet ($(1))"
@@ -67,16 +70,23 @@ verify-frozen: ## Checksum the frozen test split
 ## Services
 
 .PHONY: up
-up: ## Start Faultline core and LLMOps services
-	$(call not_implemented,M0 slice 8)
+up: ## Start Faultline core and LLMOps services and wait until healthy
+	deploy/disk_guard.sh $(UP_MIN_FREE_GB)
+	@docker network inspect faultline >/dev/null 2>&1 || docker network create faultline
+	$(CORE_COMPOSE) up -d --wait --wait-timeout 240
+	$(CORE_COMPOSE) ps --format 'table {{.Service}}\t{{.Status}}\t{{.Ports}}'
 
 .PHONY: down
-down: ## Stop Faultline core and LLMOps services
-	$(call not_implemented,M0 slice 8)
+down: ## Stop Faultline core and LLMOps services (volumes are kept)
+	$(CORE_COMPOSE) down
 
 .PHONY: check-arch
-check-arch: ## Fail if a pinned image lost its linux/arm64 manifest
-	$(call not_implemented,M0 slice 8)
+check-arch: ## Fail if a pinned image moved or lost its linux/arm64 manifest (network)
+	$(RUN) python deploy/check_images.py deploy/images.txt
+
+.PHONY: compose-config
+compose-config: ## Validate the compose files (no pulls, no network)
+	$(CORE_COMPOSE) config --quiet
 
 .PHONY: demo-fetch
 demo-fetch: ## Download the pinned OpenTelemetry Demo release

@@ -1,0 +1,55 @@
+# Faultline core stores (M0 slice 8): Postgres with pgvector, and Redis.
+# Started with deploy/compose/llmops.yml by `make up`. Every port is bound to 127.0.0.1: these are
+# local development services with development credentials, not reachable from the network.
+# Images are pinned in deploy/images.txt, with their digests; `make check-arch` verifies both.
+name: faultline
+
+services:
+  postgres:
+    image: pgvector/pgvector:0.8.6-pg18
+    environment:
+      POSTGRES_USER: faultline
+      # Development only, matches the default FAULTLINE_DATABASE_URL. Override in the shell.
+      POSTGRES_PASSWORD: ${FAULTLINE_POSTGRES_PASSWORD:-faultline}
+      POSTGRES_DB: faultline
+    ports:
+      - "127.0.0.1:5432:5432"
+    volumes:
+      # Postgres 18 images keep PGDATA under /var/lib/postgresql/18/docker: mount the parent.
+      - postgres-data:/var/lib/postgresql
+      - ./postgres/init.sql:/docker-entrypoint-initdb.d/10-extensions.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U faultline -d faultline"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+      start_period: 10s
+    mem_limit: 512m
+    restart: unless-stopped
+    networks: [faultline]
+
+  redis:
+    image: redis:8.8.3-alpine
+    command: ["redis-server", "--save", "60", "1", "--maxmemory", "192mb"]
+    ports:
+      - "127.0.0.1:6379:6379"
+    volumes:
+      - redis-data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+    mem_limit: 256m
+    restart: unless-stopped
+    networks: [faultline]
+
+volumes:
+  postgres-data:
+  redis-data:
+
+networks:
+  # Shared with the OpenTelemetry Demo overlay (slice 9); created by `make up`.
+  faultline:
+    external: true
+    name: faultline
