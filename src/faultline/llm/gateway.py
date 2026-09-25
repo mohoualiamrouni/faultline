@@ -338,6 +338,7 @@ class LLMGateway:
             semconv.GEN_AI_USAGE_OUTPUT_TOKENS: usage.output_tokens,
             semconv.GEN_AI_USAGE_CACHE_READ_INPUT_TOKENS: usage.cache_read_input_tokens,
             semconv.GEN_AI_USAGE_CACHE_WRITE_INPUT_TOKENS: usage.cache_write_input_tokens,
+            semconv.GEN_AI_USAGE_CACHE_CREATION_INPUT_TOKENS_LEGACY: usage.cache_write_input_tokens,
             semconv.FAULTLINE_COST_USD: float(record.usd),
             semconv.FAULTLINE_CONSTRAINED_DECODING: record.constrained_decoding,
         }

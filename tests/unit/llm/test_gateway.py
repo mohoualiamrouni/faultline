@@ -10,6 +10,8 @@ from typing import Any
 
 import pytest
 import structlog
+from hypothesis import given
+from hypothesis import strategies as st
 from opentelemetry.sdk.trace import ReadableSpan
 from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
 from opentelemetry.trace import SpanKind, StatusCode
@@ -30,7 +32,14 @@ from faultline.llm.budgets import BudgetTracker
 from faultline.llm.fake import FakeLLM
 from faultline.llm.gateway import LLMGateway, worst_case_usage
 from faultline.llm.pricing import cost_usd
-from faultline.llm.types import LLMRequest, RepairCause, StructuredOutputFailed, TokenUsage
+from faultline.llm.types import (
+    CallRecord,
+    LLMRequest,
+    LLMResponse,
+    RepairCause,
+    StructuredOutputFailed,
+    TokenUsage,
+)
 from faultline.observability.logging import configure_logging
 from faultline.observability.tracing import build_tracer_provider
 from faultline.prompts_loader import Prompt, load_prompt
@@ -191,6 +200,7 @@ async def test_fake_llm_budget_cost_repair_and_spans(
         assert attrs["gen_ai.usage.output_tokens"] == 200
         assert attrs["gen_ai.usage.cache_read.input_tokens"] == 500
         assert attrs["gen_ai.usage.cache_write.input_tokens"] == 100
+        assert attrs["gen_ai.usage.cache_creation.input_tokens"] == 100  # older name, for Phoenix
         assert attrs["gen_ai.response.finish_reasons"] == ("end_turn",)
         assert attrs["faultline.agent"] == "triage"
         assert attrs["faultline.tier"] == "fast"
@@ -543,3 +553,39 @@ async def test_parallel_calls_cannot_overshoot_the_usd_cap_together(
     assert sum(isinstance(r, BudgetExceeded) for r in results) == 10 - granted
     assert len(fake.requests) == granted
     # Without holds, all 10 would have been sent: each check saw nothing spent yet.
+
+
+usages = st.builds(
+    TokenUsage,
+    input_tokens=st.integers(0, 10**7),
+    output_tokens=st.integers(0, 10**7),
+    cache_read_input_tokens=st.integers(0, 10**7),
+    cache_write_5m_input_tokens=st.integers(0, 10**7),
+    cache_write_1h_input_tokens=st.integers(0, 10**7),
+)
+
+
+@given(usage=usages)
+def test_both_cache_write_names_always_carry_the_same_value(usage: TokenUsage) -> None:
+    """Migration window (M0 plan, risk 12): the current and the older name must never diverge."""
+    record = CallRecord(
+        investigation_id="inv-1",
+        agent="triage",
+        tier="fast",
+        provider="fake",
+        model=MODEL,
+        response_model=MODEL,
+        prompt_id="gateway/probe",
+        prompt_version="1.0.0",
+        prompt_hash="0" * 64,
+        attempt=1,
+        started_at=T0,
+        latency_seconds=0.1,
+        usage=usage,
+        usd=Decimal(0),
+    )
+    response = LLMResponse(text="{}", usage=usage, model=MODEL)
+    attrs = LLMGateway._response_attributes(response, record)
+    current = attrs["gen_ai.usage.cache_write.input_tokens"]
+    assert attrs["gen_ai.usage.cache_creation.input_tokens"] == current
+    assert current == usage.cache_write_5m_input_tokens + usage.cache_write_1h_input_tokens

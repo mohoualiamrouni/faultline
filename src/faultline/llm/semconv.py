@@ -5,6 +5,11 @@ GenAI names follow the OpenTelemetry GenAI semantic conventions (development sta
 be23fcc250f7. They are spelled out here rather than imported from `opentelemetry-semantic-
 conventions` 0.65b0, which still names the cache write attribute `cache_creation`. Recheck on each
 upgrade of the OpenTelemetry packages.
+
+Migration window (owner decision, 2026-09-25): the cache write count is emitted under both the
+current name and the older `cache_creation` name, with the same value, because Phoenix 20.15.0
+derives its cache write column from the older name only. Remove the older name when a published
+Phoenix version derives it from `gen_ai.usage.cache_write.input_tokens` (M0 plan, risk 12).
 """
 
 from typing import Final
@@ -25,6 +30,9 @@ GEN_AI_USAGE_INPUT_TOKENS: Final = "gen_ai.usage.input_tokens"
 GEN_AI_USAGE_OUTPUT_TOKENS: Final = "gen_ai.usage.output_tokens"
 GEN_AI_USAGE_CACHE_READ_INPUT_TOKENS: Final = "gen_ai.usage.cache_read.input_tokens"
 GEN_AI_USAGE_CACHE_WRITE_INPUT_TOKENS: Final = "gen_ai.usage.cache_write.input_tokens"
+# Older name, still the one opentelemetry-semantic-conventions 0.64b0 to 0.66b0 and Phoenix 20.15.0
+# use. Same value as the current name during the migration window (see the module docstring).
+GEN_AI_USAGE_CACHE_CREATION_INPUT_TOKENS_LEGACY: Final = "gen_ai.usage.cache_creation.input_tokens"
 ERROR_TYPE: Final = "error.type"
 
 FAULTLINE_AGENT: Final = "faultline.agent"

@@ -65,5 +65,7 @@ All notable changes to this project are recorded here. Format:
 - README quickstart: requirements, installation, configuration, and every command.
 - ADRs 0001 to 0004 (Proposed). ADR 0004 names the prompt-injection pattern of each stage.
 - `make phoenix-check`: one FakeLLM gateway call exported to Phoenix, read back through its REST
-  API, to show how Phoenix reads the token and cache attributes.
+  API, to show how Phoenix reads the token and cache attributes. The gateway emits the cache
+  write count under the current name and under `gen_ai.usage.cache_creation.input_tokens`, which
+  Phoenix 20.15.0 reads, with the same value, until Phoenix reads the current name.
 - MIT license.

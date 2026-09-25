@@ -8,7 +8,8 @@ conventions) and the OpenInference attribute Phoenix derived from it (for exampl
 `llm.token_count.prompt_details.cache_write`), which its token columns and cost use.
 
 Phoenix 20.15.0 is locked on opentelemetry-semantic-conventions 0.64b0 and derives the cache write
-count from `gen_ai.usage.cache_creation.input_tokens` only; this script shows what that means live.
+count from `gen_ai.usage.cache_creation.input_tokens` only, so the gateway emits both names during a
+migration window. This script confirms live that Phoenix's cache write column fills.
 """
 
 import asyncio
@@ -40,6 +41,7 @@ WATCHED = (
     "gen_ai.usage.input_tokens",
     "gen_ai.usage.cache_read.input_tokens",
     "gen_ai.usage.cache_write.input_tokens",
+    "gen_ai.usage.cache_creation.input_tokens",
     "llm.token_count.prompt",
     "llm.token_count.prompt_details.cache_read",
     "llm.token_count.prompt_details.cache_write",
