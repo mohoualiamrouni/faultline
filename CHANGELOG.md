@@ -25,6 +25,16 @@ All notable changes to this project are recorded here. Format:
   under `faultline.`), templates rendered in a Jinja2 sandbox with strict undefined, missing and
   unused variables rejected, and a SHA-256 `content_hash` over all fields. First prompt:
   `prompts/gateway/probe.yaml` for the live gateway test.
+- LLM gateway core (`faultline.llm`, SPEC 6.2): `LLMGateway.structured` renders a prompt, calls
+  the tier's provider under a timeout capped by the investigation deadline, prices every attempt
+  from `config/pricing.yaml`, charges it to a shared `BudgetTracker` (calls, tokens, USD,
+  deadline; `BudgetExceeded` names the limit), validates against the output model with one
+  repair turn (`prompts/gateway/repair.yaml`), and emits one span per attempt with OpenTelemetry
+  GenAI attributes plus prompt id, version, hash, cost and attempt. `FakeLLM` scripts providers
+  in tests.
+- `faultline.security.sanitize`: prompt variables must be `SanitizedText` (invisible and control
+  characters removed, secrets and e-mail addresses masked, length capped). Secret patterns moved
+  to `faultline.security.redaction`, shared with the log renderer.
 - `faultline.llm.types.RepairCause` and `ValidationFailure`: the cause of each validation repair
   (invalid JSON, extra field, missing field, invalid type, constraint).
 - `faultline.evals.manifest`: SHA-256 manifest check of the frozen evaluation data, run in CI and pre-commit.

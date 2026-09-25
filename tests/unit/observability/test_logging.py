@@ -11,12 +11,12 @@ from hypothesis import given
 from hypothesis import strategies as st
 
 from faultline.observability.logging import (
-    REDACTED,
     bound_ids,
     configure_logging,
     get_logger,
     redact_secret_keys,
 )
+from faultline.security.redaction import REDACTED
 
 
 @pytest.fixture

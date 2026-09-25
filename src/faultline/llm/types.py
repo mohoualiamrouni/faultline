@@ -1,15 +1,91 @@
 """Types of the LLM gateway (SPEC 6.2).
 
-Slice 6 of M0 adds the request, response, usage and call record types here. This module starts
-with the repair accounting: every validation repair records why the response failed, so the cost of
-strict contracts (`extra="forbid"`, ranges, literals) is measured instead of assumed. A controlled
-study found schema-constrained interfaces losing accuracy through formatting failures rather than
-reasoning errors (REFERENCES, "What the literature warns about").
+Requests, responses, token usage and the call record the gateway keeps for every attempt. Repair
+accounting is part of the record: every validation repair says why the response failed, so the cost
+of strict contracts (`extra="forbid"`, ranges, literals) is measured instead of assumed. A
+controlled study found schema-constrained interfaces losing accuracy through formatting failures
+rather than reasoning errors (REFERENCES, "What the literature warns about").
 """
 
+from collections.abc import Sequence
+from dataclasses import dataclass
+from decimal import Decimal
 from enum import StrEnum
+from typing import Annotated, Literal
 
-from pydantic import BaseModel, ConfigDict, ValidationError
+from pydantic import BaseModel, ConfigDict, Field, JsonValue, ValidationError
+
+from faultline.config.models import TierName
+from faultline.domain.errors import SchemaValidationFailed
+from faultline.domain.time import UtcDatetime
+
+TokenCount = Annotated[int, Field(ge=0)]
+
+
+class _Frozen(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+
+class TokenUsage(_Frozen):
+    """Tokens of one call, split by the price each type is billed at.
+
+    `input_tokens` counts uncached input only (the Anthropic convention). The OpenTelemetry
+    `gen_ai.usage.input_tokens` attribute includes cached tokens: use `total_input_tokens` for it.
+    """
+
+    input_tokens: TokenCount = 0
+    output_tokens: TokenCount = 0
+    cache_read_input_tokens: TokenCount = 0
+    cache_write_5m_input_tokens: TokenCount = 0
+    cache_write_1h_input_tokens: TokenCount = 0
+
+    @property
+    def cache_write_input_tokens(self) -> int:
+        return self.cache_write_5m_input_tokens + self.cache_write_1h_input_tokens
+
+    @property
+    def total_input_tokens(self) -> int:
+        return self.input_tokens + self.cache_read_input_tokens + self.cache_write_input_tokens
+
+    @property
+    def total_tokens(self) -> int:
+        return self.total_input_tokens + self.output_tokens
+
+    def __add__(self, other: "TokenUsage") -> "TokenUsage":
+        return TokenUsage(
+            input_tokens=self.input_tokens + other.input_tokens,
+            output_tokens=self.output_tokens + other.output_tokens,
+            cache_read_input_tokens=self.cache_read_input_tokens + other.cache_read_input_tokens,
+            cache_write_5m_input_tokens=self.cache_write_5m_input_tokens
+            + other.cache_write_5m_input_tokens,
+            cache_write_1h_input_tokens=self.cache_write_1h_input_tokens
+            + other.cache_write_1h_input_tokens,
+        )
+
+
+class Message(_Frozen):
+    role: Literal["user", "assistant"]
+    content: str
+
+
+class LLMRequest(_Frozen):
+    """What the gateway asks a provider for. Providers translate it to their own API."""
+
+    model: Annotated[str, Field(min_length=1)]
+    system: str
+    messages: tuple[Message, ...]
+    max_output_tokens: Annotated[int, Field(gt=0)]
+    timeout_seconds: Annotated[float, Field(gt=0)]
+    output_name: Annotated[str, Field(min_length=1)]  # name of the output model
+    output_schema: dict[str, JsonValue]  # JSON schema of the output model
+
+
+class LLMResponse(_Frozen):
+    text: str
+    usage: TokenUsage
+    model: str | None = None  # the model that answered, as the provider reports it
+    response_id: str | None = None
+    finish_reason: str | None = None
 
 
 class RepairCause(StrEnum):
@@ -69,4 +145,56 @@ def describe_validation_error(error: ValidationError) -> ValidationFailure:
         causes=tuple(causes),
         locations=tuple(".".join(str(part) for part in detail["loc"]) for detail in details),
         error_count=len(details),
+    )
+
+
+class CallRecord(_Frozen):
+    """One provider call (one attempt), as the gateway accounts for it."""
+
+    investigation_id: str
+    agent: str
+    tier: TierName
+    provider: str
+    model: str  # the model requested; prices are looked up for this id
+    response_model: str | None
+    prompt_id: str
+    prompt_version: str
+    prompt_hash: str
+    attempt: Annotated[int, Field(ge=1)]
+    started_at: UtcDatetime
+    latency_seconds: Annotated[float, Field(ge=0)]
+    usage: TokenUsage
+    usd: Annotated[Decimal, Field(ge=0)]
+    validation_failure: ValidationFailure | None = None
+
+
+@dataclass(frozen=True)
+class StructuredResult[T: BaseModel]:
+    """A validated output and the record of every attempt that produced it."""
+
+    value: T
+    calls: tuple[CallRecord, ...]
+
+    @property
+    def usd(self) -> Decimal:
+        return sum((call.usd for call in self.calls), Decimal(0))
+
+    @property
+    def usage(self) -> TokenUsage:
+        return sum((call.usage for call in self.calls), TokenUsage())
+
+
+class StructuredOutputFailed(SchemaValidationFailed):
+    """Both attempts failed validation. Carries their records, so their cost is not lost."""
+
+    def __init__(self, message: str, calls: Sequence[CallRecord]) -> None:
+        super().__init__(message)
+        self.calls = tuple(calls)
+
+
+def describe_errors_for_repair(error: ValidationError) -> str:
+    """One line per error, `path: message`, without the input values. Pure."""
+    return "\n".join(
+        f"{'.'.join(str(part) for part in detail['loc']) or '(root)'}: {detail['msg']}"
+        for detail in error.errors(include_url=False, include_input=False, include_context=False)
     )

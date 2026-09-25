@@ -1,0 +1,17 @@
+id: gateway/repair
+version: "1.0.0"
+model_tier: fast
+output_model: faultline.domain.contracts.Contract
+notes: >-
+  Repair turn of the gateway (SPEC 6.2): sent once, after a response failed validation, as a user
+  message following the model's own answer. Only `user` is used; the call keeps the original
+  prompt's system text, tier and output model, so `model_tier` and `output_model` here are
+  placeholders required by the prompt format. `errors` lists `path: message` lines without input
+  values.
+system: |
+  Unused: the repair turn keeps the system text of the prompt being repaired.
+user: |
+  Your previous answer did not validate against the {{ output_name }} schema:
+  {{ errors }}
+
+  Answer again with one JSON object that matches the {{ output_name }} schema, and nothing else.

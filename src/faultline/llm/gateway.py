@@ -1,0 +1,286 @@
+"""The LLM gateway (SPEC 6.2): every model call in Faultline goes through `LLMGateway.structured`.
+
+One call to `structured`:
+
+1. checks that every variable is `SanitizedText` and that the prompt's output model is the one the
+   caller expects, then renders the prompt;
+2. resolves the prompt's tier to a model and a provider from `config/models.yaml`;
+3. reserves the call on the investigation budget, calls the provider under a timeout capped by the
+   time left before the deadline, prices the usage and records it on the budget;
+4. validates the response against the output model; on failure, sends the repair turn
+   (`prompts/gateway/repair.yaml`) with the validation errors and tries once more, then raises
+   `StructuredOutputFailed`.
+
+Each attempt is one span with the OpenTelemetry GenAI attributes and Faultline's own (agent,
+prompt id, version and hash, investigation id, cost, attempt), and one `llm.call` log line. Neither
+carries prompt or response text. Every attempt is charged to the budget, including failed ones.
+
+Deferred to M3 (ADR 0001): circuit breaker, fallback model per tier, dev-only response cassette.
+"""
+
+import asyncio
+import time
+from collections.abc import Callable, Mapping
+from dataclasses import dataclass
+from datetime import datetime
+from pathlib import Path
+
+from opentelemetry import trace
+from opentelemetry.trace import SpanKind, Status, StatusCode, Tracer
+from pydantic import BaseModel, ValidationError
+
+from faultline.config.models import FaultlineConfig, ModelTier
+from faultline.domain.errors import ConfigError, PromptError, ProviderError, ProviderUnavailable
+from faultline.llm import semconv
+from faultline.llm.budgets import BudgetTracker, utc_now
+from faultline.llm.pricing import cost_usd
+from faultline.llm.provider import LLMProvider
+from faultline.llm.types import (
+    CallRecord,
+    LLMRequest,
+    LLMResponse,
+    Message,
+    StructuredOutputFailed,
+    StructuredResult,
+    ValidationFailure,
+    describe_errors_for_repair,
+    describe_validation_error,
+)
+from faultline.observability.logging import get_logger
+from faultline.prompts_loader import DEFAULT_PROMPTS_DIR, Prompt, load_prompt
+from faultline.security.sanitize import SanitizedText, sanitize
+
+REPAIR_PROMPT_ID = "gateway/repair"
+MAX_ATTEMPTS = 2  # the first answer and one repair (SPEC 6.2)
+
+log = get_logger(__name__)
+
+
+@dataclass(frozen=True)
+class _Attempt[T: BaseModel]:
+    response: LLMResponse
+    record: CallRecord
+    outcome: T | ValidationError  # the validated output, or why validation failed
+
+
+@dataclass(frozen=True)
+class _CallContext:
+    prompt: Prompt
+    tier: ModelTier
+    provider: LLMProvider
+    agent: str
+    investigation_id: str
+    budget: BudgetTracker
+
+
+class LLMGateway:
+    def __init__(
+        self,
+        config: FaultlineConfig,
+        providers: Mapping[str, LLMProvider],
+        *,
+        prompts_dir: Path = DEFAULT_PROMPTS_DIR,
+        tracer: Tracer | None = None,
+        clock: Callable[[], datetime] = utc_now,
+    ) -> None:
+        self._config = config
+        self._providers = dict(providers)
+        self._repair = load_prompt(REPAIR_PROMPT_ID, prompts_dir)
+        self._tracer = tracer or trace.get_tracer(__name__)
+        self._clock = clock
+
+    async def structured[T: BaseModel](
+        self,
+        prompt: Prompt,
+        variables: Mapping[str, SanitizedText],
+        *,
+        output: type[T],
+        agent: str,
+        budget: BudgetTracker,
+        investigation_id: str,
+    ) -> StructuredResult[T]:
+        """Run `prompt` and return its output validated as `output`, with one record per attempt."""
+        if prompt.output_model is not output:
+            raise PromptError(
+                f"prompt {prompt.id} produces {prompt.output_model.__name__}, not {output.__name__}"
+            )
+        for name, value in variables.items():
+            if not isinstance(value, SanitizedText):
+                raise PromptError(
+                    f"prompt {prompt.id}: variable {name!r} must be SanitizedText; "
+                    "pass it through faultline.security.sanitize.sanitize"
+                )
+        rendered = prompt.render({name: value.text for name, value in variables.items()})
+        tier = self._config.models.tiers[prompt.model_tier]
+        provider = self._providers.get(tier.provider)
+        if provider is None:
+            raise ConfigError(
+                f"no provider configured for {tier.provider!r} (tier {prompt.model_tier})"
+            )
+        context = _CallContext(prompt, tier, provider, agent, investigation_id, budget)
+
+        messages = [Message(role="user", content=rendered.user)]
+        calls: list[CallRecord] = []
+        for attempt in range(1, MAX_ATTEMPTS + 1):
+            request = LLMRequest(
+                model=tier.model,
+                system=rendered.system,
+                messages=tuple(messages),
+                max_output_tokens=tier.max_output_tokens,
+                timeout_seconds=tier.timeout_seconds,  # capped by the deadline in `_attempt`
+                output_name=output.__name__,
+                output_schema=output.model_json_schema(),
+            )
+            result = await self._attempt(context, request, output, attempt)
+            calls.append(result.record)
+            if not isinstance(result.outcome, ValidationError):
+                return StructuredResult(value=result.outcome, calls=tuple(calls))
+            repair = self._repair.render(
+                {
+                    "output_name": output.__name__,
+                    "errors": sanitize(describe_errors_for_repair(result.outcome)).text,
+                }
+            )
+            messages += [
+                Message(role="assistant", content=result.response.text),
+                Message(role="user", content=repair.user),
+            ]
+        raise StructuredOutputFailed(
+            f"prompt {prompt.id}: output failed {output.__name__} validation "
+            f"after {MAX_ATTEMPTS} attempts",
+            calls,
+        )
+
+    async def _attempt[T: BaseModel](
+        self, context: _CallContext, request: LLMRequest, output: type[T], attempt: int
+    ) -> _Attempt[T]:
+        await context.budget.reserve_llm_call()
+        timeout = min(request.timeout_seconds, context.budget.seconds_left())
+        request = request.model_copy(update={"timeout_seconds": max(timeout, 0.001)})
+        with self._tracer.start_as_current_span(
+            f"{semconv.OPERATION_CHAT} {request.model}",
+            kind=SpanKind.CLIENT,
+            attributes=self._request_attributes(context, request, attempt),
+            # Exception messages can quote provider payloads: only the class name goes on the span.
+            record_exception=False,
+            set_status_on_exception=False,
+        ) as span:
+            started_at = self._clock()
+            started = time.perf_counter()
+            try:
+                async with asyncio.timeout(request.timeout_seconds):
+                    response = await context.provider.complete(request)
+            except TimeoutError as timeout_error:
+                error = ProviderUnavailable(
+                    f"{context.provider.name} timed out after {request.timeout_seconds:.1f}s"
+                )
+                self._fail_span(span, error, context, attempt)
+                raise error from timeout_error
+            except ProviderError as provider_error:
+                self._fail_span(span, provider_error, context, attempt)
+                raise
+            latency = time.perf_counter() - started
+
+            usd = cost_usd(request.model, response.usage, self._config.pricing)
+            await context.budget.record_llm_usage(response.usage, usd)
+            outcome: T | ValidationError
+            failure: ValidationFailure | None = None
+            try:
+                outcome = output.model_validate_json(response.text)
+            except ValidationError as error:
+                outcome = error
+                failure = describe_validation_error(error)
+
+            record = CallRecord(
+                investigation_id=context.investigation_id,
+                agent=context.agent,
+                tier=context.prompt.model_tier,
+                provider=context.provider.name,
+                model=request.model,
+                response_model=response.model,
+                prompt_id=context.prompt.id,
+                prompt_version=context.prompt.version,
+                prompt_hash=context.prompt.content_hash,
+                attempt=attempt,
+                started_at=started_at,
+                latency_seconds=latency,
+                usage=response.usage,
+                usd=usd,
+                validation_failure=failure,
+            )
+            span.set_attributes(self._response_attributes(response, record))
+        log.info(
+            "llm.call",
+            investigation_id=context.investigation_id,
+            agent=context.agent,
+            tier=record.tier,
+            model=record.model,
+            prompt_id=record.prompt_id,
+            prompt_version=record.prompt_version,
+            attempt=attempt,
+            input_tokens=response.usage.total_input_tokens,
+            output_tokens=response.usage.output_tokens,
+            usd=str(usd),
+            latency_seconds=round(latency, 3),
+            validation_causes=[str(cause) for cause in failure.causes] if failure else [],
+        )
+        return _Attempt(response, record, outcome)
+
+    @staticmethod
+    def _request_attributes(
+        context: _CallContext, request: LLMRequest, attempt: int
+    ) -> dict[str, str | int]:
+        return {
+            semconv.GEN_AI_OPERATION_NAME: semconv.OPERATION_CHAT,
+            semconv.GEN_AI_PROVIDER_NAME: context.provider.name,
+            semconv.GEN_AI_REQUEST_MODEL: request.model,
+            semconv.GEN_AI_REQUEST_MAX_TOKENS: request.max_output_tokens,
+            semconv.GEN_AI_OUTPUT_TYPE: semconv.OUTPUT_TYPE_JSON,
+            semconv.FAULTLINE_AGENT: context.agent,
+            semconv.FAULTLINE_TIER: context.prompt.model_tier,
+            semconv.FAULTLINE_PROMPT_ID: context.prompt.id,
+            semconv.FAULTLINE_PROMPT_VERSION: context.prompt.version,
+            semconv.FAULTLINE_PROMPT_HASH: context.prompt.content_hash,
+            semconv.FAULTLINE_INVESTIGATION_ID: context.investigation_id,
+            semconv.FAULTLINE_ATTEMPT: attempt,
+        }
+
+    @staticmethod
+    def _response_attributes(
+        response: LLMResponse, record: CallRecord
+    ) -> dict[str, str | int | float | list[str]]:
+        usage = response.usage
+        attributes: dict[str, str | int | float | list[str]] = {
+            semconv.GEN_AI_USAGE_INPUT_TOKENS: usage.total_input_tokens,
+            semconv.GEN_AI_USAGE_OUTPUT_TOKENS: usage.output_tokens,
+            semconv.GEN_AI_USAGE_CACHE_READ_INPUT_TOKENS: usage.cache_read_input_tokens,
+            semconv.GEN_AI_USAGE_CACHE_WRITE_INPUT_TOKENS: usage.cache_write_input_tokens,
+            semconv.FAULTLINE_COST_USD: float(record.usd),
+        }
+        if response.model:
+            attributes[semconv.GEN_AI_RESPONSE_MODEL] = response.model
+        if response.response_id:
+            attributes[semconv.GEN_AI_RESPONSE_ID] = response.response_id
+        if response.finish_reason:
+            attributes[semconv.GEN_AI_RESPONSE_FINISH_REASONS] = [response.finish_reason]
+        if record.validation_failure:
+            attributes[semconv.FAULTLINE_VALIDATION_CAUSES] = [
+                str(cause) for cause in record.validation_failure.causes
+            ]
+        return attributes
+
+    @staticmethod
+    def _fail_span(
+        span: trace.Span, error: ProviderError, context: _CallContext, attempt: int
+    ) -> None:
+        error_type = type(error).__name__
+        span.set_attribute(semconv.ERROR_TYPE, error_type)
+        span.set_status(Status(StatusCode.ERROR, error_type))
+        log.warning(
+            "llm.call_failed",
+            investigation_id=context.investigation_id,
+            agent=context.agent,
+            prompt_id=context.prompt.id,
+            attempt=attempt,
+            error_type=error_type,
+        )

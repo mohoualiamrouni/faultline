@@ -16,15 +16,10 @@ from typing import Any, TextIO
 import structlog
 from structlog.typing import EventDict, Processor
 
-REDACTED = "[REDACTED]"
+from faultline.security.redaction import REDACTED, redact_secrets
+
 _SECRET_KEY = re.compile(
     r"(api[_-]?key|token|secret|password|passwd|authorization|cookie|credential)", re.IGNORECASE
-)
-# Last-resort net for secrets inside free text, such as a formatted standard library message.
-_SECRET_VALUES: tuple[tuple[re.Pattern[str], str], ...] = (
-    (re.compile(r"(?i)\b(bearer|basic)\s+[A-Za-z0-9._~+/=-]+"), rf"\1 {REDACTED}"),
-    (re.compile(r"://[^/\s:@]+:[^/\s@]+@"), f"://{REDACTED}@"),
-    (re.compile(r"\b(sk-[A-Za-z0-9_-]{8,}|hf_[A-Za-z0-9]{8,})"), REDACTED),
 )
 
 
@@ -50,9 +45,8 @@ def _redact(value: Any) -> Any:
         # Keep tuples as tuples: `exc_info` is a (type, value, traceback) tuple.
         return tuple(_redact(item) for item in value)
     if isinstance(value, str):
-        for pattern, replacement in _SECRET_VALUES:
-            value = pattern.sub(replacement, value)
-        return value
+        # Last-resort net for secrets in free text, such as a formatted standard library message.
+        return redact_secrets(value)
     return value
 
 

@@ -1,0 +1,366 @@
+import asyncio
+import io
+import json
+import logging
+from collections.abc import Iterator
+from datetime import UTC, datetime, timedelta
+from decimal import Decimal
+from typing import Any
+
+import pytest
+import structlog
+from opentelemetry.sdk.trace import ReadableSpan
+from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
+from opentelemetry.trace import SpanKind, StatusCode
+
+from faultline.config.models import FaultlineConfig, load_config
+from faultline.config.settings import Settings
+from faultline.domain.contracts import Budget, FaultCategory, Hypothesis, RCAReport
+from faultline.domain.errors import (
+    BudgetExceeded,
+    ConfigError,
+    PromptError,
+    ProviderError,
+    ProviderUnavailable,
+    SchemaValidationFailed,
+)
+from faultline.llm.budgets import BudgetTracker
+from faultline.llm.fake import FakeLLM
+from faultline.llm.gateway import LLMGateway
+from faultline.llm.types import LLMRequest, RepairCause, StructuredOutputFailed, TokenUsage
+from faultline.observability.logging import configure_logging
+from faultline.observability.tracing import build_tracer_provider
+from faultline.prompts_loader import Prompt, load_prompt
+from faultline.security.sanitize import sanitize
+from tests.unit.conftest import REPO_ROOT
+
+PROMPTS = REPO_ROOT / "prompts"
+MODEL = "claude-haiku-4-5-20251001"
+T0 = datetime(2026, 9, 25, 12, 0, tzinfo=UTC)
+ALERT = "checkout p99 latency above 2s for 5m"
+USAGE = TokenUsage(
+    input_tokens=1000,
+    output_tokens=200,
+    cache_read_input_tokens=500,
+    cache_write_5m_input_tokens=100,
+)
+# 1000 x 1.00 + 200 x 5.00 + 500 x 0.10 + 100 x 1.25 USD per million tokens (config/pricing.yaml).
+USD_PER_CALL = Decimal("0.002175")
+HYPOTHESIS = Hypothesis(
+    id="h1",
+    statement="checkout is slow because its database connection pool is exhausted",
+    suspect_service="checkout",
+    fault_category=FaultCategory.DEPENDENCY_UNAVAILABLE,
+    prior_logodds=0.5,
+)
+VALID = HYPOTHESIS.model_dump_json()
+
+
+class Clock:
+    def __init__(self, now: datetime = T0) -> None:
+        self.now = now
+
+    def __call__(self) -> datetime:
+        return self.now
+
+
+@pytest.fixture
+def config() -> FaultlineConfig:
+    return load_config(Settings(_env_file=None, config_dir=REPO_ROOT / "config"))
+
+
+@pytest.fixture
+def probe() -> Prompt:
+    return load_prompt("gateway/probe", PROMPTS)
+
+
+@pytest.fixture
+def spans() -> InMemorySpanExporter:
+    return InMemorySpanExporter()
+
+
+@pytest.fixture
+def log_output() -> Iterator[io.StringIO]:
+    root = logging.getLogger()
+    saved_handlers, saved_level = root.handlers[:], root.level
+    stream = io.StringIO()
+    configure_logging(stream=stream)
+    yield stream
+    root.handlers, root.level = saved_handlers, saved_level
+    structlog.reset_defaults()
+
+
+def make_gateway(
+    config: FaultlineConfig, fake: FakeLLM, spans: InMemorySpanExporter, clock: Clock | None = None
+) -> LLMGateway:
+    tracer = build_tracer_provider(None, exporter=spans).get_tracer("test")
+    return LLMGateway(
+        config, {"anthropic": fake}, prompts_dir=PROMPTS, tracer=tracer, clock=clock or Clock()
+    )
+
+
+def tracker(clock: Clock | None = None, **overrides: float) -> BudgetTracker:
+    limits: dict[str, float] = {
+        "max_llm_calls": 40,
+        "max_tool_calls": 60,
+        "max_tokens": 400_000,
+        "max_usd": 0.50,
+        "max_wall_seconds": 600,
+    }
+    return BudgetTracker(Budget.model_validate(limits | overrides), T0, clock=clock or Clock())
+
+
+async def run_probe(gateway: LLMGateway, probe: Prompt, budget: BudgetTracker) -> Any:
+    return await gateway.structured(
+        probe,
+        {"alert": sanitize(ALERT)},
+        output=Hypothesis,
+        agent="triage",
+        budget=budget,
+        investigation_id="inv-1",
+    )
+
+
+def attributes(span: ReadableSpan) -> dict[str, Any]:
+    return dict(span.attributes or {})
+
+
+async def test_fake_llm_budget_cost_repair_and_spans(
+    config: FaultlineConfig, probe: Prompt, spans: InMemorySpanExporter
+) -> None:
+    """M0 acceptance: budget decrement, cost accounting, validation repair, span attributes."""
+    fake = FakeLLM(["this is not JSON", VALID], usage=USAGE)
+    budget = tracker()
+    result = await run_probe(make_gateway(config, fake, spans), probe, budget)
+
+    # Validation repair: two provider calls; the second carries the first answer and the error.
+    assert result.value == HYPOTHESIS
+    assert len(fake.requests) == 2
+    first, second = fake.requests
+    assert [m.role for m in first.messages] == ["user"]
+    assert [m.role for m in second.messages] == ["user", "assistant", "user"]
+    assert second.messages[1].content == "this is not JSON"
+    assert "did not validate against the Hypothesis schema" in second.messages[2].content
+    assert "Invalid JSON" in second.messages[2].content
+    assert second.system == first.system
+    assert json.dumps(ALERT) in first.messages[0].content
+    [failed, repaired] = result.calls
+    assert failed.validation_failure is not None
+    assert failed.validation_failure.causes == (RepairCause.INVALID_JSON,)
+    assert repaired.validation_failure is None
+
+    # Cost accounting: each attempt priced from config/pricing.yaml, both charged.
+    assert [call.usd for call in result.calls] == [USD_PER_CALL, USD_PER_CALL]
+    assert result.usd == 2 * USD_PER_CALL
+    assert result.usage == USAGE + USAGE
+
+    # Budget decrement: 2 calls, summed tokens and USD.
+    remaining = budget.remaining()
+    assert remaining.llm_calls == 38
+    assert remaining.tokens == 400_000 - 2 * USAGE.total_tokens
+    assert remaining.usd == Decimal("0.50") - 2 * USD_PER_CALL
+    usage = budget.usage()
+    assert (usage.llm_calls, usage.input_tokens, usage.output_tokens) == (2, 3200, 400)
+    assert usage.cached_tokens == 1000
+
+    # Spans: one per attempt, GenAI semantic conventions plus Faultline attributes.
+    finished = spans.get_finished_spans()
+    assert len(finished) == 2
+    for attempt, span in enumerate(finished, start=1):
+        assert span.name == f"chat {MODEL}"
+        assert span.kind is SpanKind.CLIENT
+        attrs = attributes(span)
+        assert attrs["gen_ai.operation.name"] == "chat"
+        assert attrs["gen_ai.provider.name"] == "fake"
+        assert attrs["gen_ai.request.model"] == MODEL
+        assert attrs["gen_ai.response.model"] == MODEL
+        assert attrs["gen_ai.request.max_tokens"] == 4096
+        assert attrs["gen_ai.output.type"] == "json"
+        assert attrs["gen_ai.usage.input_tokens"] == 1600  # includes cached input
+        assert attrs["gen_ai.usage.output_tokens"] == 200
+        assert attrs["gen_ai.usage.cache_read.input_tokens"] == 500
+        assert attrs["gen_ai.usage.cache_write.input_tokens"] == 100
+        assert attrs["gen_ai.response.finish_reasons"] == ("end_turn",)
+        assert attrs["faultline.agent"] == "triage"
+        assert attrs["faultline.tier"] == "fast"
+        assert attrs["faultline.prompt_id"] == "gateway/probe"
+        assert attrs["faultline.prompt_version"] == probe.version
+        assert attrs["faultline.prompt_hash"] == probe.content_hash
+        assert attrs["faultline.investigation_id"] == "inv-1"
+        assert attrs["faultline.attempt"] == attempt
+        assert attrs["faultline.cost_usd"] == pytest.approx(float(USD_PER_CALL))
+        assert span.status.status_code is StatusCode.UNSET
+    assert attributes(finished[0])["faultline.validation.causes"] == ("invalid_json",)
+    assert "faultline.validation.causes" not in attributes(finished[1])
+
+
+async def test_repair_fails_twice_raises_schema_validation_failed(
+    config: FaultlineConfig, probe: Prompt, spans: InMemorySpanExporter
+) -> None:
+    fake = FakeLLM(['{"id": "h1"}', '{"id": "h1", "surprise": 1}'], usage=USAGE)
+    budget = tracker()
+    with pytest.raises(StructuredOutputFailed) as caught:
+        await run_probe(make_gateway(config, fake, spans), probe, budget)
+    assert isinstance(caught.value, SchemaValidationFailed)
+    assert len(fake.requests) == 2
+    assert [call.attempt for call in caught.value.calls] == [1, 2]
+    second = caught.value.calls[1].validation_failure
+    assert second is not None
+    assert RepairCause.EXTRA_FIELD in second.causes
+    assert budget.usage().llm_calls == 2
+    assert budget.remaining().usd == Decimal("0.50") - 2 * USD_PER_CALL
+
+
+async def test_budget_exhausted_before_call(
+    config: FaultlineConfig, probe: Prompt, spans: InMemorySpanExporter
+) -> None:
+    fake = FakeLLM(["not JSON", VALID], usage=USAGE)
+    with pytest.raises(BudgetExceeded) as caught:
+        await run_probe(make_gateway(config, fake, spans), probe, tracker(max_llm_calls=1))
+    assert caught.value.dimension == "llm_calls"
+    assert len(fake.requests) == 1  # the repair attempt was never sent
+    assert len(spans.get_finished_spans()) == 1
+
+
+async def test_deadline_exceeded(
+    config: FaultlineConfig, probe: Prompt, spans: InMemorySpanExporter
+) -> None:
+    clock = Clock(T0 + timedelta(seconds=600))
+    fake = FakeLLM([VALID])
+    with pytest.raises(BudgetExceeded) as caught:
+        await run_probe(make_gateway(config, fake, spans, clock), probe, tracker(clock))
+    assert caught.value.dimension == "deadline"
+    assert fake.requests == []
+    assert spans.get_finished_spans() == ()
+
+
+async def test_usd_cap_trips_on_the_next_call(
+    config: FaultlineConfig, probe: Prompt, spans: InMemorySpanExporter
+) -> None:
+    fake = FakeLLM([VALID, VALID], usage=USAGE)
+    gateway = make_gateway(config, fake, spans)
+    budget = tracker(max_usd=0.002)
+    # The call that crosses the cap is paid for, so its valid result is kept.
+    result = await run_probe(gateway, probe, budget)
+    assert result.value == HYPOTHESIS
+    assert budget.usage().usd == float(USD_PER_CALL)
+    with pytest.raises(BudgetExceeded) as caught:
+        await run_probe(gateway, probe, budget)
+    assert caught.value.dimension == "usd"
+    assert len(fake.requests) == 1
+
+
+async def test_timeout_is_capped_by_the_deadline(
+    config: FaultlineConfig, probe: Prompt, spans: InMemorySpanExporter
+) -> None:
+    clock = Clock(T0 + timedelta(seconds=599.95))
+
+    async def hang(request: LLMRequest) -> str:
+        await asyncio.sleep(5)
+        return VALID
+
+    fake = FakeLLM([hang])
+    with pytest.raises(ProviderUnavailable, match="timed out"):
+        await run_probe(make_gateway(config, fake, spans, clock), probe, tracker(clock))
+    assert fake.requests[0].timeout_seconds == pytest.approx(0.05)
+    [span] = spans.get_finished_spans()
+    assert attributes(span)["error.type"] == "ProviderUnavailable"
+    assert span.status.status_code is StatusCode.ERROR
+
+
+async def test_provider_error_marks_the_span_without_its_message(
+    config: FaultlineConfig, probe: Prompt, spans: InMemorySpanExporter
+) -> None:
+    secret = "sk-ant-leaked-0123456789"  # noqa: S105 (fake value)
+    fake = FakeLLM([ProviderError(f"400 bad request echoing {secret}")])
+    budget = tracker()
+    with pytest.raises(ProviderError):
+        await run_probe(make_gateway(config, fake, spans), probe, budget)
+    [span] = spans.get_finished_spans()
+    assert attributes(span)["error.type"] == "ProviderError"
+    assert span.status.status_code is StatusCode.ERROR
+    assert span.events == ()  # the exception message is not recorded
+    assert secret not in str(attributes(span)) + str(span.status.description)
+    assert budget.usage().llm_calls == 1  # a failed call still counts
+
+
+async def test_plain_string_variable_is_rejected(
+    config: FaultlineConfig, probe: Prompt, spans: InMemorySpanExporter
+) -> None:
+    gateway = make_gateway(config, FakeLLM([VALID]), spans)
+    with pytest.raises(PromptError, match="must be SanitizedText"):
+        await gateway.structured(
+            probe,
+            {"alert": ALERT},  # type: ignore[dict-item]
+            output=Hypothesis,
+            agent="triage",
+            budget=tracker(),
+            investigation_id="inv-1",
+        )
+
+
+async def test_output_model_must_match_the_prompt(
+    config: FaultlineConfig, probe: Prompt, spans: InMemorySpanExporter
+) -> None:
+    gateway = make_gateway(config, FakeLLM([VALID]), spans)
+    with pytest.raises(PromptError, match="produces Hypothesis, not RCAReport"):
+        await gateway.structured(
+            probe,
+            {"alert": sanitize(ALERT)},
+            output=RCAReport,
+            agent="triage",
+            budget=tracker(),
+            investigation_id="inv-1",
+        )
+
+
+async def test_missing_provider_is_a_config_error(
+    config: FaultlineConfig, probe: Prompt, spans: InMemorySpanExporter
+) -> None:
+    gateway = LLMGateway(config, {}, prompts_dir=PROMPTS)
+    with pytest.raises(ConfigError, match="no provider configured for 'anthropic'"):
+        await run_probe(gateway, probe, tracker())
+
+
+async def test_request_carries_the_output_schema_and_tier_limits(
+    config: FaultlineConfig, probe: Prompt, spans: InMemorySpanExporter
+) -> None:
+    fake = FakeLLM([VALID])
+    await run_probe(make_gateway(config, fake, spans), probe, tracker())
+    [request] = fake.requests
+    assert request.model == MODEL
+    assert request.output_name == "Hypothesis"
+    assert request.output_schema == Hypothesis.model_json_schema()
+    assert request.max_output_tokens == config.models.tiers["fast"].max_output_tokens
+    assert request.timeout_seconds == config.models.tiers["fast"].timeout_seconds
+
+
+async def test_parallel_calls_share_one_budget(
+    config: FaultlineConfig, probe: Prompt, spans: InMemorySpanExporter
+) -> None:
+    fake = FakeLLM([VALID] * 5)
+    gateway = make_gateway(config, fake, spans)
+    budget = tracker(max_llm_calls=3)
+    results = await asyncio.gather(
+        *(run_probe(gateway, probe, budget) for _ in range(5)), return_exceptions=True
+    )
+    assert sum(not isinstance(r, BaseException) for r in results) == 3
+    assert sum(isinstance(r, BudgetExceeded) for r in results) == 2
+    assert len(fake.requests) == 3
+
+
+async def test_logs_carry_accounting_but_no_prompt_or_response_text(
+    config: FaultlineConfig, probe: Prompt, spans: InMemorySpanExporter, log_output: io.StringIO
+) -> None:
+    fake = FakeLLM(["not JSON", VALID], usage=USAGE)
+    await run_probe(make_gateway(config, fake, spans), probe, tracker())
+    lines = [json.loads(line) for line in log_output.getvalue().splitlines()]
+    calls = [line for line in lines if line["event"] == "llm.call"]
+    assert [line["attempt"] for line in calls] == [1, 2]
+    assert calls[0]["validation_causes"] == ["invalid_json"]
+    assert calls[1]["usd"] == str(USD_PER_CALL)
+    assert calls[1]["investigation_id"] == "inv-1"
+    text = log_output.getvalue()
+    assert ALERT not in text
+    assert "not JSON" not in text
+    assert HYPOTHESIS.statement not in text
