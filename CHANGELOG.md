@@ -20,6 +20,11 @@ All notable changes to this project are recorded here. Format:
   bound per context, standard library logs rendered the same way, secret-looking keys masked; an
   OpenTelemetry tracer provider for service `faultline` that exports to Phoenix over OTLP/HTTP only
   when `FAULTLINE_OTLP_ENDPOINT` is set.
+- Prompt loader (`faultline.prompts_loader`, SPEC 6.3): `prompts/<agent>/<name>.yaml` validated at
+  load (semver version, known tier, id equal to its path, `output_model` a strict pydantic model
+  under `faultline.`), templates rendered in a Jinja2 sandbox with strict undefined, missing and
+  unused variables rejected, and a SHA-256 `content_hash` over all fields. First prompt:
+  `prompts/gateway/probe.yaml` for the live gateway test.
 - `faultline.llm.types.RepairCause` and `ValidationFailure`: the cause of each validation repair
   (invalid JSON, extra field, missing field, invalid type, constraint).
 - `faultline.evals.manifest`: SHA-256 manifest check of the frozen evaluation data, run in CI and pre-commit.
