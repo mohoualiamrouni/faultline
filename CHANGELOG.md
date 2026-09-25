@@ -63,5 +63,7 @@ All notable changes to this project are recorded here. Format:
 - `make check-frozen-diff`: pull requests fail on any change under `evals/datasets/frozen/`;
   `.github/CODEOWNERS` covers that directory.
 - README quickstart: requirements, installation, configuration, and every command.
-- ADRs 0001 to 0003 (Proposed).
+- ADRs 0001 to 0004 (Proposed). ADR 0004 names the prompt-injection pattern of each stage.
+- `make phoenix-check`: one FakeLLM gateway call exported to Phoenix, read back through its REST
+  API, to show how Phoenix reads the token and cache attributes.
 - MIT license.

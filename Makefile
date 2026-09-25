@@ -94,6 +94,10 @@ down: ## Stop Faultline core and LLMOps services (volumes are kept)
 check-arch: ## Fail if a pinned image moved or lost its linux/arm64 manifest (network)
 	$(RUN) python deploy/check_images.py deploy/images.txt deploy/otel-demo/images.txt
 
+.PHONY: phoenix-check
+phoenix-check: ## Send one FakeLLM gateway call to Phoenix and print how it reads the token attributes
+	$(RUN) python deploy/llmops/phoenix_check.py
+
 .PHONY: compose-config
 compose-config: ## Validate the compose files (no pulls, no network)
 	$(CORE_COMPOSE) config --quiet
