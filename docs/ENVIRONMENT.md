@@ -119,7 +119,10 @@ settled), kafka 533 of 620 MiB, opensearch 835 MiB of 1 GiB, ad 232 of 300 MiB. 
 is the first candidate for an OOM kill; raise its limit in the overlay if it restarts.
 
 OpenSearch needed 92 s to start when the whole demo started at once, beyond the upstream health check
-window of about 60 s, so the overlay sets its `start_period` to 120 s. Started alone it took 16 s.
+window of about 60 s, so the overlay sets its `start_period` to 120 s. Started alone it took 16 s. On a
+cold start of the whole demo with the fix (2026-09-27, 29 containers created at once) it took 44 s and
+`make demo-up` finished in 103 s: the start time varies by a factor of 2 between runs, and the 120 s
+window covers the slowest one measured.
 
 ### Python packaging (before the first ML dependency)
 On Linux, `torch` from PyPI declares CUDA 13 dependencies even with no GPU, which pulls about 2.5 GB of

@@ -6,10 +6,11 @@ change history and source code, test competing root-cause hypotheses, and write 
 every claim cites a replayable query. Every evaluation incident is injected on purpose, so the true
 root cause is known.
 
-Status: milestone M0 (foundations) in progress, see `docs/MILESTONES.md`. What runs today needs no
-container and no paid API: the domain contracts, configuration, the prompt loader, and the LLM
-gateway with its budgets, cost accounting, validation repair and traces, driven by a scripted fake
-model in the tests.
+Status: milestone M0 (foundations) in progress, in its pull request, see `docs/MILESTONES.md`. What runs today: the domain
+contracts, configuration, the prompt loader, and the LLM gateway with its budgets, cost accounting,
+validation repair and traces, driven by a scripted fake model in the tests (no container, no paid
+API); the core and LLMOps service stacks; and the OpenTelemetry Demo with Alertmanager. The paid
+live test is written but has not run yet.
 
 ## Requirements
 
@@ -73,10 +74,13 @@ log prompts or send them elsewhere.
 | --- | --- |
 | `make test-live` | One call to the fast tier through the real gateway; skipped without `ANTHROPIC_API_KEY`. Worst case 0.035 USD per run, typically under 0.01 USD; each run appends its cost to `data/live/cost-log.jsonl` |
 
-### Containers: written, not yet run on the development machine
+### Containers
 
 These start local services on 127.0.0.1 only. Both refuse to start when the Windows disk that backs
-WSL has too little free space (`deploy/disk_guard.sh`).
+WSL has too little free space (`deploy/disk_guard.sh`). Verified on the development machine on
+2026-09-26 and 2026-09-27: all five core and LLMOps services healthy, the demo up in 103 s from a
+cold start, shop and flag UI answering 200, Alertmanager holding the test alert and the watchdog.
+The demo images take 13.0 GB on disk and the core and LLMOps images 4.5 GB (`docs/ENVIRONMENT.md`).
 
 | Command | What it does |
 | --- | --- |
@@ -84,7 +88,7 @@ WSL has too little free space (`deploy/disk_guard.sh`).
 | `make check-arch` | Check every pinned image against its registry: same digest, `linux/arm64` still present |
 | `make demo-fetch` | Download the OpenTelemetry Demo 3.1.0 and verify its SHA-256 and commit |
 | `make demo-config` | Render the Faultline overlay and fail if any resolved image is not pinned |
-| `make demo-up` / `make demo-down` | The demo with Alertmanager added; shop at http://localhost:8080/, flags at `/feature`. Needs 20 GB free |
+| `make demo-up` / `make demo-down` | The demo with Alertmanager added; shop at http://localhost:8080/, flags at `/feature`. Needs 20 GB free; once the images are local, `DEMO_MIN_FREE_GB=8` lowers the guard |
 | `make demo-alert-test` | Post a synthetic alert and wait for it and the always-firing watchdog in Alertmanager |
 
 ### Later milestones

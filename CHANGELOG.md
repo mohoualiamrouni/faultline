@@ -69,3 +69,8 @@ All notable changes to this project are recorded here. Format:
   write count under the current name and under `gen_ai.usage.cache_creation.input_tokens`, which
   Phoenix 20.15.0 reads, with the same value, until Phoenix reads the current name.
 - MIT license.
+
+### Fixed
+- The OpenSearch health check of the demo gets a 120 s start period in the overlay. Upstream
+  allows about 60 s, and OpenSearch took 92 s to start on the ARM64 WSL VM, so `make demo-up`
+  failed although OpenSearch came up green.
