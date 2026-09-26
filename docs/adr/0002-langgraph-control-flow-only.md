@@ -1,7 +1,7 @@
 # 0002. LangGraph for control flow only
 
 - Date: 2026-09-24
-- Status: Proposed
+- Status: Accepted
 
 ## Context
 The orchestrator (SPEC 6.5) is a fixed graph: Triage, Hypothesize, parallel specialists, a Critic loop,

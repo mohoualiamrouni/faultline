@@ -1,7 +1,7 @@
 # 0001. Stack and M0 scope of the LLM gateway
 
 - Date: 2026-09-24
-- Status: Proposed
+- Status: Accepted
 
 ## Context
 Faultline needs a stack before any code beyond the skeleton exists. Constraints: one developer, an

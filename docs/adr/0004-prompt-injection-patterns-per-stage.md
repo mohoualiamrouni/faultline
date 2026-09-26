@@ -1,7 +1,7 @@
 # 0004. Prompt-injection design patterns per stage
 
 - Date: 2026-09-25
-- Status: Proposed
+- Status: Accepted
 
 ## Context
 Faultline reads text an attacker can write. Anyone who can make a service log a line, or send a

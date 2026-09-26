@@ -1,7 +1,7 @@
 # 0003. Typed tools over raw query languages
 
 - Date: 2026-09-24
-- Status: Proposed
+- Status: Accepted
 
 ## Context
 Agents need metrics, logs, traces, topology and change history from Prometheus, Jaeger and OpenSearch.
