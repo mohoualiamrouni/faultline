@@ -6,10 +6,11 @@ change history and source code, test competing root-cause hypotheses, and write 
 every claim cites a replayable query. Every evaluation incident is injected on purpose, so the true
 root cause is known.
 
-Status: milestone M0 (foundations) in progress, in its pull request, see `docs/MILESTONES.md`. What runs today: the domain
-contracts, configuration, the prompt loader, and the LLM gateway with its budgets, cost accounting,
-validation repair and traces, driven by a scripted fake model in the tests (no container, no paid
-API); the core and LLMOps service stacks; and the OpenTelemetry Demo with Alertmanager. The paid
+Status: milestone M0 (foundations) in progress, in pull request #1, see `docs/MILESTONES.md`. What
+runs today: the domain contracts, configuration, the prompt loader, and the LLM gateway with its
+budgets, cost accounting, validation repair and traces, driven by a scripted fake model in the tests
+(no container, no paid API); the core and LLMOps service stacks; and the OpenTelemetry Demo with
+Alertmanager. The paid
 live test is written but has not run yet.
 
 ## Requirements
