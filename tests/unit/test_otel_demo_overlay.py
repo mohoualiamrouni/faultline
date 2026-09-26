@@ -132,6 +132,13 @@ def test_alertmanager_is_pinned_healthchecked_and_limited() -> None:
     assert alertmanager["deploy"]["resources"]["limits"]["memory"]
 
 
+def test_opensearch_start_period_covers_the_measured_start() -> None:
+    healthcheck = overlay()["services"]["opensearch"]["healthcheck"]
+    # Only the start period is overridden, so upstream's test still applies.
+    assert set(healthcheck) == {"start_period"}
+    assert int(healthcheck["start_period"].removesuffix("s")) >= 92
+
+
 def test_queried_services_join_the_faultline_network() -> None:
     document = overlay()
     for name in ("prometheus", "jaeger", "opensearch", "flagd", "alertmanager"):

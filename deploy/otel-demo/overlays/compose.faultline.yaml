@@ -7,6 +7,9 @@
 #    flagd (8013) and Alertmanager (9093). Every other upstream publication, which Docker would bind
 #    on all interfaces with a random host port, is reset.
 # 3. Joins the services Faultline queries to the shared `faultline` network.
+# 4. Gives OpenSearch a longer health check start period: upstream allows about 60 s (10 s start
+#    period plus 10 retries at 5 s), and on the ARM64 WSL VM the node took 92 s to start next to the
+#    rest of the demo (2026-09-26), so `up --wait` failed although OpenSearch came up green.
 # Relative paths resolve against the demo directory (--project-directory).
 
 services:
@@ -51,6 +54,9 @@ services:
   opensearch:
     ports: !override
       - "127.0.0.1:9200:9200"
+    healthcheck:
+      # Merged with upstream's test, interval, timeout and retries; only the start period changes.
+      start_period: 120s
     networks: [default, faultline]
 
   flagd:
