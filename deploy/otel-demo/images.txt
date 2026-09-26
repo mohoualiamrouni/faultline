@@ -1,0 +1,35 @@
+# Images of the OpenTelemetry Demo 3.1.0 with the Faultline overlay, as `docker compose config --images`
+# resolves them with deploy/otel-demo/demo.env (DEMO_VERSION=3.1.0), plus Alertmanager. Same format as
+# deploy/images.txt. Digests read from the registries on 2026-09-25 without pulling; postgres:18.4 was
+# read from mirror.gcr.io (Docker Hub rate-limited the request), whose digests for redis:8.8.3-alpine
+# match Docker Hub's. `make check-arch` verifies all of them against their own registry, and
+# `make demo-up` fails if the resolved image list differs from this one.
+ghcr.io/open-feature/flagd:v0.16.0  index=sha256:32234e63c1d0634883aabd31cbd46802934aaaef0153dfd653b5d1017940bb4e  arm64=sha256:5115fd9352d58fd41c7be775b33336f5e4b2cef8056bf5982f5c704d13ec590e
+ghcr.io/open-telemetry/demo:3.1.0-accounting  index=sha256:bfd9d13ac58a4eb5eb5130aa9ac1920686e2214030f4f2ab8bf178121879fcd9  arm64=sha256:ac3bc9b43271dabf32590f711d1f7410e218f5a3e770f6fbe3e8724a519b8ea4
+ghcr.io/open-telemetry/demo:3.1.0-ad  index=sha256:dfd7a4697116d7f961f2c6e8be1bd187f2af7555d6d4138c016097921d7c7ed0  arm64=sha256:08a28d1cb4245024639942f5239fc0ac86e0d9bb6091c915c4991ee957c8463f
+ghcr.io/open-telemetry/demo:3.1.0-cart  index=sha256:17c881cf29af5032e47d3dbd677afb132cbde66aad6355c7c2af8a6dbfc80581  arm64=sha256:4bcf680b19dd6e7e6ab482ea9d7cfd4973f67370ed547dd77bdd0049b4da82cc
+ghcr.io/open-telemetry/demo:3.1.0-checkout  index=sha256:d4448ff541290fc57cca71d4bfd35d522959edf62a8bb55158467583f9fad4e2  arm64=sha256:fc6ee0970c972e11ba4223589ea51319fb884677a6c645f955cc9b1fb4e54239
+ghcr.io/open-telemetry/demo:3.1.0-currency  index=sha256:ba65e72d5841f909e0ee09498572092923f59e249ae4bf084ab63a82b33811c1  arm64=sha256:766ec198b5af3a1c03080e4f031f752e2c70636159320446f95453f48b6cf780
+ghcr.io/open-telemetry/demo:3.1.0-email  index=sha256:bd7754c1e0986f892b86ed6ab9067a372640d342ff8eee2074bedb61c649ce71  arm64=sha256:dfc239981b5945b37739718d3587c204fa175d5ed40c8eca2a13aef132573205
+ghcr.io/open-telemetry/demo:3.1.0-flagd-ui  index=sha256:97a3d37e709f80e2018cdc0d45ea12d5b59092693e0e003d65089da966107062  arm64=sha256:0dd3e50d64a6cdcbae601640e0754ed6ffcf76cfb27c589902293ee86adf4217
+ghcr.io/open-telemetry/demo:3.1.0-fraud-detection  index=sha256:a07ee694304b23e3e4e1ca9bdaa7a02e3eb30d1805d87dfe95e7ea31cd3aa703  arm64=sha256:286500afdd2b9208c00d07e984ef75d4e503c45314d0ec9343ec3dee272d00f3
+ghcr.io/open-telemetry/demo:3.1.0-frontend  index=sha256:28358db4620686eda30dfabfc770b9ff0db73819ebac0895064271b446110289  arm64=sha256:85ff5566cedeca624f8a33b48c89bfe4c8e440339198bce7ca95af51b3a20dcd
+ghcr.io/open-telemetry/demo:3.1.0-frontend-proxy  index=sha256:fd4da88bfeaadd9437a4ee00f708e129a9eedb9c48874cea8e94b034983280a1  arm64=sha256:6017eb21297242fe032c6000cd8d1b2d4ca81752cfc89a55129ebb96c3be6bfa
+ghcr.io/open-telemetry/demo:3.1.0-image-provider  index=sha256:46d1a7e95109c0064122ca0bfb49cd05191fb90a6264b6be508e0d98f2c963f1  arm64=sha256:97be6d30d823da911bc5108a03224ba6d9ee153341e32904ad4fe86c98176108
+ghcr.io/open-telemetry/demo:3.1.0-kafka  index=sha256:4402ba7fd54470782a445f07c67e1d3f44d88ac8c5c0abf5d8298190a3f7a6ee  arm64=sha256:4cff302ab3dc26900e0b0d2cbda7ce70234bc29809e87fd604992eab0fffeb2e
+ghcr.io/open-telemetry/demo:3.1.0-load-generator  index=sha256:b130d6cee6cb36a2799787a553168811e3ccc5408fe5dad0bc4b4d8302c7a63c  arm64=sha256:5b473ee3e19c50c767913d3bac8f6c97d7200c2ff491cae961cc9868b302199f
+ghcr.io/open-telemetry/demo:3.1.0-opamp-server  index=sha256:3b6c6220bf9c7d8e6fdb8d1966316e80c5ac2004db6ae29c46681009d50e2093  arm64=sha256:38e4107e3c6a812e64ac521f64bf35cf35a871f0be52b29917f13a6ea9874942
+ghcr.io/open-telemetry/demo:3.1.0-opensearch  index=sha256:0a8401e9db8f7638b189a822a1a56a54dd4598cc42891ef59e3d003b2768b4ad  arm64=sha256:4c1b47a9c82328e20d8dd95b8e2ec4a376b6445d6af9f3f0a4741b1d6df95114
+ghcr.io/open-telemetry/demo:3.1.0-payment  index=sha256:10d6bd20d8a00abe7705d553ab23a4f35e29b2816ab021049e63e89d07cc9192  arm64=sha256:db3864cdb64742b7ec7ad563c34b8db12acb49dc9fc635db907146a1e4dafe60
+ghcr.io/open-telemetry/demo:3.1.0-product-catalog  index=sha256:7578cbf65fa4f0fc68e077e4f299ecccaa31d9778d407e41ab5973d247fd4b8e  arm64=sha256:1093aefb2f54204ae49f2656a986d3be0756626d8fee74cf2fad9abcc5bfbdcc
+ghcr.io/open-telemetry/demo:3.1.0-quote  index=sha256:e0b1ab3784fdbf0112521d3c5c733643f1cefa4eef5f592f845977465400181e  arm64=sha256:21122d46bb6473c9fd318a73c14135a6838e845da54760e2e1982322ea15052f
+ghcr.io/open-telemetry/demo:3.1.0-recommendation  index=sha256:9dd7d7c320d2794a87c78cf534892519dace661a9022eb2cad5de1b75d994c18  arm64=sha256:12fc46855e2a8605a4cb8054726c2536855084f819641e0342bc86b7d8357cc8
+ghcr.io/open-telemetry/demo:3.1.0-shipping  index=sha256:7130dba0e77e90575b3f04fa8be39182cffe05f39df586a6620e9d221ee31e77  arm64=sha256:db5f3458f07a1d350a63272fcee49d6269c8848292cdc398e6afbf3ee974e932
+ghcr.io/open-telemetry/demo:3.1.0-telemetry-docs  index=sha256:3f257a843222df2462d903fd57b12af5f31dc99a0f174b45136a4f3ba5c71203  arm64=sha256:9eb28561536cd3924b9eb8665bc8d78134e58045017a37279bc9b0b188f0aaa5
+ghcr.io/open-telemetry/opentelemetry-collector-releases/opentelemetry-collector-contrib:0.159.0  index=sha256:1f2c54a30e713fac6b3ae77a1ec84010c2007e29ced8ec666214fc2f6739c1cc  arm64=sha256:64c13b48dd3c4bab8b54b0acf8af0d92b5d80a3b4558b8aeb1d1f11f7fdc9970
+ghcr.io/valkey-io/valkey:9.0.4-alpine3.23  index=sha256:107b203169a20ef7c87548c157f4e4a833dbbbd20fefd3a26740b7f98ac80216  arm64=sha256:bb8b48198974cb792b8bfc09d7e3c5f0d6e07508cb33e06817e2f24805778be5
+grafana/grafana:13.1.0  index=sha256:121a7a9ece6dc10b969f1f96eed64b4f07dfac0d0b8abc070f7cb83bbde86f63  arm64=sha256:55f41cacf3e8334ea89d76ada9cc546c09473650ab48a7861743bcbd83f5ef38
+quay.io/jaegertracing/jaeger:2.19.0  index=sha256:ede4864215be4cd85bd8c3129a2fea6c5713c5653c7282c429dba123014bc68b  arm64=sha256:476f9d88b6660cf93b47aac9b50de842855cb5cb50a35eef0108e7bde58a6985
+quay.io/prometheus/alertmanager:v0.34.1  index=sha256:e9733bafb1bdef9b00e25a21f8f99dc26a22224bf16641ad754d1649f4c3357a  arm64=sha256:47a1dc7e74f1e755e29f74d392262f8d1da41f2ada5653911199bf07219e41d9
+quay.io/prometheus/prometheus:v3.13.1  index=sha256:3c42b892cf723fa54d2f262c37a0e1f80aa8c8ddb1da7b9b0df9455a35a7f893  arm64=sha256:2d61f37ba9f2185195dfad94ee500d7ac1986560bac79a77d0a6de182a5bf814
+postgres:18.4  index=sha256:a02db8cac496f15b094798a38254f14d6e00741f709360e5e00bb6668ea31636  arm64=sha256:0826e5f2996099babb925e09fb72bf2c6eb5d187cfcae20aa9291af1612307e4

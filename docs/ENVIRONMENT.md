@@ -28,8 +28,8 @@ Hyper-V firewall.
 ## Disk is the binding constraint
 
 `C:` is a single 236 GB volume, 13.5 GB free when this file was written. The OpenTelemetry Demo images
-alone need 14 GB, before Postgres, pgvector, Phoenix, Prometheus, Grafana, the Hugging Face cache, the
-torch CPU virtual environment and the case snapshots. The distro disk (`ext4.vhdx`) grows on demand on
+alone take 13.0 GB on disk (measured 2026-09-26), before Postgres, pgvector, Phoenix, Prometheus,
+Grafana, the Hugging Face cache, the torch CPU virtual environment and the case snapshots. The distro disk (`ext4.vhdx`) grows on demand on
 `C:` and does not shrink by itself unless the distro is converted with `wsl --manage Ubuntu --set-sparse true`.
 Budget disk before any `docker pull`, and prune images after each campaign.
 
@@ -44,6 +44,26 @@ grafana 439 MB, phoenix 351 MB and `demo:*-kafka` 260 MB, all compressed.
 Working budget for M0: about 11 GB of images, 2 to 5 GB of volumes once the load generator has been
 running (OpenSearch indices and the Prometheus TSDB), 0.5 GB for the uv environment, plus headroom for
 the WSL disk and Windows. Do not start `make demo-up` with less than 20 GB free on C:.
+
+### Measured on disk (2026-09-26)
+
+The 11 GB estimate above assumed about 2.2 GB on disk per GB of compressed layers. The factor measured
+after the first full pull (`docker system df -v`) is higher:
+
+| Images | Compressed | On disk | Factor |
+|---|---|---|---|
+| Demo, 29 images (with Alertmanager and the demo's Grafana 13.1.0 and Prometheus v3.13.1) | 3.84 GB | 13.0 GB | 3.4 |
+| Core and LLMOps, 5 images (pgvector, Redis, Phoenix, Prometheus, Grafana 13.2.2) | 1.09 GB | 4.5 GB | 4.2 |
+| All 34 pinned images | 4.93 GB | 17.5 GB | 3.6 |
+
+The largest on disk are `demo:*-load-generator` 2.32 GB, `demo:*-opensearch` 2.16 GB, grafana 13.2.2
+1.79 GB, phoenix 1.57 GB and the demo's grafana 13.1.0 1.49 GB. An unused `postgres:18.4` (0.67 GB) is
+also present locally. Free space on C: went from 33 GB before `make demo-up` to 10 GB after it, 23 GB for
+images, containers, volumes and the growth of `ext4.vhdx`. Use 3.6 for future estimates, not 2.2.
+
+The first close-out run of `make demo-up` started with the guard lowered to 8 GB
+(`make demo-up DEMO_MIN_FREE_GB=8`), an owner decision taken because every image was already local.
+The default stays 20 GB for a machine that has not pulled the demo yet.
 
 The measurement also confirmed the pinning trap below: resolving the compose files of tag 3.1.0 with the
 `.env` they ship produced `ghcr.io/open-telemetry/demo:latest-*` references, not `3.1.0-*`.
@@ -91,6 +111,18 @@ order: drop `compose.full.yaml` (loses Kafka, accounting, fraud-detection and th
 scenario), do not start `compose.agent.yaml` (1500 MiB) or `compose.profiling.yaml`, lower `LOCUST_USERS`,
 develop against replay snapshots instead of the live demo, and never run TEI and the demo at the same
 time. SPEC 5.1 asks for 16 GB; this machine has 15.6 GB, so long chaos campaigns belong on a cloud VM.
+
+Measured on 2026-09-26 with the demo, core and LLMOps stacks all running and the load generator
+active: 4324 MiB summed over containers, 5608 MiB used in the VM, 5325 MiB available, 291 MiB of swap.
+Closest to their limit: the demo's Grafana at 174 MiB of 175 MiB during startup (142 MiB once
+settled), kafka 533 of 620 MiB, opensearch 835 MiB of 1 GiB, ad 232 of 300 MiB. The demo's Grafana
+is the first candidate for an OOM kill; raise its limit in the overlay if it restarts.
+
+OpenSearch needed 92 s to start when the whole demo started at once, beyond the upstream health check
+window of about 60 s, so the overlay sets its `start_period` to 120 s. Started alone it took 16 s. On a
+cold start of the whole demo with the fix (2026-09-27, 29 containers created at once) it took 44 s and
+`make demo-up` finished in 103 s: the start time varies by a factor of 2 between runs, and the 120 s
+window covers the slowest one measured.
 
 ### Python packaging (before the first ML dependency)
 On Linux, `torch` from PyPI declares CUDA 13 dependencies even with no GPU, which pulls about 2.5 GB of

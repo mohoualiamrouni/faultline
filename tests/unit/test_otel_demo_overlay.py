@@ -1,0 +1,419 @@
+"""The OpenTelemetry Demo files (M0 slice 9), checked without the network, the release or Docker."""
+
+import hashlib
+import importlib.util
+import io
+import os
+import re
+import stat
+import subprocess
+import tarfile
+from datetime import UTC, datetime
+from pathlib import Path
+from types import ModuleType
+from typing import Any
+
+import pytest
+import yaml
+
+from tests.unit.conftest import REPO_ROOT
+
+DEMO = REPO_ROOT / "deploy" / "otel-demo"
+OVERLAYS = DEMO / "overlays"
+VERSION = (DEMO / "VERSION").read_text(encoding="utf-8").strip()
+PIN = re.compile(r"^(?P<ref>\S+:\S+)\s+index=sha256:[0-9a-f]{64}\s+arm64=sha256:[0-9a-f]{64}$")
+
+
+def load_module(name: str) -> ModuleType:
+    spec = importlib.util.spec_from_file_location(name, DEMO / f"{name}.py")
+    assert spec is not None
+    assert spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+class ComposeLoader(yaml.SafeLoader):
+    """Safe loader that also reads Compose's `!override` and `!reset` merge tags."""
+
+
+def _tagged(loader: yaml.SafeLoader, node: yaml.Node) -> Any:
+    if isinstance(node, yaml.SequenceNode):
+        return loader.construct_sequence(node)
+    if isinstance(node, yaml.MappingNode):
+        return loader.construct_mapping(node)
+    return loader.construct_scalar(node)  # type: ignore[arg-type]
+
+
+ComposeLoader.add_constructor("!override", _tagged)
+ComposeLoader.add_constructor("!reset", _tagged)
+
+
+def overlay() -> dict[str, Any]:
+    text = (OVERLAYS / "compose.faultline.yaml").read_text(encoding="utf-8")
+    loaded: dict[str, Any] = yaml.load(text, Loader=ComposeLoader)  # noqa: S506 (SafeLoader subclass)
+    return loaded
+
+
+def env_file(path: Path) -> dict[str, str]:
+    pairs = (line.split("=", 1) for line in path.read_text(encoding="utf-8").splitlines())
+    return {
+        key: value for key, value in (p for p in pairs if len(p) == 2) if not key.startswith("#")
+    }
+
+
+def demo_pins() -> list[str]:
+    lines = (DEMO / "images.txt").read_text(encoding="utf-8").splitlines()
+    entries = [line for line in lines if line.strip() and not line.startswith("#")]
+    assert all(PIN.match(line) for line in entries), entries
+    return [line.split()[0] for line in entries]
+
+
+# Version pinning (docs/ENVIRONMENT.md, traps 1 and 2)
+
+
+def test_version_is_a_release_tag() -> None:
+    assert re.fullmatch(r"\d+\.\d+\.\d+", VERSION)
+
+
+def test_demo_env_pins_the_release_everywhere() -> None:
+    values = env_file(DEMO / "demo.env")
+    assert values["DEMO_VERSION"] == VERSION
+    assert values["IMAGE_VERSION"] == VERSION
+    assert int(values["LOCUST_USERS"]) <= 5
+
+
+def test_checksum_file_names_the_release() -> None:
+    digest, name = (DEMO / "SHA256").read_text(encoding="utf-8").split()
+    assert re.fullmatch(r"[0-9a-f]{64}", digest)
+    assert name == f"opentelemetry-demo-{VERSION}.tar.gz"
+
+
+def test_every_demo_image_is_pinned_to_the_release_or_a_version() -> None:
+    refs = demo_pins()
+    assert len(refs) == len(set(refs))
+    demo_images = [ref for ref in refs if ref.startswith("ghcr.io/open-telemetry/demo:")]
+    assert len(demo_images) == 21
+    assert all(ref.split(":")[1].startswith(f"{VERSION}-") for ref in demo_images)
+    assert not [ref for ref in refs if ref.split(":")[1].startswith("latest")]
+
+
+# Overlay
+
+
+def test_overlay_publishes_only_loopback_ports() -> None:
+    published = {
+        name: service["ports"]
+        for name, service in overlay()["services"].items()
+        if service.get("ports")
+    }
+    assert set(published) == {
+        "alertmanager",
+        "prometheus",
+        "jaeger",
+        "opensearch",
+        "flagd",
+        "frontend-proxy",
+    }
+    for ports in published.values():
+        assert all(str(port).startswith("127.0.0.1:") for port in ports)
+
+
+def test_overlay_resets_every_other_upstream_publication() -> None:
+    services = overlay()["services"]
+    reset = {name for name, service in services.items() if service.get("ports") == []}
+    assert {"ad", "cart", "load-generator", "otel-collector", "astronomy-db", "grafana"} <= reset
+
+
+def test_alertmanager_is_pinned_healthchecked_and_limited() -> None:
+    alertmanager = overlay()["services"]["alertmanager"]
+    assert alertmanager["image"] in demo_pins()
+    assert "healthcheck" in alertmanager
+    assert alertmanager["deploy"]["resources"]["limits"]["memory"]
+
+
+def test_opensearch_start_period_covers_the_measured_start() -> None:
+    healthcheck = overlay()["services"]["opensearch"]["healthcheck"]
+    # Only the start period is overridden, so upstream's test still applies.
+    assert set(healthcheck) == {"start_period"}
+    assert int(healthcheck["start_period"].removesuffix("s")) >= 92
+
+
+def test_queried_services_join_the_faultline_network() -> None:
+    document = overlay()
+    for name in ("prometheus", "jaeger", "opensearch", "flagd", "alertmanager"):
+        assert document["services"][name]["networks"] == ["default", "faultline"]
+    assert document["networks"]["faultline"] == {"external": True, "name": "faultline"}
+
+
+def test_prometheus_mounts_what_the_additions_reference() -> None:
+    additions = yaml.safe_load((OVERLAYS / "prometheus-additions.yaml").read_text())
+    mounts = overlay()["services"]["prometheus"]["volumes"]
+    [rules_glob] = additions["rule_files"]
+    assert any(mount.endswith(f":{Path(rules_glob).parent}:ro") for mount in mounts)
+    assert any(":/etc/prometheus/prometheus-config.yaml:" in mount for mount in mounts)
+    targets = additions["alerting"]["alertmanagers"][0]["static_configs"][0]["targets"]
+    assert targets == ["alertmanager:9093"]
+
+
+def test_watchdog_rule_always_fires() -> None:
+    groups = yaml.safe_load((OVERLAYS / "rules" / "faultline.rules.yml").read_text())["groups"]
+    rules = {rule["alert"]: rule for group in groups for rule in group["rules"]}
+    assert rules["FaultlineWatchdog"]["expr"] == "vector(1)"
+
+
+def test_alertmanager_routes_to_a_declared_receiver() -> None:
+    config = yaml.safe_load((OVERLAYS / "alertmanager.yml").read_text())
+    assert config["route"]["receiver"] in {receiver["name"] for receiver in config["receivers"]}
+
+
+# Render
+
+
+UPSTREAM = {"global": {"scrape_interval": "60s"}, "otlp": {"a": 1}, "storage": {"b": 2}}
+ADDITIONS = yaml.safe_load((OVERLAYS / "prometheus-additions.yaml").read_text())
+
+
+def test_render_adds_alerting_and_keeps_upstream() -> None:
+    merged = load_module("render").merge_prometheus_config(UPSTREAM, ADDITIONS)
+    assert merged["otlp"] == {"a": 1}
+    assert merged["storage"] == {"b": 2}
+    assert merged["global"] == {"scrape_interval": "60s", "evaluation_interval": "15s"}
+    assert merged["alerting"] == ADDITIONS["alerting"]
+    assert merged["rule_files"] == ADDITIONS["rule_files"]
+
+
+@pytest.mark.parametrize(
+    "upstream",
+    [
+        {**UPSTREAM, "alerting": {"alertmanagers": []}},
+        {**UPSTREAM, "rule_files": ["/etc/prometheus/rules.yml"]},
+        {**UPSTREAM, "global": {"evaluation_interval": "1m"}},
+    ],
+)
+def test_render_refuses_to_overwrite_upstream(upstream: dict[str, Any]) -> None:
+    render = load_module("render")
+    with pytest.raises(render.RenderError, match="upstream already sets"):
+        render.merge_prometheus_config(upstream, ADDITIONS)
+
+
+# Alert test helpers
+
+
+def test_synthetic_alert_is_utc_and_bounded() -> None:
+    alert_test = load_module("alert_test")
+    [alert] = alert_test.synthetic_alert(datetime(2026, 9, 25, 12, 0, tzinfo=UTC))
+    starts = datetime.fromisoformat(alert["startsAt"])
+    ends = datetime.fromisoformat(alert["endsAt"])
+    assert starts.utcoffset() is not None
+    assert starts.utcoffset().total_seconds() == 0  # type: ignore[union-attr]
+    assert ends > starts
+    assert alert["labels"]["alertname"] == "FaultlineSyntheticTest"
+
+
+def test_alert_names_are_read_from_labels() -> None:
+    names = load_module("alert_test").names(
+        [{"labels": {"alertname": "FaultlineWatchdog"}}, {"labels": {}}]
+    )
+    assert "FaultlineWatchdog" in names
+
+
+# fetch.sh and verify_archive.sh, offline: a fake curl on PATH, local archives and repositories
+
+PINNED_COMMIT = (DEMO / "COMMIT").read_text(encoding="utf-8").strip()
+
+
+def make_archive(path: Path, commit: str, files: dict[str, str]) -> Path:
+    """A .tar.gz whose pax header embeds `commit`, as `git archive` (and GitHub) write it."""
+    with tarfile.open(
+        path, "w:gz", format=tarfile.PAX_FORMAT, pax_headers={"comment": commit}
+    ) as tar:
+        for name, content in files.items():
+            data = content.encode()
+            info = tarfile.TarInfo(f"opentelemetry-demo-{VERSION}/{name}")
+            info.size = len(data)
+            tar.addfile(info, io.BytesIO(data))
+    return path
+
+
+def run_fetch(tmp_path: Path, archive: Path) -> subprocess.CompletedProcess[str]:
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir(exist_ok=True)
+    fake_curl = bin_dir / "curl"
+    # Copies the prepared archive to the file after -o, like curl would write the download.
+    fake_curl.write_text(
+        "#!/usr/bin/env bash\nwhile [[ $# -gt 0 ]]; do\n"
+        '  if [[ $1 == -o ]]; then cp "$FAKE_ARCHIVE" "$2"; shift; fi; shift\ndone\n',
+        encoding="utf-8",
+    )
+    fake_curl.chmod(fake_curl.stat().st_mode | stat.S_IEXEC)
+    env = {
+        **os.environ,
+        "PATH": f"{bin_dir}:{os.environ['PATH']}",
+        "FAULTLINE_DATA_ROOT": str(tmp_path / "data"),
+        "FAKE_ARCHIVE": str(archive),
+    }
+    return subprocess.run(  # noqa: S603 (fixed script path)
+        ["bash", str(DEMO / "fetch.sh")],  # noqa: S607
+        capture_output=True,
+        text=True,
+        env=env,
+        timeout=30,
+        check=False,
+    )
+
+
+def test_commit_file_is_a_full_sha() -> None:
+    assert re.fullmatch(r"[0-9a-f]{40}", PINNED_COMMIT)
+
+
+def test_mismatch_with_the_pinned_commit_points_to_verification(tmp_path: Path) -> None:
+    archive = make_archive(tmp_path / "regenerated.tar.gz", PINNED_COMMIT, {"README.md": "x"})
+    result = run_fetch(tmp_path, archive)
+    assert result.returncode == 1
+    assert "checksum mismatch" in result.stderr
+    assert f"still embeds the pinned commit {PINNED_COMMIT}" in result.stderr
+    assert "Do not update SHA256 yet" in result.stderr
+    assert "verify_archive.sh" in result.stderr
+    assert not (tmp_path / "data" / "otel-demo" / VERSION).exists()
+
+
+def test_mismatch_with_another_commit_is_not_the_release(tmp_path: Path) -> None:
+    other = "0" * 40
+    archive = make_archive(tmp_path / "other.tar.gz", other, {"README.md": "x"})
+    result = run_fetch(tmp_path, archive)
+    assert result.returncode == 1
+    assert f"embeds commit '{other}', not the pinned" in result.stderr
+    assert "not the pinned release" in result.stderr
+
+
+def test_mismatch_without_a_commit_header_is_not_the_release(tmp_path: Path) -> None:
+    archive = tmp_path / "plain.tar.gz"
+    archive.write_bytes(b"not even a tarball")
+    result = run_fetch(tmp_path, archive)
+    assert result.returncode == 1
+    assert "embeds commit 'none'" in result.stderr
+
+
+def test_fetch_is_idempotent_when_already_verified(tmp_path: Path) -> None:
+    expected = (DEMO / "SHA256").read_text(encoding="utf-8").split()[0]
+    dest = tmp_path / "data" / "otel-demo" / VERSION
+    dest.mkdir(parents=True)
+    (dest / ".faultline-sha256").write_text(expected + "\n", encoding="utf-8")
+    missing = tmp_path / "never-downloaded.tar.gz"
+    result = run_fetch(tmp_path, missing)
+    assert result.returncode == 0, result.stderr
+    assert "already fetched and verified" in result.stdout
+
+
+def test_fetch_keeps_the_old_copy_when_a_download_fails(tmp_path: Path) -> None:
+    dest = tmp_path / "data" / "otel-demo" / VERSION
+    dest.mkdir(parents=True)
+    (dest / ".faultline-sha256").write_text(hashlib.sha256(b"old").hexdigest(), encoding="utf-8")
+    archive = make_archive(tmp_path / "tampered.tar.gz", "1" * 40, {"README.md": "x"})
+    result = run_fetch(tmp_path, archive)
+    assert result.returncode == 1
+    assert (dest / ".faultline-sha256").exists()
+
+
+def git(repo: Path, *args: str) -> str:
+    return subprocess.run(  # noqa: S603
+        ["git", "-C", str(repo), *args],  # noqa: S607
+        capture_output=True,
+        text=True,
+        check=True,
+        timeout=30,
+        env={
+            **os.environ,
+            "GIT_AUTHOR_NAME": "t",
+            "GIT_AUTHOR_EMAIL": "t@example.invalid",
+            "GIT_COMMITTER_NAME": "t",
+            "GIT_COMMITTER_EMAIL": "t@example.invalid",
+        },
+    ).stdout.strip()
+
+
+@pytest.fixture
+def upstream(tmp_path: Path) -> tuple[Path, str]:
+    """A local stand-in for the upstream repository, with one commit."""
+    repo = tmp_path / "upstream"
+    repo.mkdir()
+    git(repo, "init", "-q")
+    git(repo, "config", "uploadpack.allowAnySHA1InWant", "true")
+    (repo / "README.md").write_text("demo\n", encoding="utf-8")
+    (repo / "src").mkdir()
+    (repo / "src" / "app.py").write_text("print('shop')\n", encoding="utf-8")
+    git(repo, "add", ".")
+    git(repo, "commit", "-q", "-m", "release")
+    return repo, git(repo, "rev-parse", "HEAD")
+
+
+def run_verify(archive: Path, commit: str, repo: Path) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(  # noqa: S603
+        ["bash", str(DEMO / "verify_archive.sh"), str(archive), commit],  # noqa: S607
+        capture_output=True,
+        text=True,
+        timeout=60,
+        check=False,
+        env={**os.environ, "FAULTLINE_DEMO_REPO": f"file://{repo}"},
+    )
+
+
+def test_verify_accepts_an_archive_with_the_commit_content(
+    tmp_path: Path, upstream: tuple[Path, str]
+) -> None:
+    repo, commit = upstream
+    archive = tmp_path / "release.tar.gz"
+    archive.write_bytes(
+        subprocess.run(  # noqa: S603
+            [  # noqa: S607
+                "git",
+                "-C",
+                str(repo),
+                "archive",
+                "--format=tar.gz",
+                f"--prefix=opentelemetry-demo-{VERSION}/",
+                commit,
+            ],
+            capture_output=True,
+            check=True,
+            timeout=30,
+        ).stdout
+    )
+    result = run_verify(archive, commit, repo)
+    assert result.returncode == 0, result.stderr
+    assert f"identical content: the archive is commit {commit}" in result.stdout
+    assert hashlib.sha256(archive.read_bytes()).hexdigest() in result.stdout
+
+
+def test_verify_rejects_an_archive_with_different_content(
+    tmp_path: Path, upstream: tuple[Path, str]
+) -> None:
+    repo, commit = upstream
+    archive = make_archive(
+        tmp_path / "altered.tar.gz",
+        commit,
+        {"README.md": "demo\n", "src/app.py": "print('evil')\n"},
+    )
+    result = run_verify(archive, commit, repo)
+    assert result.returncode == 1
+    assert "do not update SHA256" in result.stderr
+
+
+# Makefile
+
+
+@pytest.mark.parametrize(
+    "target", ["demo-fetch", "demo-config", "demo-up", "demo-down", "demo-alert-test"]
+)
+def test_demo_targets_are_implemented(target: str) -> None:
+    result = subprocess.run(  # noqa: S603
+        ["make", "-n", target],  # noqa: S607
+        cwd=REPO_ROOT,
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=False,
+    )
+    assert result.returncode == 0, result.stderr
+    assert "not implemented" not in result.stdout

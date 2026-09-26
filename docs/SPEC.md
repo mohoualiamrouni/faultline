@@ -829,6 +829,7 @@ faultline/
     grafana/               dashboards as code
   src/faultline/
     domain/                contracts, errors
+    evals/                 runner, report, scorers/, stats/, judges/, manifest (ADR 0005)
     llm/                   gateway, providers/, pricing, budgets, cassette, fake
     telemetry/             backend protocol, live/, replay/, snapshot exporter
     tools/                 registry, catalog, digests
@@ -849,9 +850,8 @@ faultline/
   prompts/                 <agent>/<name>.yaml
   runbooks/                rb-*.md
   chaos/                   catalog.yaml, injectors/, campaign.py, health.py
-  evals/
-    splits.yaml  baselines/  runner.py  report.py
-    scorers/  stats/  judges/
+  evals/                   data and suite definitions only, no Python code (ADR 0005)
+    splits.yaml  baselines/
     datasets/              dev/ (labels), examples/, frozen/ (test labels + MANIFEST.sha256)
     runs/                  gitignored artifacts
   training/                distill/ (dataset builder, SFT and GRPO configs)
@@ -878,9 +878,10 @@ pydantic-settings with the `FAULTLINE_` prefix, plus YAML files in `config/`. Ke
 | `FAULTLINE_MAX_USD_PER_INVESTIGATION` | hard cap per investigation | 0.50 (revisit after M3) |
 | `FAULTLINE_EVAL_MAX_USD` | hard cap per eval run | 25 |
 | `PROMETHEUS_URL`, `JAEGER_URL`, `OPENSEARCH_URL`, `FLAGD_URL` | live backends | demo defaults |
-| `FAULTLINE_OTLP_ENDPOINT` | Faultline self-telemetry (Phoenix) | local |
+| `FAULTLINE_OTLP_ENDPOINT` | Faultline self-telemetry (Phoenix) | unset (no export); `.env.example` sets local Phoenix |
 | `FAULTLINE_APPROVAL_HMAC_SECRET`, `FAULTLINE_WEBHOOK_SECRET` | security | none, required |
 | `FAULTLINE_CASES_DIR` | snapshot location | data/cases |
+| `FAULTLINE_CONFIG_DIR` | directory of the YAML files | config |
 | `HF_TOKEN` | Hub access | none |
 
 ## 15. Risks and mitigations

@@ -1,0 +1,10 @@
+# Every container image Faultline pins (CLAUDE.md rule 11). One per line:
+#   <image>:<tag>  index=<sha256 of the multi-arch index>  arm64=<sha256 of the linux/arm64 manifest>
+# Digests read from the registry on 2026-09-25 without pulling (`docker buildx imagetools inspect`).
+# `make check-arch` fails if a tag no longer resolves to the recorded index digest, or if an image
+# lost its linux/arm64 manifest. The OpenTelemetry Demo images join in slice 9.
+pgvector/pgvector:0.8.6-pg18  index=sha256:2ba9ca5f2e7daa0f0e7723cba1ee9167bab54efd3640516a44ac1a928dd67e7a  arm64=sha256:46481fb03d04f9160a2373d305f769eb34040fc866e7bd74b8f5b84a50cc2952
+redis:8.8.3-alpine  index=sha256:0b2b77d3ea5078274795e3177cdbdada8b96316684a38911d528534ed679b5ec  arm64=sha256:d184fed96d9eae8f3f7073cf37788ff7b86927e22dd7a59acf66973a7f551fb8
+arizephoenix/phoenix:version-20.15.0  index=sha256:efe384846200a01eb632df64efbc0ab9dc51d667ea5e5bc8cca0ed49f82c52d6  arm64=sha256:29af3adebe5e5f4232093373f4241d4520721d701a7070a501a49cab299f1961
+prom/prometheus:v3.14.0  index=sha256:5ce7540c3c00ef4ab0c9d2c995c6a5b9c421f44b4a115d97a2c7af3b1c21cbb0  arm64=sha256:2d25f68eb7aa2e654dadd83b45e5757259b32a1e4b6bc370f1eec927f491265b
+grafana/grafana:13.2.2  index=sha256:ac461fb352abc50da10a51c7d02462e9c05488f11f53f14b3ad79a8145f638a0  arm64=sha256:d523f1346c0cd277de119bc1acb21b39ec89427975ae8b0815561698e859f725

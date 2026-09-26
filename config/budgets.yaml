@@ -1,0 +1,8 @@
+# Default budget of one investigation (SPEC 6.2). FAULTLINE_MAX_USD_PER_INVESTIGATION overrides
+# max_usd. Revisit all limits after the first dev eval run (M3).
+investigation:
+  max_llm_calls: 40
+  max_tool_calls: 60
+  max_tokens: 400000
+  max_usd: 0.50
+  max_wall_seconds: 600

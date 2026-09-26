@@ -1,0 +1,30 @@
+# Revs pinned by tag. Ruff matches the version in uv.lock.
+repos:
+  - repo: https://github.com/pre-commit/pre-commit-hooks
+    rev: v6.0.0
+    hooks:
+      - id: check-yaml
+        # Compose merge tags (!override, !reset) are not plain YAML; that file is parsed by
+        # tests/unit/test_otel_demo_overlay.py and validated by `docker compose config`.
+        exclude: ^deploy/otel-demo/overlays/compose\.faultline\.yaml$
+      - id: end-of-file-fixer
+      - id: trailing-whitespace
+      - id: detect-private-key
+      - id: check-added-large-files
+        args: ["--maxkb=512"]
+  - repo: https://github.com/astral-sh/ruff-pre-commit
+    rev: v0.16.8
+    hooks:
+      - id: ruff-check
+        args: ["--fix"]
+        types_or: [python, pyi]
+      - id: ruff-format
+        types_or: [python, pyi]
+  - repo: local
+    hooks:
+      - id: verify-frozen
+        name: verify-frozen
+        entry: make verify-frozen
+        language: system
+        pass_filenames: false
+        always_run: true

@@ -1,0 +1,60 @@
+name: ci
+
+on:
+  push:
+    branches: [main, "m*-*"]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  check:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: astral-sh/setup-uv@c18668ad3cf93ea998bef934396af7bb5c839dc7 # v10.2.0
+        with:
+          python-version: "3.12"
+          cache-suffix: check
+      - run: uv sync --locked
+      - run: make check
+      # Syntax and interpolation of the compose files. Pulls nothing: images are arm64-checked
+      # locally with `make check-arch`, since the runners are amd64.
+      - run: make compose-config
+
+  verify-frozen:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+      - uses: astral-sh/setup-uv@c18668ad3cf93ea998bef934396af7bb5c839dc7 # v10.2.0
+        with:
+          python-version: "3.12"
+          cache-suffix: verify-frozen
+      - run: uv sync --locked
+      - run: make verify-frozen
+      # The manifest only proves self-consistency: a PR can edit a label and regenerate it. Any change
+      # under the frozen directory fails here; adding or changing frozen data is an owner decision.
+      - name: Frozen data unchanged against the base branch
+        if: github.event_name == 'pull_request'
+        env:
+          BASE_REF: ${{ github.base_ref }}
+        run: make check-frozen-diff BASE="origin/$BASE_REF"
+      # Direct pushes skip the pull request check, so diff against the previous tip too. A new branch
+      # has no previous tip (all zeros), and after a force push the previous tip is no longer in the
+      # repository; both are compared with main instead, like a pull request.
+      - name: Frozen data unchanged by this push
+        if: github.event_name == 'push'
+        env:
+          BEFORE: ${{ github.event.before }}
+        run: |
+          if ! git cat-file -e "$BEFORE^{commit}" 2>/dev/null; then BEFORE=origin/main; fi
+          make check-frozen-diff BASE="$BEFORE"

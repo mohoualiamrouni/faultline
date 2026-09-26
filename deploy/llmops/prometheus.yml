@@ -1,0 +1,13 @@
+# Prometheus for Faultline's own metrics. The API and worker metrics endpoints arrive in M7; until
+# then it scrapes itself and Phoenix.
+global:
+  scrape_interval: 15s
+  evaluation_interval: 15s
+
+scrape_configs:
+  - job_name: prometheus
+    static_configs:
+      - targets: ["localhost:9090"]
+  - job_name: phoenix
+    static_configs:
+      - targets: ["phoenix:9090"]

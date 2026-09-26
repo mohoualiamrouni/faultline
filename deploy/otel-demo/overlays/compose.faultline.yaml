@@ -1,0 +1,95 @@
+# Faultline overlay for the OpenTelemetry Demo 3.1.0, applied last by `make demo-up`.
+#
+# 1. Adds Alertmanager, and points the demo's Prometheus at it with Faultline's alert rules
+#    (./faultline/ is rendered into the demo directory by deploy/otel-demo/render.py).
+# 2. Publishes only what Faultline and the owner use, on 127.0.0.1 and fixed ports: the shop and
+#    flag UI behind the proxy (8080), Prometheus (9090), Jaeger (16686), OpenSearch (9200),
+#    flagd (8013) and Alertmanager (9093). Every other upstream publication, which Docker would bind
+#    on all interfaces with a random host port, is reset.
+# 3. Joins the services Faultline queries to the shared `faultline` network.
+# 4. Gives OpenSearch a longer health check start period: upstream allows about 60 s (10 s start
+#    period plus 10 retries at 5 s), and on the ARM64 WSL VM the node took 92 s to start next to the
+#    rest of the demo (2026-09-26), so `up --wait` failed although OpenSearch came up green.
+# Relative paths resolve against the demo directory (--project-directory).
+
+services:
+  alertmanager:
+    image: quay.io/prometheus/alertmanager:v0.34.1
+    command:
+      - --config.file=/etc/alertmanager/alertmanager.yml
+      - --storage.path=/alertmanager
+    volumes:
+      - ./faultline/alertmanager.yml:/etc/alertmanager/alertmanager.yml:ro
+    ports: !override
+      - "127.0.0.1:9093:9093"
+    healthcheck:
+      test: ["CMD", "wget", "-q", "--spider", "http://127.0.0.1:9093/-/ready"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+    deploy:
+      resources:
+        limits:
+          memory: 64M
+    restart: unless-stopped
+    networks: [default, faultline]
+
+  prometheus:
+    volumes:
+      # Same target as upstream: replaces its config with upstream's plus `alerting` and `rule_files`.
+      - ./faultline/prometheus-config.yaml:/etc/prometheus/prometheus-config.yaml:ro
+      - ./faultline/rules:/etc/prometheus/faultline-rules:ro
+    ports: !override
+      - "127.0.0.1:9090:9090"
+    depends_on:
+      alertmanager:
+        condition: service_healthy
+    networks: [default, faultline]
+
+  jaeger:
+    ports: !override
+      - "127.0.0.1:16686:16686"
+    networks: [default, faultline]
+
+  opensearch:
+    ports: !override
+      - "127.0.0.1:9200:9200"
+    healthcheck:
+      # Merged with upstream's test, interval, timeout and retries; only the start period changes.
+      start_period: 120s
+    networks: [default, faultline]
+
+  flagd:
+    ports: !override
+      - "127.0.0.1:8013:8013"
+    networks: [default, faultline]
+
+  frontend-proxy:
+    ports: !override
+      - "127.0.0.1:8080:8080"
+
+  # Reachable inside the demo network only.
+  ad: {ports: !reset []}
+  cart: {ports: !reset []}
+  checkout: {ports: !reset []}
+  currency: {ports: !reset []}
+  email: {ports: !reset []}
+  frontend: {ports: !reset []}
+  image-provider: {ports: !reset []}
+  load-generator: {ports: !reset []}
+  payment: {ports: !reset []}
+  product-catalog: {ports: !reset []}
+  quote: {ports: !reset []}
+  recommendation: {ports: !reset []}
+  shipping: {ports: !reset []}
+  flagd-ui: {ports: !reset []}
+  telemetry-docs: {ports: !reset []}
+  astronomy-db: {ports: !reset []}
+  valkey-cart: {ports: !reset []}
+  otel-collector: {ports: !reset []}
+  grafana: {ports: !reset []}
+
+networks:
+  faultline:
+    external: true
+    name: faultline

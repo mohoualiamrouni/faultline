@@ -1,0 +1,77 @@
+# Changelog
+
+All notable changes to this project are recorded here. Format:
+[Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Versioning: [SemVer](https://semver.org/).
+
+## [Unreleased]
+
+### Added
+- uv project skeleton with ruff, mypy strict and pytest; Makefile with every documented target.
+- `faultline` CLI with `version` and `verify-frozen`.
+- Typed error hierarchy in `faultline.domain.errors`.
+- Domain contracts from SPEC 6.8 in `faultline.domain.contracts`, plus `Budget` and the
+  `UtcDatetime` type (naive timestamps rejected, others normalized to UTC). No floating claim: every
+  claim in a report reaches evidence through its citations. `Budget.deadline()` fixes the absolute
+  deadline once per investigation.
+- Configuration: `faultline.config.settings.Settings` (SPEC 14, secrets masked, `require()` fails only
+  when a secret is used), `config/models.yaml`, `config/pricing.yaml` (verified 2026-09-24),
+  `config/budgets.yaml`, a complete `.env.example`, and `faultline config show`.
+- Self-telemetry: structlog JSON logs with ISO-8601 UTC timestamps, `investigation_id` and `case_id`
+  bound per context, standard library logs rendered the same way, secret-looking keys masked; an
+  OpenTelemetry tracer provider for service `faultline` that exports to Phoenix over OTLP/HTTP only
+  when `FAULTLINE_OTLP_ENDPOINT` is set.
+- Prompt loader (`faultline.prompts_loader`, SPEC 6.3): `prompts/<agent>/<name>.yaml` validated at
+  load (semver version, known tier, id equal to its path, `output_model` a strict pydantic model
+  under `faultline.`), templates rendered in a Jinja2 sandbox with strict undefined, missing and
+  unused variables rejected, and a SHA-256 `content_hash` over all fields. First prompt:
+  `prompts/gateway/probe.yaml` for the live gateway test.
+- LLM gateway core (`faultline.llm`, SPEC 6.2): `LLMGateway.structured` renders a prompt, calls
+  the tier's provider under a timeout capped by the investigation deadline, prices every attempt
+  from `config/pricing.yaml`, charges it to a shared `BudgetTracker` (calls, tokens, USD,
+  deadline; `BudgetExceeded` names the limit), validates against the output model with one
+  repair turn (`prompts/gateway/repair.yaml`), and emits one span per attempt with OpenTelemetry
+  GenAI attributes plus prompt id, version, hash, cost and attempt. `FakeLLM` scripts providers
+  in tests.
+- Providers (`faultline.llm.providers`): Anthropic through the async SDK (structured output via
+  `output_config`, prompt caching on the system prompt, cache writes split by TTL) and any
+  OpenAI-compatible endpoint (vLLM, llama.cpp, Ollama). Errors carry the status code and request
+  id only. `faultline.llm.factory.build_gateway` builds the configured providers and refuses to
+  start with `ANTHROPIC_LOG` or `OPENAI_LOG` set. The budget holds each call's worst case while
+  it is in flight, and charges a timed-out call at its worst case. `make test-live` runs one paid
+  fast-tier call and appends its cost to `data/live/cost-log.jsonl`.
+- Call records carry `reserved_tokens` and `reserved_usd` (the worst case held on the budget)
+  next to the actual usage and cost. ADR 0003 records typed parameters per tool, implemented
+  in M1.
+- `faultline.security.sanitize`: prompt variables must be `SanitizedText` (invisible and control
+  and format characters removed after NFKC normalization, secrets and e-mail addresses masked,
+  length capped with the cut recorded on the call record). Secret patterns moved
+  to `faultline.security.redaction`, shared with the log renderer.
+- `faultline.llm.types.RepairCause` and `ValidationFailure`: the cause of each validation repair
+  (invalid JSON, extra field, missing field, invalid type, constraint).
+- `deploy/compose/core.yml` (Postgres with pgvector, Redis) and `deploy/compose/llmops.yml`
+  (Phoenix, Prometheus, Grafana), loopback-only ports, health checks and memory limits; images
+  pinned with their digests in `deploy/images.txt`; `make up`, `make down`, `make check-arch`,
+  `make compose-config`, and a free-disk guard.
+- OpenTelemetry Demo 3.1.0 (`deploy/otel-demo/`): `fetch.sh` downloads the release and checks
+  its SHA-256 and the commit its tar header embeds (`verify_archive.sh` compares an archive
+  with that commit before a checksum is ever updated), `demo.env` pins `DEMO_VERSION` and `IMAGE_VERSION`, and an overlay adds
+  Alertmanager with an always-firing watchdog rule and publishes six loopback-only ports. All 29
+  images are pinned with digests. New targets: `make demo-fetch`, `demo-config`, `demo-up`,
+  `demo-down`, `demo-alert-test`.
+- `faultline.evals.manifest`: SHA-256 manifest check of the frozen evaluation data, run in CI and pre-commit.
+- GitHub Actions CI (`check`, `verify-frozen`) and pre-commit hooks.
+- `make check-frozen-diff`: pull requests fail on any change under `evals/datasets/frozen/`;
+  `.github/CODEOWNERS` covers that directory.
+- README quickstart: requirements, installation, configuration, and every command.
+- ADRs 0001 to 0004, accepted by the owner on 2026-09-27. ADR 0004 names the prompt-injection
+  pattern of each stage.
+- `make phoenix-check`: one FakeLLM gateway call exported to Phoenix, read back through its REST
+  API, to show how Phoenix reads the token and cache attributes. The gateway emits the cache
+  write count under the current name and under `gen_ai.usage.cache_creation.input_tokens`, which
+  Phoenix 20.15.0 reads, with the same value, until Phoenix reads the current name.
+- MIT license.
+
+### Fixed
+- The OpenSearch health check of the demo gets a 120 s start period in the overlay. Upstream
+  allows about 60 s, and OpenSearch took 92 s to start on the ARM64 WSL VM, so `make demo-up`
+  failed although OpenSearch came up green.
