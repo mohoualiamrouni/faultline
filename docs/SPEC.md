@@ -303,16 +303,18 @@ Design rules:
 6. Timeouts everywhere. Live mode caches with a short TTL; replay mode caches permanently.
 
 #### 6.4.1 Tool catalog (v1)
+Parameters are typed per tool in `faultline.domain.calls` (ADR 0003), with bounds enforced there
+(`k` at most 20, `limit` at most 50, `depth` at most 3). `topology.graph` takes no parameter.
 | Tool | Purpose | Key params | Digest content |
 |---|---|---|---|
 | `metrics.service_kpis` | RED plus saturation for one service | service, window | p50/p95/p99 latency, error rate, RPS, CPU, memory vs baseline with robust z-scores |
-| `metrics.compare` | One metric, incident vs baseline | service, metric, windows | deltas, estimated change-point time |
+| `metrics.compare` | One metric, incident vs baseline | service, metric, window, baseline | deltas, estimated change-point time |
 | `metrics.top_anomalies` | Most anomalous series system-wide | window, k | ranked series and scores (ML layer when available, robust z before) |
 | `logs.templates` | Log template clusters | service, window, min_level, k | template, count, first_seen, 2 sanitized examples |
-| `logs.new_templates` | Templates absent from baseline | window, baseline | as above plus novelty score |
+| `logs.new_templates` | Templates absent from baseline | window, baseline, k | as above plus novelty score |
 | `logs.search` | Targeted search | service, text, window, limit (max 50) | sanitized lines |
 | `traces.error_hotspots` | Where errors originate | window, k | service, operation, error rate, count, example trace ids, error attributes |
-| `traces.latency_breakdown` | Critical-path share | entry operation, window | per-service self-time share vs baseline |
+| `traces.latency_breakdown` | Critical-path share | service, entry operation, window, baseline | per-service self-time share vs baseline |
 | `traces.get` | One trace, condensed | trace_id | span tree, at most 60 spans |
 | `topology.graph`, `topology.neighbors`, `topology.blast_radius` | Dependencies | service, depth | nodes, edges, call volumes |
 | `changes.recent` | Deploys, flags, config | window, service | events with type, author, target |
@@ -437,7 +439,7 @@ Skeleton. Extend it, but keep these names and semantics.
 from datetime import datetime
 from enum import StrEnum
 from typing import Literal
-from pydantic import BaseModel, Field, JsonValue
+from pydantic import BaseModel, Field
 
 
 class Severity(StrEnum):
@@ -489,12 +491,22 @@ class Alert(BaseModel):
     source: Literal["alertmanager", "replay", "manual"]
 
 
+# Tool and action parameters are typed per tool and per action (ADR 0003), in
+# `faultline.domain.calls`: one closed model per tool, joined on its name, for example
+#   class TracesGet(BaseModel):
+#       tool: Literal["traces.get"]
+#       trace_id: str  # 32 hex characters
+#   ToolCall = Annotated[MetricsServiceKpis | ... | StatusUpstream, Field(discriminator="tool")]
+#   ActionCall = Annotated[DisableFlag | ... | Escalate, Field(discriminator="action")]
+# No contract keeps an open `params` dict. `tool`, `action` and `target` stay readable as
+# properties of the contracts below.
+
+
 class QuerySpec(BaseModel):
-    tool: str
-    params: dict[str, JsonValue]
-    window: TimeWindow
+    call: ToolCall
+    window: TimeWindow  # covers every window of the call
     backend: Literal["live", "replay"]
-    snapshot_id: str | None = None
+    snapshot_id: str | None = None  # required when backend is "replay"
 
 
 class Evidence(BaseModel):
@@ -505,13 +517,13 @@ class Evidence(BaseModel):
     digest: str
     full_result_ref: str
     full_result_sha256: str
+    redaction_version: str  # replay applies the same redaction (M1 plan, condition 2)
     created_at: datetime
 
 
 class PlannedTest(BaseModel):
     hypothesis_id: str
-    tool: str
-    params: dict[str, JsonValue]
+    call: ToolCall
     expected_if_true: str
     expected_if_false: str
 
@@ -574,13 +586,11 @@ class TimelineEvent(BaseModel):
 
 class RemediationProposal(BaseModel):
     id: str
-    action: Literal["disable_flag", "restart_service", "scale_service", "rollback_change", "escalate"]
-    target: str
-    params: dict[str, JsonValue]
+    call: ActionCall  # disable_flag, restart_service, scale_service, rollback_change, escalate
     runbook_id: str | None
     risk: Literal["low", "medium", "high"]
     dry_run_plan: str
-    requires_approval: bool = True
+    requires_approval: Literal[True] = True  # a model cannot propose skipping approval
 
 
 class RootCauseCandidate(BaseModel):

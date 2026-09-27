@@ -53,5 +53,9 @@ class FakeLLM:
         if isinstance(reply, LLMResponse):
             return reply
         return LLMResponse(
-            text=reply, usage=self._usage, model=request.model, finish_reason="end_turn"
+            text=reply,
+            usage=self._usage,
+            model=request.model,
+            finish_reason="end_turn",
+            constrained=True,
         )

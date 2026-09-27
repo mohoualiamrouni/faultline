@@ -584,7 +584,7 @@ def test_both_cache_write_names_always_carry_the_same_value(usage: TokenUsage) -
         usage=usage,
         usd=Decimal(0),
     )
-    response = LLMResponse(text="{}", usage=usage, model=MODEL)
+    response = LLMResponse(text="{}", usage=usage, model=MODEL, constrained=True)
     attrs = LLMGateway._response_attributes(response, record)
     current = attrs["gen_ai.usage.cache_write.input_tokens"]
     assert attrs["gen_ai.usage.cache_creation.input_tokens"] == current

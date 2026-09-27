@@ -10,27 +10,34 @@ Names, fields and semantics follow the SPEC skeleton. Extensions, all stricter t
 - no floating claim: an observation cites evidence, an inference or a recommendation cites evidence
   or other claims (`claim_ids`, an extension), and in a report every claim reaches evidence through
   its citations;
-- `Budget` holds the per-investigation limits that SPEC 6.2 names but the skeleton omits.
+- `Budget` holds the per-investigation limits that SPEC 6.2 names but the skeleton omits;
+- tool and action parameters are typed per tool and per action (ADR 0003): `QuerySpec.call`,
+  `PlannedTest.call` and `RemediationProposal.call` replace the skeleton's `tool`, `action`,
+  `target` and open `params` dict, which remain readable as properties. A query window covers the
+  windows of its call, and a replay query names its snapshot;
+- `RemediationProposal.requires_approval` can only be true; snapshot and runbook ids have a safe
+  id pattern;
+- `Evidence.redaction_version` records the redaction its full result went through, so a replay
+  applies the same one (M1 plan, condition 2).
 """
 
 from datetime import UTC, datetime, timedelta
 from enum import StrEnum
 from typing import Annotated, Literal, Self
 
-from pydantic import BaseModel, ConfigDict, Field, JsonValue, model_validator
+from pydantic import Field, model_validator
 
+from faultline.domain.base import Contract, TimeWindow
+from faultline.domain.calls import ActionCall, ToolCall, action_target, call_windows
 from faultline.domain.time import UtcDatetime
 
 NonEmptyStr = Annotated[str, Field(min_length=1)]
 Probability = Annotated[float, Field(ge=0.0, le=1.0)]
 Count = Annotated[int, Field(ge=0)]
 NonNegativeFloat = Annotated[float, Field(ge=0.0)]
-
-
-class Contract(BaseModel):
-    """Base for every contract: strict about shape, immutable once built."""
-
-    model_config = ConfigDict(extra="forbid", frozen=True, allow_inf_nan=False)
+# Ids that later become file names or lookup keys (snapshots, runbooks): no path separator, no
+# leading dot or dash.
+SafeId = Annotated[str, Field(pattern=r"^[a-z0-9][a-z0-9_-]{0,63}$")]
 
 
 class Severity(StrEnum):
@@ -66,17 +73,6 @@ class Strength(StrEnum):
     STRONG_REFUTE = "strong_refute"
 
 
-class TimeWindow(Contract):
-    start: UtcDatetime
-    end: UtcDatetime
-
-    @model_validator(mode="after")
-    def _end_not_before_start(self) -> Self:
-        if self.end < self.start:
-            raise ValueError("window end is before its start")
-        return self
-
-
 class Alert(Contract):
     fingerprint: NonEmptyStr
     name: NonEmptyStr
@@ -89,11 +85,29 @@ class Alert(Contract):
 
 
 class QuerySpec(Contract):
-    tool: NonEmptyStr
-    params: dict[str, JsonValue]
+    """One replayable tool call: the typed call, the time range it read, and where it ran.
+
+    `window` covers every window of the call; for a call without one (`traces.get`,
+    `topology.*`, `status.upstream`) the tool layer sets the range the data came from.
+    """
+
+    call: ToolCall
     window: TimeWindow
     backend: Literal["live", "replay"]
-    snapshot_id: str | None = None
+    snapshot_id: SafeId | None = None
+
+    @property
+    def tool(self) -> str:
+        return self.call.tool
+
+    @model_validator(mode="after")
+    def _window_covers_the_call(self) -> Self:
+        for inner in call_windows(self.call):
+            if inner.start < self.window.start or inner.end > self.window.end:
+                raise ValueError("the query window must cover every window of the call")
+        if self.backend == "replay" and self.snapshot_id is None:
+            raise ValueError("a replay query names its snapshot")
+        return self
 
 
 class Evidence(Contract):
@@ -104,15 +118,19 @@ class Evidence(Contract):
     digest: str
     full_result_ref: NonEmptyStr
     full_result_sha256: Annotated[str, Field(pattern=r"^[0-9a-f]{64}$")]
+    redaction_version: Annotated[str, Field(pattern=r"^[1-9][0-9]*$")]
     created_at: UtcDatetime
 
 
 class PlannedTest(Contract):
     hypothesis_id: NonEmptyStr
-    tool: NonEmptyStr
-    params: dict[str, JsonValue]
+    call: ToolCall
     expected_if_true: NonEmptyStr
     expected_if_false: NonEmptyStr
+
+    @property
+    def tool(self) -> str:
+        return self.call.tool
 
 
 class Hypothesis(Contract):
@@ -199,15 +217,21 @@ class TimelineEvent(Contract):
 
 class RemediationProposal(Contract):
     id: NonEmptyStr
-    action: Literal[
-        "disable_flag", "restart_service", "scale_service", "rollback_change", "escalate"
-    ]
-    target: NonEmptyStr
-    params: dict[str, JsonValue]
-    runbook_id: str | None
-    risk: Literal["low", "medium", "high"]
+    call: ActionCall
+    runbook_id: SafeId | None
+    risk: Literal["low", "medium", "high"]  # model-proposed; M7 derives it from action and runbook
     dry_run_plan: str
-    requires_approval: bool = True
+    # Always true: a model cannot propose an action that skips approval. The actions service
+    # requires an approval token whatever this field says (ADR 0004).
+    requires_approval: Literal[True] = True
+
+    @property
+    def action(self) -> str:
+        return self.call.action
+
+    @property
+    def target(self) -> str:
+        return action_target(self.call)
 
 
 class RootCauseCandidate(Contract):

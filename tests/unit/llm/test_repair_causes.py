@@ -57,7 +57,7 @@ def test_several_errors_give_distinct_sorted_causes() -> None:
 def test_nested_location_is_dotted() -> None:
     payload = "{" + VALID + ',"planned_tests":[{"hypothesis_id":"h1"}]}'
     failure = describe_validation_error(failure_for(payload))
-    assert "planned_tests.0.tool" in failure.locations
+    assert "planned_tests.0.call" in failure.locations
 
 
 @given(st.text())

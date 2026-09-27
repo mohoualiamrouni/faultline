@@ -30,6 +30,7 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from faultline.config.models import TierName
 from faultline.domain.errors import PromptError
+from faultline.llm.types import open_schema_parts
 
 DEFAULT_PROMPTS_DIR = Path("prompts")
 PROMPT_SUFFIX = ".yaml"
@@ -159,7 +160,8 @@ def load_prompt_file(path: Path, root: Path) -> Prompt:
 
 
 def resolve_output_model(import_path: str) -> type[BaseModel]:
-    """Import `faultline.<module>.<Model>` and check it is a pydantic model that forbids extras."""
+    """Import `faultline.<module>.<Model>` and check it is a pydantic model that forbids extras and
+    whose schema has no open part (an open map or an untyped value, ADR 0003)."""
     if not re.fullmatch(_OUTPUT_MODEL, import_path):
         raise PromptError(f"output_model must be a dotted path under faultline.: {import_path!r}")
     module_name, _, attribute = import_path.rpartition(".")
@@ -172,6 +174,11 @@ def resolve_output_model(import_path: str) -> type[BaseModel]:
         raise PromptError(f"output_model is not a pydantic model: {import_path}")
     if model.model_config.get("extra") != "forbid":
         raise PromptError(f"output_model must forbid extra fields: {import_path}")
+    if open_parts := open_schema_parts(model.model_json_schema()):
+        raise PromptError(
+            f"output_model has parts a model cannot be constrained to write: {import_path} "
+            f"{open_parts} (ADR 0003: code fills maps after validation)"
+        )
     return model
 
 

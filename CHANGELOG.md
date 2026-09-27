@@ -71,6 +71,23 @@ All notable changes to this project are recorded here. Format:
   Phoenix 20.15.0 reads, with the same value, until Phoenix reads the current name.
 - MIT license.
 
+### Changed
+- Tool and action parameters are typed per tool and per action (ADR 0003, M1 slice 1):
+  `faultline.domain.calls` defines one closed model for each of the 14 v1 tools (SPEC 6.4.1 without
+  `knowledge.*` and `code.*`) and each of the 5 remediation actions, joined in the discriminated
+  unions `ToolCall` and `ActionCall`. `QuerySpec.call`, `PlannedTest.call` and
+  `RemediationProposal.call` replace the open `params` dicts; `tool`, `action` and `target` remain
+  as properties. A query window must cover the windows of its call, and a replay query must name
+  its snapshot. `Evidence` gains `redaction_version`.
+- The Anthropic provider always sends structured outputs: every `const` goes as a one-value `enum`
+  (the SDK would turn it into description text), and an output schema with an open map or an
+  untyped value raises `OutputSchemaUnsupported` before anything is sent, instead of going out
+  unconstrained. The prompt loader rejects such output models at load. The OpenAI-compatible
+  provider refuses them too and reports `constrained=False`, since its schema is not strict.
+- Remediation proposals can no longer set `requires_approval` to false; rollback change ids cannot
+  start with `-`; query text refuses control and format characters; call windows span at most
+  24 hours; snapshot and runbook ids cannot contain a path.
+
 ### Fixed
 - The OpenSearch health check of the demo gets a 120 s start period in the overlay. Upstream
   allows about 60 s, and OpenSearch took 92 s to start on the ARM64 WSL VM, so `make demo-up`

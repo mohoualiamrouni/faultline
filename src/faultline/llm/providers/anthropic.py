@@ -1,11 +1,13 @@
 """Anthropic provider: the official async SDK, checked with the `/claude-api` skill on 2026-09-25.
 
-- Structured output through `output_config.format` (`json_schema`). `anthropic.transform_schema`
-  moves the constraints the API does not enforce (`minLength`, `minimum`, `pattern`) into field
-  descriptions; the gateway still validates them with pydantic and repairs once. A schema the API
-  cannot express (an untyped `JsonValue`, as in `PlannedTest.params`) is sent without
-  `output_config`: the response says `constrained=False`, which reaches the call record and the
-  span, and a warning is logged. Open for the owner: M0 plan, risk 14.
+- Structured output through `output_config.format` (`json_schema`), always (ADR 0003).
+  `anthropic.transform_schema` moves the constraints the API does not enforce (`minLength`,
+  `minimum`, `pattern`) into field descriptions; the gateway still validates them with pydantic
+  and repairs once. The SDK (1.x, `lib/_parse/_transform.py`) also turns `const` into description
+  text, which would leave the tag of a discriminated union (`tool: Literal["traces.get"]`)
+  unconstrained, so every `const` is sent as a one-value `enum` first. A schema the SDK still
+  cannot transform raises `OutputSchemaUnsupported` before anything is sent: no call goes out
+  unconstrained.
 - Prompt caching on the system prompt, which stays stable across an investigation. The API skips
   prompts below the model's minimum cacheable length, at no cost.
 - Timeouts: the gateway's capped timeout is passed per request. The SDK retries 408, 409, 429, 5xx
@@ -15,18 +17,20 @@
   so they never reach a message, and the SDK exception is not kept as the error's context.
 """
 
+from typing import Any
+
 import anthropic
 import httpx2
-from anthropic import Omit, omit
 from anthropic.types import Message, OutputConfigParam, Usage
 
 from faultline.domain.errors import (
+    OutputSchemaUnsupported,
     ProviderError,
     ProviderRejected,
     ProviderTimeout,
     ProviderUnavailable,
 )
-from faultline.llm.types import LLMRequest, LLMResponse, TokenUsage
+from faultline.llm.types import LLMRequest, LLMResponse, TokenUsage, open_schema_parts
 from faultline.observability.logging import get_logger
 
 PROVIDER_NAME = "anthropic"
@@ -62,18 +66,10 @@ class AnthropicProvider:
         return self._attempts
 
     async def complete(self, request: LLMRequest) -> LLMResponse:
-        output_config: OutputConfigParam | Omit = omit
+        output_config: OutputConfigParam = {
+            "format": {"type": "json_schema", "schema": strict_output_schema(request)}
+        }
         failure: ProviderError
-        try:
-            schema = anthropic.transform_schema(dict(request.output_schema))
-            output_config = {"format": {"type": "json_schema", "schema": schema}}
-        except ValueError:
-            log.warning(
-                "llm.constrained_decoding_unavailable",
-                provider=PROVIDER_NAME,
-                output=request.output_name,
-                reason="the output schema has a part structured outputs cannot express",
-            )
         try:
             message = await self._client.messages.create(
                 model=request.model,
@@ -91,9 +87,60 @@ class AnthropicProvider:
         except anthropic.AnthropicError as error:
             failure = _to_provider_error(error)
         else:
-            return _to_response(message, constrained=not isinstance(output_config, Omit))
+            return _to_response(message)
         # Raised outside the handler: the SDK error is not kept as `__context__`.
         raise failure
+
+
+def strict_output_schema(request: LLMRequest) -> dict[str, Any]:
+    """The output schema as structured outputs accept it, or `OutputSchemaUnsupported`.
+
+    An open part (open map, untyped value) is refused before the SDK sees it: the SDK would close an
+    open map to `{}` without an error, and the model could then only answer `{}`.
+    """
+    if open_schema_parts(request.output_schema):
+        log.warning(
+            "llm.output_schema_unsupported", provider=PROVIDER_NAME, output=request.output_name
+        )
+        raise OutputSchemaUnsupported(f"{request.output_name} has an open map or untyped value")
+    try:
+        return anthropic.transform_schema(consts_as_enums(dict(request.output_schema)))
+    # The SDK raises ValueError on a node without a type, but any failure means the same thing.
+    except Exception:  # noqa: BLE001
+        log.warning(
+            "llm.output_schema_unsupported", provider=PROVIDER_NAME, output=request.output_name
+        )
+    raise OutputSchemaUnsupported(
+        f"{request.output_name} cannot be expressed as a structured output schema"
+    )
+
+
+def consts_as_enums(schema: dict[str, Any]) -> dict[str, Any]:
+    """Copy of a JSON schema where every `const` keyword is a one-value `enum`. Pure.
+
+    Only schema nodes are rewritten: the keys of `properties` and `$defs` are names, not keywords,
+    so a property called `const` stays a property.
+    """
+
+    def convert(node: Any) -> Any:
+        if not isinstance(node, dict):
+            return node
+        converted: dict[str, Any] = {}
+        for key, value in node.items():
+            if key in ("properties", "$defs") and isinstance(value, dict):
+                converted[key] = {name: convert(child) for name, child in value.items()}
+            elif key in ("items", "additionalProperties"):
+                converted[key] = convert(value)
+            elif key in ("anyOf", "oneOf", "allOf") and isinstance(value, list):
+                converted[key] = [convert(variant) for variant in value]
+            else:
+                converted[key] = value
+        if "const" in converted and "enum" not in converted:
+            converted["enum"] = [converted.pop("const")]
+        return converted
+
+    result: dict[str, Any] = convert(schema)
+    return result
 
 
 def _to_provider_error(error: anthropic.AnthropicError) -> ProviderError:
@@ -110,7 +157,7 @@ def _to_provider_error(error: anthropic.AnthropicError) -> ProviderError:
     return ProviderError(f"{PROVIDER_NAME}: {type(error).__name__}")
 
 
-def _to_response(message: Message, *, constrained: bool) -> LLMResponse:
+def _to_response(message: Message) -> LLMResponse:
     if message.stop_reason == "refusal":
         raise ProviderError(f"{PROVIDER_NAME}: the model declined (stop_reason refusal)")
     return LLMResponse(
@@ -119,7 +166,7 @@ def _to_response(message: Message, *, constrained: bool) -> LLMResponse:
         model=message.model,
         response_id=message.id,
         finish_reason=message.stop_reason,
-        constrained=constrained,
+        constrained=True,  # always strict structured outputs (module docstring)
     )
 
 

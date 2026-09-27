@@ -4,6 +4,7 @@ from hypothesis import strategies as st
 from pydantic import BaseModel
 
 from faultline.domain import contracts
+from faultline.domain.base import Contract
 from tests.unit.domain.strategies import ALL_CONTRACTS
 
 
@@ -11,9 +12,7 @@ def test_every_contract_has_a_strategy() -> None:
     defined = {
         name
         for name, value in vars(contracts).items()
-        if isinstance(value, type)
-        and issubclass(value, contracts.Contract)
-        and value is not contracts.Contract
+        if isinstance(value, type) and issubclass(value, Contract) and value is not Contract
     }
     assert defined == set(ALL_CONTRACTS)
 

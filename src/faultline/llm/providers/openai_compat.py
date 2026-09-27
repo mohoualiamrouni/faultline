@@ -3,7 +3,10 @@ official `openai` SDK with a `base_url`.
 
 - Structured output through `response_format` `json_schema`, non-strict: OpenAI's strict mode
   requires every property to be required, which optional contract fields break, and local servers
-  constrain decoding from the schema either way. The gateway validates and repairs.
+  constrain decoding from the schema either way. The gateway validates and repairs. Because the
+  schema is not strict, responses report `constrained=False`. An output schema with an open part
+  (open map, untyped value) is refused before sending with `OutputSchemaUnsupported`, as in the
+  Anthropic provider (ADR 0003).
 - Usage: `prompt_tokens` includes cached tokens in this API, so uncached input is what remains
   after subtracting the cached and cache-write counts.
 - Errors are mapped exactly as in the Anthropic provider: status code only, never the body.
@@ -22,12 +25,13 @@ from openai.types.chat import (
 from openai.types.shared_params import ResponseFormatJSONSchema
 
 from faultline.domain.errors import (
+    OutputSchemaUnsupported,
     ProviderError,
     ProviderRejected,
     ProviderTimeout,
     ProviderUnavailable,
 )
-from faultline.llm.types import LLMRequest, LLMResponse, Message, TokenUsage
+from faultline.llm.types import LLMRequest, LLMResponse, Message, TokenUsage, open_schema_parts
 
 PROVIDER_NAME = "openai_compat"
 MAX_RETRIES = 2
@@ -61,6 +65,8 @@ class OpenAICompatProvider:
         return self._attempts
 
     async def complete(self, request: LLMRequest) -> LLMResponse:
+        if open_schema_parts(request.output_schema):
+            raise OutputSchemaUnsupported(f"{request.output_name} has an open map or untyped value")
         failure: ProviderError
         try:
             completion = await self._client.chat.completions.create(
@@ -118,6 +124,7 @@ def _to_response(completion: ChatCompletion) -> LLMResponse:
         model=completion.model,
         response_id=completion.id,
         finish_reason=choice.finish_reason,
+        constrained=False,
     )
 
 

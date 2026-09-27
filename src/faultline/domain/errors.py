@@ -38,6 +38,11 @@ class ProviderRejected(ProviderError):
     Nothing was generated, so nothing is billed."""
 
 
+class OutputSchemaUnsupported(ProviderRejected):
+    """The output model cannot be sent as a structured output schema, so the call was refused
+    before it left the process. Nothing was sent, so nothing is billed (ADR 0003)."""
+
+
 class ProviderTimeout(ProviderUnavailable):
     """A model call timed out. The provider may still bill it: the budget charges the worst case."""
 

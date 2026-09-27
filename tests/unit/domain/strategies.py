@@ -1,10 +1,9 @@
 """Hypothesis strategies that build valid contracts."""
 
 from datetime import UTC, datetime, timedelta
-from typing import get_args
+from typing import Literal, get_args
 
 from hypothesis import strategies as st
-from pydantic import JsonValue
 
 from faultline.domain import (
     Alert,
@@ -30,10 +29,12 @@ from faultline.domain import (
     TimelineEvent,
     TimeWindow,
 )
+from faultline.domain import calls as c
 from faultline.domain.contracts import ClaimKind
 
 ids = st.text(alphabet="abcdefghijklmnopqrstuvwxyz0123456789-_", min_size=1, max_size=16)
 texts = st.text(min_size=1, max_size=40)
+safe_ids = st.from_regex(r"[a-z0-9][a-z0-9_-]{0,15}", fullmatch=True)  # contracts.SafeId
 finite = st.floats(allow_nan=False, allow_infinity=False)
 probabilities = st.floats(min_value=0.0, max_value=1.0)
 non_negative = st.floats(min_value=0.0, max_value=1e9)
@@ -49,14 +50,6 @@ ground_truth_causes = st.builds(
     GroundTruthCause, service=ids, fault_category=st.sampled_from(FaultCategory)
 )
 string_maps = st.dictionaries(ids, st.text(max_size=20), max_size=3)
-json_values: st.SearchStrategy[JsonValue] = st.recursive(
-    st.none() | st.booleans() | st.integers() | finite | st.text(max_size=10),
-    lambda children: (
-        st.lists(children, max_size=3) | st.dictionaries(st.text(max_size=5), children, max_size=3)
-    ),
-    max_leaves=8,
-)
-params = st.dictionaries(ids, json_values, max_size=3)
 sha256_hex = st.text(alphabet="0123456789abcdef", min_size=64, max_size=64)
 
 
@@ -65,6 +58,152 @@ def time_windows(draw: st.DrawFn) -> TimeWindow:
     start = draw(utc_datetimes)
     length = draw(st.timedeltas(min_value=timedelta(0), max_value=timedelta(days=2)))
     return TimeWindow(start=start, end=start + length)
+
+
+@st.composite
+def call_windows(draw: st.DrawFn) -> TimeWindow:
+    """A window a model may write into a call: at most 24 hours (`calls.MAX_CALL_WINDOW`)."""
+    start = draw(utc_datetimes)
+    length = draw(st.timedeltas(min_value=timedelta(0), max_value=c.MAX_CALL_WINDOW))
+    return TimeWindow(start=start, end=start + length)
+
+
+query_texts = st.text(
+    alphabet=st.characters(exclude_categories=("Cc", "Cf", "Cs")), min_size=1, max_size=40
+)
+services = st.from_regex(r"[a-z0-9][a-z0-9._-]{0,20}", fullmatch=True)
+top_k = st.integers(1, 20)
+depths = st.integers(1, 3)
+tool_calls: st.SearchStrategy[c.AnyToolCall] = st.one_of(
+    st.builds(
+        c.MetricsServiceKpis,
+        tool=st.just("metrics.service_kpis"),
+        service=services,
+        window=call_windows(),
+    ),
+    st.builds(
+        c.MetricsCompare,
+        tool=st.just("metrics.compare"),
+        service=services,
+        metric=st.sampled_from(get_args(c.KpiMetric)),
+        window=call_windows(),
+        baseline=call_windows(),
+    ),
+    st.builds(
+        c.MetricsTopAnomalies,
+        tool=st.just("metrics.top_anomalies"),
+        window=call_windows(),
+        k=top_k,
+    ),
+    st.builds(
+        c.LogsTemplates,
+        tool=st.just("logs.templates"),
+        service=services,
+        window=call_windows(),
+        min_level=st.sampled_from(get_args(c.LogLevel)),
+        k=top_k,
+    ),
+    st.builds(
+        c.LogsNewTemplates,
+        tool=st.just("logs.new_templates"),
+        window=call_windows(),
+        baseline=call_windows(),
+        k=top_k,
+    ),
+    st.builds(
+        c.LogsSearch,
+        tool=st.just("logs.search"),
+        service=services,
+        text=query_texts,
+        window=call_windows(),
+        limit=st.integers(1, 50),
+    ),
+    st.builds(
+        c.TracesErrorHotspots,
+        tool=st.just("traces.error_hotspots"),
+        window=call_windows(),
+        k=top_k,
+    ),
+    st.builds(
+        c.TracesLatencyBreakdown,
+        tool=st.just("traces.latency_breakdown"),
+        service=services,
+        operation=query_texts,
+        window=call_windows(),
+        baseline=call_windows(),
+    ),
+    st.builds(
+        c.TracesGet,
+        tool=st.just("traces.get"),
+        trace_id=st.from_regex(r"[0-9a-f]{32}", fullmatch=True),
+    ),
+    st.builds(c.TopologyGraph, tool=st.just("topology.graph")),
+    st.builds(
+        c.TopologyNeighbors, tool=st.just("topology.neighbors"), service=services, depth=depths
+    ),
+    st.builds(
+        c.TopologyBlastRadius,
+        tool=st.just("topology.blast_radius"),
+        service=services,
+        depth=depths,
+    ),
+    st.builds(
+        c.ChangesRecent,
+        tool=st.just("changes.recent"),
+        window=call_windows(),
+        service=st.none() | services,
+    ),
+    st.builds(
+        c.StatusUpstream,
+        tool=st.just("status.upstream"),
+        provider=st.from_regex(r"[a-z0-9][a-z0-9-]{0,20}", fullmatch=True),
+    ),
+)
+action_calls: st.SearchStrategy[c.AnyActionCall] = st.one_of(
+    st.builds(
+        c.DisableFlag,
+        action=st.just("disable_flag"),
+        flag=st.from_regex(r"[A-Za-z][A-Za-z0-9_]{0,20}", fullmatch=True),
+    ),
+    st.builds(c.RestartService, action=st.just("restart_service"), service=services),
+    st.builds(
+        c.ScaleService,
+        action=st.just("scale_service"),
+        service=services,
+        replicas=st.integers(1, 10),
+    ),
+    st.builds(
+        c.RollbackChange,
+        action=st.just("rollback_change"),
+        change_id=st.from_regex(r"[A-Za-z0-9][A-Za-z0-9_-]{0,20}", fullmatch=True),
+    ),
+    st.builds(
+        c.Escalate,
+        action=st.just("escalate"),
+        team=st.from_regex(r"[a-z0-9][a-z0-9-]{0,20}", fullmatch=True),
+    ),
+)
+
+
+def covering_window(call: c.Call, extra: TimeWindow) -> TimeWindow:
+    """The smallest window that covers `extra` and every window of `call`."""
+    windows = [extra, *c.call_windows(call)]
+    return TimeWindow(
+        start=min(window.start for window in windows), end=max(window.end for window in windows)
+    )
+
+
+@st.composite
+def query_specs(draw: st.DrawFn) -> QuerySpec:
+    call = draw(tool_calls)
+    backend: Literal["live", "replay"] = draw(st.sampled_from(("live", "replay")))
+    snapshot_id = draw(safe_ids) if backend == "replay" else draw(st.none() | safe_ids)
+    return QuerySpec(
+        call=call,
+        window=covering_window(call, draw(time_windows())),
+        backend=backend,
+        snapshot_id=snapshot_id,
+    )
 
 
 alerts = st.builds(
@@ -78,30 +217,22 @@ alerts = st.builds(
     starts_at=utc_datetimes,
     source=st.sampled_from(["alertmanager", "replay", "manual"]),
 )
-query_specs = st.builds(
-    QuerySpec,
-    tool=ids,
-    params=params,
-    window=time_windows(),
-    backend=st.sampled_from(["live", "replay"]),
-    snapshot_id=st.none() | ids,
-)
 evidences = st.builds(
     Evidence,
     id=ids,
     investigation_id=ids,
     agent=ids,
-    query=query_specs,
+    query=query_specs(),
     digest=st.text(max_size=80),
     full_result_ref=ids,
     full_result_sha256=sha256_hex,
+    redaction_version=st.integers(1, 99).map(str),
     created_at=utc_datetimes,
 )
 planned_tests = st.builds(
     PlannedTest,
     hypothesis_id=ids,
-    tool=ids,
-    params=params,
+    call=tool_calls,
     expected_if_true=texts,
     expected_if_false=texts,
 )
@@ -187,15 +318,11 @@ timeline_events = st.builds(
 remediations = st.builds(
     RemediationProposal,
     id=ids,
-    action=st.sampled_from(
-        ["disable_flag", "restart_service", "scale_service", "rollback_change", "escalate"]
-    ),
-    target=ids,
-    params=params,
-    runbook_id=st.none() | ids,
+    call=action_calls,
+    runbook_id=st.none() | safe_ids,
     risk=st.sampled_from(["low", "medium", "high"]),
     dry_run_plan=st.text(max_size=40),
-    requires_approval=st.booleans(),
+    requires_approval=st.just(True),
 )
 usages = st.builds(
     BudgetUsage,
@@ -295,7 +422,7 @@ def case_labels(draw: st.DrawFn) -> CaseLabel:
 ALL_CONTRACTS = {
     "TimeWindow": time_windows(),
     "Alert": alerts,
-    "QuerySpec": query_specs,
+    "QuerySpec": query_specs(),
     "Evidence": evidences,
     "PlannedTest": planned_tests,
     "Hypothesis": hypotheses,

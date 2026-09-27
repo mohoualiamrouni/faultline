@@ -7,6 +7,7 @@ import pytest
 
 from faultline.domain.contracts import Hypothesis
 from faultline.domain.errors import (
+    OutputSchemaUnsupported,
     ProviderError,
     ProviderRejected,
     ProviderTimeout,
@@ -141,3 +142,17 @@ async def test_timeout_is_a_provider_timeout() -> None:
     fake, _ = provider(hang)
     with pytest.raises(ProviderTimeout):
         await fake.complete(REQUEST)
+
+
+async def test_non_strict_schema_is_reported_unconstrained() -> None:
+    fake, _ = provider(reply(200, ANSWER))
+    response = await fake.complete(REQUEST)
+    assert response.constrained is False
+
+
+async def test_open_schema_is_refused_before_sending() -> None:
+    fake, seen = provider(reply(200, ANSWER))
+    open_map = {"type": "object", "additionalProperties": {"type": "string"}}
+    with pytest.raises(OutputSchemaUnsupported):
+        await fake.complete(REQUEST.model_copy(update={"output_schema": open_map}))
+    assert seen == []

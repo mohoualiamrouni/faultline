@@ -71,7 +71,7 @@ def test_hash_is_stable_across_loads_and_key_order(tmp_path: Path) -> None:
         ("model_tier", "reasoning"),
         ("system", "You triage {{ service }} alerts carefully."),
         ("user", "Alert:  {{ alert }}"),
-        ("output_model", "faultline.domain.contracts.RCAReport"),
+        ("output_model", "faultline.domain.contracts.CritiqueDecision"),
         ("notes", "test prompt, edited"),
     ],
 )
@@ -174,6 +174,9 @@ def test_output_model_outside_faultline_or_malformed_rejected(tmp_path: Path, pa
         ("faultline.domain.errors.PromptError", "not a pydantic model"),
         ("faultline.prompts_loader.load_prompt", "not a pydantic model"),
         ("faultline.config.settings.Settings", "must forbid extra fields"),
+        # Open maps a model could only answer `{}` to (ADR 0003): code fills them.
+        ("faultline.domain.contracts.Alert", r"cannot be constrained to write.*labels"),
+        ("faultline.domain.contracts.RCAReport", r"cannot be constrained to write.*versions"),
     ],
 )
 def test_output_model_must_resolve_to_a_strict_model(path: str, reason: str) -> None:

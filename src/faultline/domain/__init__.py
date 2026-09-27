@@ -1,5 +1,7 @@
 """Domain contracts and errors shared by every Faultline module."""
 
+from faultline.domain.base import Contract, TimeWindow
+from faultline.domain.calls import ActionCall, ToolCall
 from faultline.domain.contracts import (
     Alert,
     Budget,
@@ -7,7 +9,6 @@ from faultline.domain.contracts import (
     CaseLabel,
     Claim,
     ClaimVerdict,
-    Contract,
     CritiqueDecision,
     Evidence,
     EvidenceAssessment,
@@ -25,11 +26,11 @@ from faultline.domain.contracts import (
     Severity,
     Strength,
     TimelineEvent,
-    TimeWindow,
 )
 from faultline.domain.time import UtcDatetime
 
 __all__ = [
+    "ActionCall",
     "Alert",
     "Budget",
     "BudgetUsage",
@@ -55,5 +56,6 @@ __all__ = [
     "Strength",
     "TimeWindow",
     "TimelineEvent",
+    "ToolCall",
     "UtcDatetime",
 ]

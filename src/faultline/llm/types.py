@@ -86,9 +86,11 @@ class LLMResponse(_Frozen):
     model: str | None = None  # the model that answered, as the provider reports it
     response_id: str | None = None
     finish_reason: str | None = None
-    # False when the provider could not constrain decoding to the output schema (see
-    # `faultline.llm.providers.anthropic`); the gateway's validation and repair still apply.
-    constrained: bool = True
+    # Whether the provider guaranteed decoding to the output schema. Each provider states it, so a
+    # call is never counted as constrained by default: the Anthropic provider always sends strict
+    # structured outputs, the OpenAI-compatible provider sends a non-strict schema. The gateway's
+    # validation and repair apply either way.
+    constrained: bool
 
 
 class RepairCause(StrEnum):
@@ -235,6 +237,57 @@ def schema_field_names(schema: JsonValue) -> frozenset[str]:
         for item in schema:
             names |= schema_field_names(item)
     return frozenset(names)
+
+
+_TYPING_KEYS = frozenset({"type", "anyOf", "oneOf", "allOf", "$ref", "enum", "const"})
+# Keywords pydantic emits for closed models that structured outputs either enforce or that the SDK
+# moves into descriptions while pydantic still validates them. Anything else (`patternProperties`,
+# `prefixItems`, `not`, `if`, `definitions`, ...) is refused rather than guessed about.
+_KNOWN_KEYWORDS = _TYPING_KEYS | frozenset(
+    {
+        "properties", "required", "additionalProperties", "items", "$defs", "title",
+        "description", "default", "format", "discriminator", "pattern", "minLength", "maxLength",
+        "minimum", "maximum", "exclusiveMinimum", "exclusiveMaximum", "minItems", "maxItems",
+    }
+)  # fmt: skip
+
+
+def open_schema_parts(schema: JsonValue, path: str = "$") -> list[str]:
+    """Paths of the parts of a JSON schema a model output must not contain (ADR 0003). Pure.
+
+    Refused: an object that accepts keys it does not declare (`additionalProperties` other than
+    `false`, as an open `dict[str, str]` produces), which constrained decoding silently closes to
+    `{}`; an untyped value (as `JsonValue` produces) or a boolean subschema; a list-valued `type`;
+    an array without `items`; and any keyword outside the known set, reported with its name.
+    """
+    if not isinstance(schema, dict):
+        return [path]
+    found: list[str] = []
+    if unknown := sorted(schema.keys() - _KNOWN_KEYWORDS):
+        found.append(f"{path} ({', '.join(unknown)})")
+    kind = schema.get("type")
+    if not _TYPING_KEYS & schema.keys() or isinstance(kind, list):
+        found.append(path)
+    if kind == "object" and schema.get("additionalProperties") is not False:
+        found.append(path)
+    if kind == "array" and "items" not in schema:
+        found.append(path)
+    for key, prefix in (("properties", ""), ("$defs", "$defs.")):
+        children = schema.get(key)
+        if isinstance(children, dict):
+            for name, child in children.items():
+                found += open_schema_parts(child, f"{path}.{prefix}{name}")
+    if "items" in schema:
+        found += open_schema_parts(schema["items"], f"{path}.items")
+    for key in ("anyOf", "oneOf", "allOf"):
+        variants = schema.get(key)
+        if isinstance(variants, list):
+            for index, variant in enumerate(variants):
+                found += open_schema_parts(variant, f"{path}.{key}[{index}]")
+    additional = schema.get("additionalProperties")
+    if isinstance(additional, dict):
+        found += open_schema_parts(additional, f"{path}.additionalProperties")
+    return found
 
 
 def describe_errors_for_repair(error: ValidationError, output: type[BaseModel]) -> str:
