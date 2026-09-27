@@ -1,0 +1,24 @@
+[
+ {
+  "author": "ops",
+  "description": "cart cache TTL 60s -> 90s",
+  "id": "chg-config-0002",
+  "kind": "config",
+  "observed_at": "2026-09-27T11:52:00Z",
+  "service": "cart",
+  "target": "cart.cache_ttl",
+  "ts_earliest": "2026-09-27T11:52:00Z",
+  "ts_latest": "2026-09-27T11:52:00Z"
+ },
+ {
+  "author": null,
+  "description": "paymentFailure: off -> 50%",
+  "id": "chg-flag-0001",
+  "kind": "flag",
+  "observed_at": "2026-09-27T12:00:01Z",
+  "service": "payment",
+  "target": "paymentFailure",
+  "ts_earliest": "2026-09-27T11:59:40Z",
+  "ts_latest": "2026-09-27T12:00:00Z"
+ }
+]

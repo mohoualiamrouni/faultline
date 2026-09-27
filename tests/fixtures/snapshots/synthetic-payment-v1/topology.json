@@ -1,0 +1,22 @@
+[
+ {
+  "callee": "cart",
+  "caller": "checkout",
+  "calls": 1800
+ },
+ {
+  "callee": "payment",
+  "caller": "checkout",
+  "calls": 600
+ },
+ {
+  "callee": "checkout",
+  "caller": "frontend",
+  "calls": 600
+ },
+ {
+  "callee": "product-catalog",
+  "caller": "frontend",
+  "calls": 5400
+ }
+]

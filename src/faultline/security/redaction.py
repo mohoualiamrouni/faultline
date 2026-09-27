@@ -7,6 +7,10 @@ bodies, and never passing raw telemetry to a model. The net catches what slips t
 import re
 
 REDACTED = "[REDACTED]"
+# The redaction rules as released. Evidence and snapshots record it, and replay applies the
+# version they recorded (M1 plan, condition 2). Version "1" is the M0 behavior; the versioned
+# registry arrives with the log tools (M1 slice 4).
+REDACTION_VERSION = "1"
 
 # A secret starts after a character that is not alphanumeric: `\b` would miss `OPENAI_KEY_sk-...`,
 # since `_` counts as a word character.

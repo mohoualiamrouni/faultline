@@ -71,6 +71,15 @@ All notable changes to this project are recorded here. Format:
   Phoenix 20.15.0 reads, with the same value, until Phoenix reads the current name.
 - MIT license.
 
+- Telemetry layer, replay side (M1 slice 2): the `TelemetryBackend` protocol and canonical result
+  types (`faultline.telemetry`); timestamp parsers for every backend shape that normalize to UTC
+  and reject naive text; the metric catalog of named PromQL templates with `catalog_sha256` and
+  grid alignment; deterministic OK-trace selection; the snapshot format (SPEC 5.5, with the M1
+  history, control and incident windows and a `meta.json` manifest holding the catalog hash,
+  step, redaction version, sampling rate and file hashes); and the replay backend over DuckDB,
+  which refuses tampered snapshots, snapshots from another catalog and windows outside the data,
+  and locks DuckDB so it can read no file after loading. New dependencies: `duckdb`, `pyarrow`.
+
 ### Changed
 - Tool and action parameters are typed per tool and per action (ADR 0003, M1 slice 1):
   `faultline.domain.calls` defines one closed model for each of the 14 v1 tools (SPEC 6.4.1 without

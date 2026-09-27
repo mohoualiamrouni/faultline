@@ -1,0 +1,16 @@
+[
+ {
+  "annotations": {
+   "summary": "checkout error ratio above 5% for 1m"
+  },
+  "fingerprint": "a1b2c3d4",
+  "labels": {
+   "service_name": "checkout"
+  },
+  "name": "CheckoutErrorRatioHigh",
+  "service": "checkout",
+  "severity": "sev2",
+  "source": "replay",
+  "starts_at": "2026-09-27T12:02:00Z"
+ }
+]

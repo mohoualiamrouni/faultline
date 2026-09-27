@@ -1,0 +1,19 @@
+case_id: synthetic-payment-v1
+decoy_times:
+- '2026-09-27T11:52:00Z'
+demo_version: 3.1.0
+label: null
+scenario:
+  flag: paymentFailure
+  variant: 50%
+t0: '2026-09-27T12:00:00Z'
+windows:
+  control:
+    end: '2026-09-27T11:48:00Z'
+    start: '2026-09-27T11:28:00Z'
+  history:
+    end: '2026-09-27T12:10:00Z'
+    start: '2026-09-27T10:00:00Z'
+  incident:
+    end: '2026-09-27T12:10:00Z'
+    start: '2026-09-27T11:58:00Z'

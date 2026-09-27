@@ -1,0 +1,23 @@
+{
+ "files": {
+  "alerts.json": "5426d4dc8d7821e126dce3d63c213aa578c1cac1bde2f68ab1af1541259116b8",
+  "case.yaml": "5ab45fc1b77eb975263754ee1999f1d0d0c18db9b66c3f0f6a6d2a69dfa161f7",
+  "changes.json": "69981f8f5558d369d465fefe13fc493690e05cc998432732cee6490395de71ea",
+  "logs.parquet": "8c272ef057533e6ceddab7b9efc3ce6c900593761acc378cc573247c206893e0",
+  "metrics.parquet": "95bdaf502656e6dd371004fd4b0e556df2240b24fdda988f5e81f4a28488855a",
+  "status.json": "37517e5f3dc66819f61f5a7bb8ace1921282415f10551d2defa5c3eb0985b570",
+  "topology.json": "e2ec147ef9d1e1d519119f21b6ef1e769299d3f8835978e13fd1f35b2cb0513e",
+  "traces.parquet": "c91925d7862dcc9fdd7ff610b8fd88e96c58081dc2dc30f327b7cd976e704c70"
+ },
+ "format_version": "1",
+ "metric_catalog_sha256": "602b3fc0f76466fba245a2f9d92943f36c80b52cf552ee79ebdcd7eefa29815d",
+ "metric_step_s": 15,
+ "ok_trace_sample_pct": 10,
+ "recorded_at": "2026-09-27T12:15:00Z",
+ "redaction_version": "1",
+ "snapshot_id": "synthetic-payment-v1",
+ "tool_versions": {
+  "faultline": "0.1.0.dev0",
+  "pyarrow": "25.0.1"
+ }
+}

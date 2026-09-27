@@ -55,5 +55,26 @@ class BackendUnavailable(FaultlineError):
     """A telemetry backend could not be queried. Becomes evidence, never a crash (SPEC 11)."""
 
 
+class TimestampError(FaultlineError):
+    """A timestamp is naive, malformed or not finite (CLAUDE.md rule 13): rejected, not guessed."""
+
+
+class ToolError(FaultlineError):
+    """A tool call could not run as asked (for example, its window is outside the data)."""
+
+
+class SnapshotError(FaultlineError):
+    """A recorded snapshot is missing, malformed, or does not match its manifest."""
+
+
+class SnapshotCatalogMismatch(SnapshotError):
+    """The snapshot was recorded with a different metric catalog, so its series do not mean what
+    the current tools expect. Re-record it; never replay it (M1 plan, condition 1)."""
+
+
+class WindowOutsideSnapshot(SnapshotError, ToolError):
+    """A query window is not covered by the recorded data."""
+
+
 class FrozenManifestMismatch(FaultlineError):
     """The frozen evaluation data does not match its checksum manifest."""
