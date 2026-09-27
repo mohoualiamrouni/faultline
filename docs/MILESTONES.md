@@ -8,7 +8,7 @@ Estimates assume roughly 10 to 15 hours a week with Claude Code doing most of th
 | ID | Name | Status | Started | Done | Evidence (run ids, PRs) |
 |---|---|---|---|---|---|
 | M0 | Foundations | Done | 2026-09-23 | 2026-09-27 | Clean clone `make check` 437 passed at `11c906f`; CI green on main at merge commit `aa791b9` (run 36277698328); `make up` 5/5 healthy; demo cold start 103 s, UIs 200, `make demo-alert-test` OK (2026-09-27); ADRs 0001 to 0004 accepted 2026-09-27; PR #1. Open: the live test (`make test-live`) has not run, no API key yet |
-| M1 | Tools, MCP, snapshot and replay | Not started | | | |
+| M1 | Tools, MCP, snapshot and replay | In progress | 2026-09-27 | | Plan: `docs/plans/M1.md` |
 | M2 | Chaos lab and case factory | Not started | | | |
 | M3 | Baseline investigator and eval harness v1 | Not started | | | |
 | M4 | Multi-agent investigator | Not started | | | |
