@@ -3,18 +3,23 @@
 pyarrow ships no type information, so it stays behind these typed functions (mypy override in
 `pyproject.toml`). Writing is deterministic: the same rows in the same order give the same bytes
 with the same pyarrow version (checked by `test_snapshot_format.py`). The pyarrow version is part
-of the file (`created_by`), and `meta.json` records it. Reading is DuckDB's job (replay backend).
-Callers pass rows already in canonical order.
+of the file (`created_by`), and `meta.json` records it. Callers pass rows in canonical order.
+
+Reading works on bytes already verified against the manifest, never on a path: the row count is
+checked from the footer before any data is decoded, then the schema must equal the expected one
+exactly, so a crafted file cannot smuggle extra columns or other types into DuckDB (security
+review of slice 2, findings 2 and 3).
 """
 
+import io
 import json
 from collections.abc import Sequence
-from pathlib import Path
-from typing import Final
+from typing import Any, Final
 
 import pyarrow as pa
 import pyarrow.parquet as pq
 
+from faultline.domain.errors import SnapshotError
 from faultline.telemetry.types import LogRecord, Series, SpanRecord
 
 PYARROW_VERSION: Final[str] = str(pa.__version__)
@@ -59,16 +64,23 @@ def canonical_json(value: dict[str, str]) -> str:
     return json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
 
 
-def write_metrics(path: Path, series: Sequence[Series]) -> None:
+# Row caps per file, far above a 2 h 30 min recording of the demo; slice 7 measures real counts.
+MAX_ROWS: Final = {"metrics": 2_000_000, "traces": 2_000_000, "logs": 2_000_000}
+SCHEMAS: Final = {"metrics": METRICS_SCHEMA, "traces": TRACES_SCHEMA, "logs": LOGS_SCHEMA}
+
+ArrowTable = Any  # pyarrow.Table; untyped outside this module on purpose
+
+
+def metrics_bytes(series: Sequence[Series]) -> bytes:
     rows = [
         (point.ts, entry.metric, entry.service, "{}", point.value)
         for entry in series
         for point in entry.points
     ]
-    _write(path, METRICS_SCHEMA, rows)
+    return _encode(METRICS_SCHEMA, rows)
 
 
-def write_traces(path: Path, spans: Sequence[SpanRecord]) -> None:
+def traces_bytes(spans: Sequence[SpanRecord]) -> bytes:
     rows = [
         (
             span.trace_id,
@@ -83,18 +95,36 @@ def write_traces(path: Path, spans: Sequence[SpanRecord]) -> None:
         )
         for span in spans
     ]
-    _write(path, TRACES_SCHEMA, rows)
+    return _encode(TRACES_SCHEMA, rows)
 
 
-def write_logs(path: Path, logs: Sequence[LogRecord]) -> None:
+def logs_bytes(logs: Sequence[LogRecord]) -> bytes:
     rows = [
         (log.ts, log.service, log.severity, log.body, canonical_json(log.attrs), log.trace_id)
         for log in logs
     ]
-    _write(path, LOGS_SCHEMA, rows)
+    return _encode(LOGS_SCHEMA, rows)
 
 
-def _write(path: Path, schema: pa.Schema, rows: Sequence[tuple[object, ...]]) -> None:
+def read_checked(data: bytes, kind: str, name: str) -> ArrowTable:
+    """The table in verified Parquet bytes, or `SnapshotError` naming only the file."""
+    try:
+        rows = pq.read_metadata(pa.BufferReader(data)).num_rows
+        if rows > MAX_ROWS[kind]:
+            raise SnapshotError(f"{name} has more than {MAX_ROWS[kind]} rows")
+        table = pq.read_table(pa.BufferReader(data))
+    except SnapshotError:
+        raise
+    except Exception as error:
+        raise SnapshotError(f"{name} is not a readable Parquet file") from error
+    if not table.schema.equals(SCHEMAS[kind]):
+        raise SnapshotError(f"{name} does not have the expected columns and types")
+    return table
+
+
+def _encode(schema: pa.Schema, rows: Sequence[tuple[object, ...]]) -> bytes:
     columns = {name: [row[index] for row in rows] for index, name in enumerate(schema.names)}
     table = pa.Table.from_pydict(columns, schema=schema)
-    pq.write_table(table, path, compression="zstd")
+    buffer = io.BytesIO()
+    pq.write_table(table, buffer, compression="zstd")
+    return buffer.getvalue()

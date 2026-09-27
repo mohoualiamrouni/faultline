@@ -98,6 +98,12 @@ All notable changes to this project are recorded here. Format:
   24 hours; snapshot and runbook ids cannot contain a path.
 
 ### Fixed
+- Replay hardening after the slice 2 security review: snapshot files are read once through
+  descriptors that follow no symbolic link, size-capped, and hashed and parsed from the same bytes,
+  so a file swapped after verification is never used; DuckDB is locked at connect time with memory,
+  thread and row caps and reads only verified in-memory tables; Parquet schemas must match exactly;
+  load and row errors become `SnapshotError` without file content; timestamp parsers reject any
+  hostile input with `TimestampError`.
 - The OpenSearch health check of the demo gets a 120 s start period in the overlay. Upstream
   allows about 60 s, and OpenSearch took 92 s to start on the ARM64 WSL VM, so `make demo-up`
   failed although OpenSearch came up green.

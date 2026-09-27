@@ -2,14 +2,25 @@
 
 `write_snapshot` puts every row in canonical order, checks it lies in the window its file covers,
 writes the files, then writes `meta.json` with the sha256 of each. A snapshot is immutable: writing
-over an existing directory is refused. `load_snapshot` checks the id, the manifest and every hash
-before anything reads the data, so replay never runs on a modified or partial snapshot.
+over an existing directory is refused, and every file is created with `O_EXCL`, so no file or
+symbolic link planted in the new directory can redirect a write.
+
+`load_snapshot` reads each file exactly once and keeps its bytes: the hash is computed on those
+bytes and the parsers read the same bytes, so a file swapped on disk after the check is never used
+(security review of slice 2, finding 1). Every file is opened relative to the snapshot directory
+with `O_NOFOLLOW`, must be a regular file, and must fit a size cap. The snapshot id is checked
+before it becomes part of a path. The replay backend loads the Parquet bytes it is given and never
+opens a path.
+
+Error messages name the snapshot id and a fixed file name, never file content or a local path:
+they can reach a model through the MCP server (slice 8).
 """
 
 import hashlib
 import json
 import os
-from collections.abc import Sequence
+import stat
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
@@ -22,6 +33,7 @@ from faultline import __version__
 from faultline.domain.base import TimeWindow
 from faultline.domain.contracts import Alert, SafeId
 from faultline.domain.errors import SnapshotError
+from faultline.observability.logging import get_logger
 from faultline.telemetry.metric_catalog import STEP, catalog_sha256
 from faultline.telemetry.snapshot import parquet
 from faultline.telemetry.snapshot.format import (
@@ -48,7 +60,16 @@ from faultline.telemetry.types import (
     UpstreamStatus,
 )
 
+log = get_logger(__name__)
+
 _SNAPSHOT_ID: Final[TypeAdapter[str]] = TypeAdapter(SafeId)
+PARQUET_FILES: Final = (METRICS_FILE, TRACES_FILE, LOGS_FILE)
+# Size caps, checked with fstat before reading and again while reading. The first real recording
+# (slice 7) measures actual sizes; these leave a wide margin over the 2 h 30 min estimate.
+MAX_TEXT_BYTES: Final = 16 * 1024 * 1024
+MAX_PARQUET_BYTES: Final = 256 * 1024 * 1024
+_READ_CHUNK: Final = 1 << 20
+_OPEN_FLAGS: Final = os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC
 
 
 @dataclass(frozen=True)
@@ -67,22 +88,20 @@ class SnapshotContents:
 
 @dataclass(frozen=True)
 class LoadedSnapshot:
-    directory: Path
+    """A verified snapshot: parsed small files and the verified bytes of the Parquet files."""
+
     case: SnapshotCase
     meta: SnapshotMeta
-    alerts: tuple[Alert, ...] = field(default=())
-    changes: tuple[ChangeEvent, ...] = field(default=())
-    status: tuple[UpstreamStatus, ...] = field(default=())
-    topology: tuple[TopologyEdge, ...] = field(default=())
+    parquet: Mapping[str, bytes] = field(repr=False)
+    alerts: tuple[Alert, ...] = ()
+    changes: tuple[ChangeEvent, ...] = ()
+    status: tuple[UpstreamStatus, ...] = ()
+    topology: tuple[TopologyEdge, ...] = ()
 
 
 def snapshot_dir(cases_dir: Path, snapshot_id: str) -> Path:
     """The directory of a snapshot. The id is checked before it becomes part of a path."""
-    try:
-        _SNAPSHOT_ID.validate_python(snapshot_id)
-    except ValidationError as error:
-        raise SnapshotError("invalid snapshot id") from error
-    return cases_dir / snapshot_id
+    return cases_dir / _checked_id(snapshot_id)
 
 
 def write_snapshot(
@@ -95,11 +114,11 @@ def write_snapshot(
 ) -> SnapshotMeta:
     case = contents.case
     directory = snapshot_dir(cases_dir, case.case_id)
-    if directory.exists():
+    if directory.exists() or directory.is_symlink():
         raise SnapshotError(f"snapshot {case.case_id} already exists; snapshots are immutable")
     series = sorted(contents.series, key=lambda entry: (entry.metric, entry.service))
     spans = sorted(contents.spans, key=lambda span: (span.start_ts, span.trace_id, span.span_id))
-    logs = sorted(contents.logs, key=lambda log: (log.ts, log.service, log.body))
+    logs = sorted(contents.logs, key=lambda record: (record.ts, record.service, record.body))
     _check_inside(
         "series point",
         [point.ts for entry in series for point in entry.points],
@@ -107,24 +126,28 @@ def write_snapshot(
     )
     events = case.windows.event_window
     _check_inside("span", [span.start_ts for span in spans], events)
-    _check_inside("log", [log.ts for log in logs], events)
+    _check_inside("log", [record.ts for record in logs], events)
     _check_inside("alert", [alert.starts_at for alert in contents.alerts], events)
     _check_inside("change", [change.ts_latest for change in contents.changes], case.windows.history)
 
-    directory.mkdir(parents=True)
-    _write_text(directory / CASE_FILE, yaml.safe_dump(case.model_dump(mode="json"), sort_keys=True))
-    parquet.write_metrics(directory / METRICS_FILE, series)
-    parquet.write_traces(directory / TRACES_FILE, spans)
-    parquet.write_logs(directory / LOGS_FILE, logs)
-    _write_models(
-        directory / ALERTS_FILE, sorted(contents.alerts, key=lambda a: (a.starts_at, a.fingerprint))
+    cases_dir.mkdir(parents=True, exist_ok=True)
+    directory.mkdir(mode=0o700)
+    _write_new(directory / CASE_FILE, _yaml(case.model_dump(mode="json")))
+    _write_new(directory / METRICS_FILE, parquet.metrics_bytes(series))
+    _write_new(directory / TRACES_FILE, parquet.traces_bytes(spans))
+    _write_new(directory / LOGS_FILE, parquet.logs_bytes(logs))
+    _write_new(
+        directory / ALERTS_FILE,
+        _models(sorted(contents.alerts, key=lambda alert: (alert.starts_at, alert.fingerprint))),
     )
-    _write_models(
-        directory / CHANGES_FILE, sorted(contents.changes, key=lambda c: (c.ts_latest, c.id))
+    _write_new(
+        directory / CHANGES_FILE,
+        _models(sorted(contents.changes, key=lambda change: (change.ts_latest, change.id))),
     )
-    _write_models(directory / STATUS_FILE, sorted(contents.status, key=lambda s: s.provider))
-    _write_models(
-        directory / TOPOLOGY_FILE, sorted(contents.topology, key=lambda e: (e.caller, e.callee))
+    _write_new(directory / STATUS_FILE, _models(sorted(contents.status, key=lambda s: s.provider)))
+    _write_new(
+        directory / TOPOLOGY_FILE,
+        _models(sorted(contents.topology, key=lambda edge: (edge.caller, edge.callee))),
     )
     meta = SnapshotMeta(
         format_version=FORMAT_VERSION,
@@ -137,44 +160,100 @@ def write_snapshot(
         tool_versions={"faultline": __version__, "pyarrow": parquet.PYARROW_VERSION},
         files={name: file_sha256(directory / name) for name in DATA_FILES},
     )
-    _write_text(directory / META_FILE, _json(meta.model_dump(mode="json")))
+    _write_new(directory / META_FILE, _json(meta.model_dump(mode="json")))
     return meta
 
 
 def load_snapshot(cases_dir: Path, snapshot_id: str) -> LoadedSnapshot:
-    """Load and verify a snapshot: id, manifest, every file hash, and the case."""
-    directory = snapshot_dir(cases_dir, snapshot_id)
-    if directory.is_symlink() or not directory.is_dir():
-        raise SnapshotError(f"snapshot {snapshot_id} not found in {cases_dir}")
-    meta = _parse(SnapshotMeta, _read_json(directory / META_FILE), META_FILE)
-    if meta.snapshot_id != snapshot_id:
-        raise SnapshotError(f"{META_FILE} names another snapshot")
+    """Read, verify and parse a snapshot. Each file is read once; the checks and the parsers see
+    the same bytes."""
+    checked = _checked_id(snapshot_id)
+    files = _read_snapshot_files(cases_dir, checked)
+    meta = _parse(SnapshotMeta, _load_json(files[META_FILE], META_FILE), checked, META_FILE)
+    if meta.snapshot_id != checked:
+        raise SnapshotError(f"snapshot {checked}: {META_FILE} names another snapshot")
     for name in DATA_FILES:
-        path = directory / name
-        if path.is_symlink() or not path.is_file():
-            raise SnapshotError(f"snapshot {snapshot_id}: {name} is missing")
-        if file_sha256(path) != meta.files[name]:
-            raise SnapshotError(f"snapshot {snapshot_id}: {name} does not match its manifest")
-    case = _parse(SnapshotCase, _read_yaml(directory / CASE_FILE), CASE_FILE)
-    if case.case_id != snapshot_id:
-        raise SnapshotError(f"{CASE_FILE} names another case")
+        if hashlib.sha256(files[name]).hexdigest() != meta.files[name]:
+            raise SnapshotError(f"snapshot {checked}: {name} does not match its manifest")
+    case = _parse(SnapshotCase, _load_yaml(files[CASE_FILE], CASE_FILE), checked, CASE_FILE)
+    if case.case_id != checked:
+        raise SnapshotError(f"snapshot {checked}: {CASE_FILE} names another case")
     return LoadedSnapshot(
-        directory=directory,
         case=case,
         meta=meta,
-        alerts=_parse_list(Alert, directory / ALERTS_FILE),
-        changes=_parse_list(ChangeEvent, directory / CHANGES_FILE),
-        status=_parse_list(UpstreamStatus, directory / STATUS_FILE),
-        topology=_parse_list(TopologyEdge, directory / TOPOLOGY_FILE),
+        parquet={name: files[name] for name in PARQUET_FILES},
+        alerts=_parse_list(Alert, files, checked, ALERTS_FILE),
+        changes=_parse_list(ChangeEvent, files, checked, CHANGES_FILE),
+        status=_parse_list(UpstreamStatus, files, checked, STATUS_FILE),
+        topology=_parse_list(TopologyEdge, files, checked, TOPOLOGY_FILE),
     )
 
 
 def file_sha256(path: Path) -> str:
     digest = hashlib.sha256()
     with path.open("rb") as handle:
-        for chunk in iter(lambda: handle.read(1 << 20), b""):
+        for chunk in iter(lambda: handle.read(_READ_CHUNK), b""):
             digest.update(chunk)
     return digest.hexdigest()
+
+
+def _checked_id(snapshot_id: str) -> str:
+    try:
+        return _SNAPSHOT_ID.validate_python(snapshot_id)
+    except ValidationError as error:
+        raise SnapshotError("invalid snapshot id") from error
+
+
+def _read_snapshot_files(cases_dir: Path, snapshot_id: str) -> dict[str, bytes]:
+    """The bytes of every snapshot file, read through descriptors that follow no symbolic link.
+
+    `cases_dir` comes from configuration and may itself be a link; the snapshot directory and its
+    files may not.
+    """
+    try:
+        root = os.open(cases_dir, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+    except OSError as error:
+        log.warning("snapshot.cases_dir_unreadable", cases_dir=str(cases_dir))
+        raise SnapshotError(f"snapshot {snapshot_id} not found") from error
+    try:
+        try:
+            directory = os.open(snapshot_id, _OPEN_FLAGS | os.O_DIRECTORY, dir_fd=root)
+        except OSError as error:
+            log.info("snapshot.not_found", snapshot_id=snapshot_id, cases_dir=str(cases_dir))
+            raise SnapshotError(f"snapshot {snapshot_id} not found") from error
+        try:
+            files = {META_FILE: _read_file(directory, META_FILE, MAX_TEXT_BYTES, snapshot_id)}
+            for name in DATA_FILES:
+                cap = MAX_PARQUET_BYTES if name in PARQUET_FILES else MAX_TEXT_BYTES
+                files[name] = _read_file(directory, name, cap, snapshot_id)
+            return files
+        finally:
+            os.close(directory)
+    finally:
+        os.close(root)
+
+
+def _read_file(directory: int, name: str, cap: int, snapshot_id: str) -> bytes:
+    try:
+        descriptor = os.open(name, _OPEN_FLAGS | os.O_NONBLOCK, dir_fd=directory)
+    except OSError as error:
+        raise SnapshotError(f"snapshot {snapshot_id}: {name} is missing or not a file") from error
+    try:
+        info = os.fstat(descriptor)
+        if not stat.S_ISREG(info.st_mode):
+            raise SnapshotError(f"snapshot {snapshot_id}: {name} is not a regular file")
+        if info.st_size > cap:
+            raise SnapshotError(f"snapshot {snapshot_id}: {name} is larger than {cap} bytes")
+        chunks: list[bytes] = []
+        size = 0
+        while chunk := os.read(descriptor, _READ_CHUNK):
+            size += len(chunk)
+            if size > cap:  # the file grew after fstat
+                raise SnapshotError(f"snapshot {snapshot_id}: {name} is larger than {cap} bytes")
+            chunks.append(chunk)
+        return b"".join(chunks)
+    finally:
+        os.close(descriptor)
 
 
 def _check_inside(what: str, times: list[datetime], window: TimeWindow) -> None:
@@ -183,44 +262,52 @@ def _check_inside(what: str, times: list[datetime], window: TimeWindow) -> None:
         raise SnapshotError(f"{len(outside)} {what}(s) outside the window their file covers")
 
 
-def _json(value: Any) -> str:
-    return json.dumps(value, sort_keys=True, indent=1, ensure_ascii=False) + "\n"
+def _json(value: Any) -> bytes:
+    return (json.dumps(value, sort_keys=True, indent=1, ensure_ascii=False) + "\n").encode()
 
 
-def _write_text(path: Path, text: str) -> None:
-    with path.open("x", encoding="utf-8", newline="\n") as handle:
-        handle.write(text)
+def _yaml(value: Any) -> bytes:
+    return yaml.safe_dump(value, sort_keys=True).encode()
+
+
+def _models(models: Sequence[Any]) -> bytes:
+    return _json([model.model_dump(mode="json") for model in models])
+
+
+def _write_new(path: Path, data: bytes) -> None:
+    """Create the file (never open an existing one or follow a link), write it, flush it."""
+    descriptor = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+    with os.fdopen(descriptor, "wb") as handle:
+        handle.write(data)
         handle.flush()
         os.fsync(handle.fileno())
 
 
-def _write_models(path: Path, models: Sequence[Any]) -> None:
-    _write_text(path, _json([model.model_dump(mode="json") for model in models]))
-
-
-def _read_json(path: Path) -> Any:
+def _load_json(data: bytes, name: str) -> Any:
     try:
-        return json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, ValueError) as error:
-        raise SnapshotError(f"{path.name} is missing or not valid JSON") from error
+        return json.loads(data)
+    except (ValueError, RecursionError) as error:
+        raise SnapshotError(f"{name} is not valid JSON") from error
 
 
-def _read_yaml(path: Path) -> Any:
+def _load_yaml(data: bytes, name: str) -> Any:
     try:
-        return yaml.safe_load(path.read_text(encoding="utf-8"))
-    except (OSError, yaml.YAMLError) as error:
-        raise SnapshotError(f"{path.name} is missing or not valid YAML") from error
+        return yaml.safe_load(data)
+    except (yaml.YAMLError, RecursionError) as error:
+        raise SnapshotError(f"{name} is not valid YAML") from error
 
 
-def _parse[T](model: type[T], data: Any, name: str) -> T:
+def _parse[T](model: type[T], data: Any, snapshot_id: str, name: str) -> T:
     try:
         return TypeAdapter(model).validate_python(data)
-    except ValidationError as error:
-        raise SnapshotError(f"{name} is invalid ({error.error_count()} errors)") from error
+    except (ValidationError, RecursionError) as error:
+        raise SnapshotError(f"snapshot {snapshot_id}: {name} is invalid") from error
 
 
-def _parse_list[T](model: type[T], path: Path) -> tuple[T, ...]:
-    data = _read_json(path)
+def _parse_list[T](
+    model: type[T], files: Mapping[str, bytes], snapshot_id: str, name: str
+) -> tuple[T, ...]:
+    data = _load_json(files[name], name)
     if not isinstance(data, list):
-        raise SnapshotError(f"{path.name} must hold a JSON list")
-    return tuple(_parse(model, item, path.name) for item in data)
+        raise SnapshotError(f"snapshot {snapshot_id}: {name} must hold a JSON list")
+    return tuple(_parse(model, item, snapshot_id, name) for item in data)

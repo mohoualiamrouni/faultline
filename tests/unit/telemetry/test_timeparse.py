@@ -1,6 +1,8 @@
 """Timestamps at the backend edges (CLAUDE.md rule 13): normalized to UTC or rejected."""
 
+import time
 from datetime import UTC, datetime, timedelta, timezone
+from typing import Any
 
 import pytest
 from hypothesis import given
@@ -88,3 +90,42 @@ def test_unix_roundtrips(moment: datetime) -> None:
     assert tp.from_unix_seconds(repr(tp.to_unix_seconds(moment))) - moment < timedelta(
         microseconds=2
     )
+
+
+# Security review of slice 2, finding 5: every input parses or raises TimestampError, fast.
+@pytest.mark.parametrize(
+    ("parser", "value"),
+    [
+        (tp.from_unix_seconds, "1e999999999"),
+        (tp.from_unix_seconds, "1e999990"),
+        (tp.from_unix_seconds, "1e20"),
+        (tp.from_unix_seconds, 1e300),
+        (tp.from_unix_seconds, -1),
+        (tp.from_unix_seconds, None),
+        (tp.from_unix_millis, "9" * 30),
+        (tp.from_unix_nanos, "9" * 30),
+        (tp.from_unix_nanos, None),
+        (tp.from_unix_nanos, 1.5),
+        (tp.from_unix_nanos, -5),
+        (tp.from_iso8601, "0001-01-01T00:00:00+01:00"),
+        (tp.from_iso8601, "9999-12-31T23:30:00-01:00"),
+        (tp.from_iso8601, 123),
+        (tp.from_iso8601, "2026-09-27T12:00:00Z" + " " * 100),
+    ],
+)
+def test_hostile_values_raise_timestamp_error(parser: Any, value: Any) -> None:
+    started = time.perf_counter()
+    with pytest.raises(TimestampError):
+        parser(value)
+    assert time.perf_counter() - started < 0.05
+
+
+@given(st.one_of(st.text(max_size=60), st.integers(), st.floats(), st.none(), st.booleans()))
+def test_any_input_parses_or_raises_timestamp_error(value: Any) -> None:
+    for parser in (tp.from_unix_seconds, tp.from_unix_millis, tp.from_unix_nanos, tp.from_iso8601):
+        try:
+            parsed = parser(value)
+        except TimestampError:
+            continue
+        assert tp.EARLIEST <= parsed <= tp.LATEST
+        assert parsed.tzinfo is UTC

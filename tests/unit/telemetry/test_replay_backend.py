@@ -139,8 +139,6 @@ def test_a_tampered_snapshot_is_refused(tmp_path: Path) -> None:
         ReplayBackend.open(tmp_path, fixture.SNAPSHOT_ID)
 
 
-async def test_the_database_cannot_read_files_after_loading(backend: ReplayBackend) -> None:
-    with pytest.raises(Exception, match="disabled"):
+async def test_only_the_fixed_statements_run(backend: ReplayBackend) -> None:
+    with pytest.raises(ValueError, match="fixed statements"):
         await backend._query("SELECT * FROM read_csv('/etc/hostname')", {})
-    with pytest.raises(Exception, match="configuration"):
-        await backend._query("SET enable_external_access = true", {})
