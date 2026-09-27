@@ -16,14 +16,16 @@ from tests.fixtures import redaction_corpus as corpus
 # The output of each released version on the corpus. A change to a released version fails here:
 # add a version instead (never edit one), then pin its hash below.
 GOLDEN = {
-    "1": "1e7acdb6365e8b2f8fed1ab602df177e7cf4557ba998475dcb092c138f2e749d",
-    "2": "ec9d8739c061b04f144964689359a1d5542cb78d87769bf0c074df79cc3cfa02",
+    "1": "294480c677b5243ed70041c47ef50bf0bc32f895cb7f959165e4b02cd8925aa1",
+    "2": "9c6f3bfe904e463001b4161ebcd1c9b460c06fc332b1cd4f8c90f8bf048cd583",
+    "3": "d152a212ac336605a217409c5ac66ae40036417eb3d0c44c4269dd7c9b168148",
 }
 # The definition of each released version: pattern sources, flags, constants, Unicode version.
 # Catches an edit the corpus does not exercise (security review of slice 4, finding 6).
 DEFINITIONS = {
     "1": "844b662c64e3a4fdbdfb65be6cc745c9221cb90f668e0e846b834b6450e2a249",
     "2": "e734a20711afc9b656f9fe86cd05da0737283cc3b0900e29d1cdadca0629984a",
+    "3": "dc2a304ce6ff778dbe8e694ddb9b28b3c94fcca0f7a691942048b0bcac954684",
 }
 
 
@@ -53,10 +55,17 @@ def test_unknown_version_is_refused() -> None:
 FAILURES = {
     "1": {"key-glpat": 200, "pem-block": 200, "high-entropy-20-64": 200, "hex-32": 200,
           "hex-40": 200, "hex-64": 200, "card-plain": 200, "card-spaced": 200,
-          "card-dashed": 200, "email-idn": 200, "attr-sensitive-key": 200, "token-counter": 330},
+          "card-dashed": 200, "email-idn": 200, "attr-sensitive-key": 200,
+          "hex-after-key-word": 167, "short-token-in-context": 167, "password-shapes": 133,
+          "token-counter": 330},
     "2": {"key-glpat": 171, "pem-block": 80, "high-entropy-20-64": 54, "hex-32": 200,
-          "hex-40": 200, "hex-64": 200, "email-idn": 200, "hash-base64": 330,
-          "uuid-digits-only": 30},
+          "hex-40": 200, "hex-64": 200, "email-idn": 200, "hex-after-key-word": 167,
+          "short-token-in-context": 164, "password-shapes": 133, "hash-base64": 330,
+          "uuid-digits-only": 30, "identifier-acronym": 1, "value-position-plain": 1,
+          "digest-bare-base64": 57},
+    "3": {"high-entropy-20-64": 54, "hex-32": 200, "hex-40": 200, "hex-64": 200,
+          "email-idn": 200, "short-token-in-context": 1, "uuid-digits-only": 30,
+          "identifier-acronym": 1, "word-then-value": 82, "value-position-plain": 1},
 }  # fmt: skip
 
 

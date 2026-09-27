@@ -11,6 +11,7 @@ from hypothesis import strategies as st
 
 from faultline.security.redaction import REDACTED, REDACTION_VERSIONS, redact_pii, redact_secrets
 
+PEM_BEGIN = "-----" + "BEGIN"  # split so the private key hook does not fire
 _START = r"(?<![A-Za-z0-9])"
 _WORDS = r"(?:password|passwd|secret|token|api[_-]?key|access[_-]?key|private[_-]?key|credential)"
 M0_KEY_VALUE = re.compile(
@@ -63,6 +64,13 @@ HOSTILE = [
     "://a:" * 20_000,
     "password" * 12_000,
     "a%40" * 25_000,
+    "token " * 16_000,  # version 3: a secret word followed by a space, over and over
+    "api key aB3" * 9_000,
+    f"{PEM_BEGIN} RSA PRIVATE KEY-----" * 3_000,  # BEGIN lines with no END
+    "aB3dE5fG7h" * 10_000,  # one 100 KB token for the shape rule
+    f"{PEM_BEGIN} PRIVATE KEY-----\n" + "A" * 20 + "\n-----END PUBLIC KEY-----" * 2_000,
+    "password\n" * 12_000,
+    "credentials a:" * 7_000,
 ]
 
 
@@ -72,3 +80,28 @@ def test_hostile_input_of_100_kb_is_redacted_quickly(version: str, text: str) ->
     started = time.perf_counter()
     REDACTION_VERSIONS[version].text(text)
     assert time.perf_counter() - started < 2.0
+
+
+GROWTH_SHAPES = [
+    f"{PEM_BEGIN} PRIVATE KEY-----",  # quadratic in the version 3 draft (security re-review)
+    f"{PEM_BEGIN} RSA PRIVATE KEY-----\n" + "A" * 20 + "\n",
+    "password S3cr3t!Pass ",
+    "auth " + "a1" * 10 + " ",
+]
+
+
+@pytest.mark.parametrize("version", sorted(REDACTION_VERSIONS))
+@pytest.mark.parametrize("unit", GROWTH_SHAPES, ids=lambda unit: repr(unit[:8]))
+def test_time_grows_linearly_from_100_kb_to_1_mb(version: str, unit: str) -> None:
+    """Ten times the input may take at most twenty times as long (quadratic would be a hundred)."""
+    rules = REDACTION_VERSIONS[version]
+
+    def seconds(size: int) -> float:
+        text = unit * (size // len(unit))
+        started = time.perf_counter()
+        rules.text(text)
+        return time.perf_counter() - started
+
+    small = min(seconds(100_000) for _ in range(3))
+    large = seconds(1_000_000)
+    assert large < max(20 * small, 0.5)

@@ -17,6 +17,7 @@ from faultline.domain.errors import (
     ToolPermissionDenied,
 )
 from faultline.llm.budgets import BudgetTracker
+from faultline.security.redaction import REDACTION_VERSION
 from faultline.telemetry.replay.backend import ReplayBackend
 from faultline.tools.catalog import default_registry
 from faultline.tools.evidence import InMemoryEvidenceSink, canonical_bytes, sha256_hex
@@ -56,7 +57,7 @@ async def test_every_call_writes_one_evidence_row(
         assert row.digest == result.digest
         assert row.investigation_id == "inv-1"
         assert row.agent == "cli"
-        assert row.redaction_version == "2"
+        assert row.redaction_version == REDACTION_VERSION
         assert row.query.backend == "replay"
         assert row.query.snapshot_id == fixture.SNAPSHOT_ID
         assert row.id.startswith("ev_")

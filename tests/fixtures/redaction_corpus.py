@@ -19,19 +19,21 @@ names, ULIDs and evidence ids, and real messages from the pinned demo source (3.
 Secrets are assembled at run time from a prefix and deterministic characters, so the repository
 holds no string a secret scanner would flag.
 
-`python -m tests.fixtures.redaction_corpus` prints, per version and category, the count, the rate
-and its 95 percent Wilson interval: the table in docs/RESULTS.md.
+`python -m tests.fixtures.redaction_corpus [--eval]` prints, per version and category, the count,
+the rate and its 95 percent Wilson interval, on the development corpus (default) or the
+evaluation corpus: the tables in docs/RESULTS.md.
 """
 
 import hashlib
 import string
 import sys
+from collections import Counter
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from functools import cache, partial
 from typing import Final
 
-from faultline.evals.stats import wilson_interval
+from faultline.evals.stats import holm, mcnemar_exact, wilson_interval
 from faultline.security.redaction import REDACTION_VERSIONS, Redactor, luhn_valid
 
 PER_CATEGORY: Final = 200
@@ -50,6 +52,23 @@ class Case:
     text: str = ""
     attrs: dict[str, str] = field(default_factory=dict)
     secrets: tuple[str, ...] = ()  # substrings that must not survive; empty for a negative
+    template: str = ""  # the line shape the case was built from: cases sharing one are not
+    # independent evidence about a rule that decides by shape (eval audit of version 3)
+
+
+# The corpus seed. "" is the development corpus, on which redaction rules were diagnosed and tuned;
+# `EVAL_SEED` builds the evaluation corpus, never used while tuning (CLAUDE.md rule 8). Same
+# generator, other values. `EVAL_SEED_DRAFT` measured a first draft of version 3; the eval audit
+# then found shapes it could not see, the draft was revised on the development corpus, and that
+# seed became unusable as held-out data: it is kept only to reproduce the recorded draft result.
+DEV_SEED: Final = ""
+EVAL_SEED_DRAFT: Final = "eval-2026-09-27"
+EVAL_SEED: Final = "eval-2026-09-27-b"
+_seed = DEV_SEED
+
+
+def _key(seed: str) -> str:
+    return seed if not _seed else f"{_seed}|{seed}"
 
 
 def chars(seed: str, alphabet: str, length: int) -> str:
@@ -57,7 +76,7 @@ def chars(seed: str, alphabet: str, length: int) -> str:
     out: list[str] = []
     counter = 0
     while len(out) < length:
-        digest = hashlib.sha256(f"{seed}:{counter}".encode()).digest()
+        digest = hashlib.sha256(f"{_key(seed)}:{counter}".encode()).digest()
         out.extend(alphabet[byte % len(alphabet)] for byte in digest)
         counter += 1
     return "".join(out[:length])
@@ -65,13 +84,14 @@ def chars(seed: str, alphabet: str, length: int) -> str:
 
 def number(seed: str, low: int, high: int) -> int:
     """A deterministic integer in [low, high]."""
-    value = int.from_bytes(hashlib.sha256(seed.encode()).digest()[:8], "big")
+    value = int.from_bytes(hashlib.sha256(_key(seed).encode()).digest()[:8], "big")
     return low + value % (high - low + 1)
 
 
 def card(prefix: str, length: int, seed: str) -> str:
     """A Luhn-valid card number with the given issuer prefix and length."""
-    body = prefix + "".join(str(int(c, 16) % 10) for c in hashlib.sha256(seed.encode()).hexdigest())
+    digest = hashlib.sha256(_key(seed).encode()).hexdigest()
+    body = prefix + "".join(str(int(c, 16) % 10) for c in digest)
     body = body[: length - 1]
     check = next(str(d) for d in range(10) if luhn_valid(body + str(d)))
     return body + check
@@ -89,7 +109,8 @@ LINES: Final = (  # demo-shaped carriers for a planted value
 
 def planted(category: str, index: int, secret: str, *, line: str | None = None) -> Case:
     template = line or LINES[index % len(LINES)]
-    return Case(category, f"{category}-{index}", template.format(x=secret), secrets=(secret,))
+    return Case(category, f"{category}-{index}", template.format(x=secret), secrets=(secret,),
+                template=template)  # fmt: skip
 
 
 def _planted_key(category: str, make_key: Callable[[int], str], index: int) -> Case:
@@ -149,8 +170,54 @@ def _sensitive_attr(i: int) -> Case:
                 attrs={key: value, "http.status_code": "500"}, secrets=(value,))  # fmt: skip
 
 
+_ASCII_DOMAINS: Final = ("example.com", "corp.io", "mail.org")
+_IDN_NAMES: Final = ("anna", "josé", "müller", "li")
 _IDN_DOMAINS: Final = ("bücher.example", "пример.рф", "例子.广告", "exämple.de", "café.fr")
 _NAMES: Final = ("alice", "bob.martin", "c.dupont", "ops-team", "x_y")
+
+
+_KEY_WORD_LINES: Final = (
+    "auth_token {x}", "secret {x}", "api key {x}", "password {x} rejected",
+    "using access key {x}", "refresh token: {x}",
+)  # fmt: skip
+
+
+def _hex_after_key_word(i: int) -> Case:
+    """A hexadecimal secret written after a secret-named word, without `=` (eval audit of the
+    enlarged corpus): the value rule keeps hexadecimal, so only the word can catch it."""
+    return planted("hex-after-key-word", i, chars(f"hk{i}", HEX, (32, 40, 64)[i % 3]),
+                   line=_KEY_WORD_LINES[i % len(_KEY_WORD_LINES)])  # fmt: skip
+
+
+_CONTEXT_LINES: Final = (
+    "api key: {x}", 'password "{x}"', "auth_token={x}", "session token {x}",
+    "secret key = {x}", "Authorization: Token {x}",
+)  # fmt: skip
+
+
+def _short_token_in_context(i: int) -> Case:
+    """A short random token (16 to 24 characters) after a secret-named word or key: the case
+    the entropy limit misses and context should catch (owner's decision on version 3)."""
+    token = chars(f"st{i}", ALNUM, 16 + i % 9)
+    return planted("short-token-in-context", i, token,
+                   line=_CONTEXT_LINES[i % len(_CONTEXT_LINES)])  # fmt: skip
+
+
+_PASSWORD_LINES: Final = (
+    "password: {x}", "credentials admin:{x}", "pwd '{x}'", "login failed, password {x}",
+    "PASSWORD={x}", "api key {x}",
+)  # fmt: skip
+
+
+def _password_shape(i: int) -> Case:
+    """Human-chosen password shapes: a word, digits and a symbol (security review of the
+    version 3 draft: `P@ssw0rd!` and `credentials admin:S3cretPass` leaked)."""
+    word = ("Summer", "hunter", "Welcome", "Dragon", "letmein", "Spring")[i % 6]
+    digits = str(number(f"pd{i}", 10, 9999))
+    symbol = "!@#$%&*"[i % 7]
+    shape = (word + digits + symbol, word[0] + symbol + word[1:] + digits, symbol + word + digits)
+    return planted("password-shapes", i, shape[i % 3],
+                   line=_PASSWORD_LINES[i % len(_PASSWORD_LINES)])  # fmt: skip
 
 
 def positives() -> list[Case]:
@@ -195,16 +262,23 @@ def positives() -> list[Case]:
     cases += _generate(
         "email-ascii",
         lambda i: planted(
-            "email-ascii", i, f"{_NAMES[i % 5]}{i}@{('example.com', 'corp.io', 'mail.org')[i % 3]}"
+            "email-ascii",
+            i,
+            f"{_NAMES[i % 5]}{chars(f'ea{i}', HEX, 4)}@{_ASCII_DOMAINS[i % 3]}",
         ),
     )
     cases += _generate(
         "email-idn",
         lambda i: planted(
-            "email-idn", i, f"{('anna', 'josé', 'müller', 'li')[i % 4]}{i}@{_IDN_DOMAINS[i % 5]}"
+            "email-idn",
+            i,
+            f"{_IDN_NAMES[i % 4]}{chars(f'ei{i}', HEX, 4)}@{_IDN_DOMAINS[i % 5]}",
         ),
     )
     cases += _generate("attr-sensitive-key", _sensitive_attr)
+    cases += _generate("hex-after-key-word", _hex_after_key_word)
+    cases += _generate("short-token-in-context", _short_token_in_context)
+    cases += _generate("password-shapes", _password_shape)
     return cases
 
 
@@ -227,9 +301,16 @@ def _negative(
     category: str,
     make: Callable[[int], str],
     attrs: Callable[[int], dict[str, str]] | None = None,
+    templates: int = 1,
 ) -> list[Case]:
     return [
-        Case(category, f"{category}-{i}", make(i), attrs=attrs(i) if attrs else {})
+        Case(
+            category,
+            f"{category}-{i}",
+            make(i),
+            attrs=attrs(i) if attrs else {},
+            template=f"{category}#{i % templates}",
+        )
         for i in range(NEGATIVE_PER_CATEGORY)
     ]
 
@@ -261,8 +342,10 @@ def negatives() -> list[Case]:
     cases += _negative("ipv6", lambda i: "peer " + ":".join(
         chars(f"v6{i}:{j}", HEX, 4) for j in range(8)))  # fmt: skip
     cases += _negative("version", lambda i: (
-        f"v{i % 4}.{i % 17}.{i % 9}", f"ghcr.io/open-telemetry/demo:3.1.{i}-checkout",
-        f"1.{i}.0-rc.{i % 5}+build.{i}")[i % 3] + " deployed")  # fmt: skip
+        f"v{number(f'va{i}', 0, 9)}.{number(f'vb{i}', 0, 40)}.{number(f'vc{i}', 0, 20)}",
+        f"ghcr.io/open-telemetry/demo:3.1.{number(f'vd{i}', 0, 999)}-checkout",
+        f"1.{number(f've{i}', 0, 99)}.0-rc.{i % 5}+build.{number(f'vf{i}', 0, 9999)}",
+    )[i % 3] + " deployed", templates=3)  # fmt: skip
     cases += _negative("pod-name", lambda i: (
         f"pod {('checkout', 'cart', 'frontend-proxy')[i % 3]}-{chars(f'rs{i}', pod_alphabet, 10)}"
         f"-{chars(f'pd{i}', pod_alphabet, 5)} restarted"))  # fmt: skip
@@ -276,9 +359,103 @@ def negatives() -> list[Case]:
         "http.status_code": str(number(f"sc{i}", 200, 599)),
         "app.order.id": chars(f"oid{i}", ALNUM, 10),
         "rpc.method": ("PlaceOrder", "Charge", "GetCart")[i % 3]})  # fmt: skip
+    cases += _negative("identifier", _identifier)
+    cases += _negative("log-prose", _prose, templates=len(_PROSE))
+    # Shapes found by the eval audit of the version 3 draft, added to both corpora before the
+    # revision: they are where a context rule can over-mask.
+    cases += _negative("identifier-acronym", _acronym_identifier)
+    cases += _negative("word-then-value", _word_then_value, templates=len(_WORD_THEN))
+    cases += _negative("value-position-plain", _value_position_plain, templates=4)
+    cases += _negative("digest-bare-base64", lambda i: (
+        f"Content-MD5: {chars(f'md{i}', BASE64, 22)}==",
+        f'ETag: "{chars(f"et{i}", BASE64, 27)}="',
+    )[i % 2], templates=2)  # fmt: skip
     # The distinct real messages of the pinned demo source: n is the number of distinct lines.
     cases += [Case("demo-line", f"demo-line-{i}", line) for i, line in enumerate(_DEMO_LINES)]
     return cases
+
+
+_WORDS: Final = (
+    "Order", "Product", "Catalog", "Checkout", "Payment", "Cart", "Http", "Grpc", "Service",
+    "Handler", "Client", "Request", "Response", "Cache", "Queue",
+)  # fmt: skip
+
+
+def _identifier(i: int) -> str:
+    """Mixed-case identifiers with digits, as class, method and message names appear in logs
+    and stack traces (`OrderServiceV2Handler`, `getCart2`): an entropy rule must keep them."""
+    parts = [
+        _WORDS[number(f"iw{i}:{j}", 0, len(_WORDS) - 1)] for j in range(number(f"in{i}", 2, 4))
+    ]
+    name = "".join(parts) + ("V" + str(i % 3 + 1) if i % 2 else str(number(f"id{i}", 2, 2025)))
+    if i % 3 == 0:
+        name = name[0].lower() + name[1:]
+    return f"at {name}.{('handle', 'process', 'call')[i % 3]}(line {i % 400})"
+
+
+_PROSE: Final = (
+    "password verification failed for user {n}",
+    "token refresh scheduled in {n}s",
+    "api key rotated successfully after {n} days",
+    "authorization header missing on request {n}",
+    "secret manager unavailable, retry {n}",
+    "cookie consent accepted by visitor {n}",
+    "access key permissions checked in {n} ms",
+    "credentials expired at attempt {n}",
+)
+
+
+def _prose(i: int) -> str:
+    """Log prose that names secrets without containing one: a key-word rule must keep it."""
+    return _PROSE[i % len(_PROSE)].format(n=number(f"pr{i}", 1, 99_999))
+
+
+_ACRONYMS: Final = ("S3", "OAuth2", "K8s", "Http2", "Base64", "Sha256", "Utf8", "Json", "V1",
+                     "V2beta1", "Ipv6", "Tls13")  # fmt: skip
+_NOUNS: Final = ("Client", "Token", "Provider", "Decoder", "Handler", "Pod", "Status", "Url",
+                 "Reader", "Cache", "Signer", "Config")  # fmt: skip
+
+
+def _acronym_name(i: int, tag: str) -> str:
+    count = number(f"{tag}n{i}", 3, 5)
+    pools = (_ACRONYMS, _NOUNS)
+    return "".join(pools[j % 2][number(f"{tag}{i}:{j}", 0, 11)] for j in range(count))
+
+
+def _acronym_identifier(i: int) -> str:
+    """Identifiers built from acronyms with digits (`S3ClientV2Base64Url`), where character
+    classes change often: the hardest negatives for a shape rule."""
+    return f"at {_acronym_name(i, 'ac')}.{('call', 'handle', 'apply')[i % 3]}(x)"
+
+
+_WORD_THEN: Final = (
+    "auth {ts}", "token {ms} issued", "password {ident} failed", "token expires {ts}",
+    "secret rotation at {s}", "api key {ident} loaded", "credentials {ts} expired",
+    "cookie {ms} set",
+)  # fmt: skip
+
+
+def _word_then_value(i: int) -> str:
+    """A secret-named word followed by a value that is not a secret: a timestamp, an epoch
+    number, an identifier (eval audit of the version 3 draft: `auth 2026-09-27T12:15:00Z`)."""
+    epoch = 1_790_000_000 + number(f"wt{i}", 0, 10**7)
+    month, day = number(f"mo{i}", 1, 12), number(f"dy{i}", 1, 28)
+    hour, minute = number(f"hr{i}", 0, 23), number(f"mi{i}", 0, 59)
+    ts = f"2026-{month:02d}-{day:02d}T{hour:02d}:{minute:02d}:00Z"
+    return _WORD_THEN[i % len(_WORD_THEN)].format(
+        ts=ts, ms=epoch * 1000 + number(f"wm{i}", 0, 999), s=epoch, ident=_acronym_name(i, "wi")
+    )
+
+
+def _value_position_plain(i: int) -> str:
+    """A value after `:` or `=` that is not a secret."""
+    uuid = "-".join(chars(f"vu{i}:{j}", HEX, n) for j, n in enumerate((8, 4, 4, 4, 12)))
+    return (
+        f"k8s.pod.uid:{uuid}",
+        f"handler={_acronym_name(i, 'vh')}",
+        f"service.version:{_acronym_name(i, 'vv')}",
+        f"region={('eu-west-1', 'us-east-2', 'ap-south-1')[i % 3]} zone=b{number(f'vz{i}', 1, 9)}",
+    )[i % 4]
 
 
 _COUNTERS: Final = (
@@ -290,13 +467,30 @@ _COUNTERS: Final = (
 
 
 @cache
+def _cases(seed: str) -> tuple[tuple[Case, ...], tuple[Case, ...]]:
+    global _seed
+    previous, _seed = _seed, seed
+    try:
+        return tuple(positives()), tuple(negatives())
+    finally:
+        _seed = previous
+
+
+_corpus_seed = DEV_SEED
+
+
+def use_corpus(seed: str) -> None:
+    """Select the corpus the functions below read: `DEV_SEED` (default) or `EVAL_SEED`."""
+    global _corpus_seed
+    _corpus_seed = seed
+
+
 def _positives() -> tuple[Case, ...]:
-    return tuple(positives())
+    return _cases(_corpus_seed)[0]
 
 
-@cache
 def _negatives() -> tuple[Case, ...]:
-    return tuple(negatives())
+    return _cases(_corpus_seed)[1]
 
 
 def apply(rules: Redactor, case: Case) -> str:
@@ -317,6 +511,21 @@ def over_masked(rules: Redactor) -> list[str]:
     return [c.name for c in _negatives() if apply(rules, c) != _before(c)]
 
 
+def failures(rules: Redactor) -> set[str]:
+    """Names of the failing cases: leaks among positives, changes among negatives."""
+    return set(leaks(rules)) | set(over_masked(rules))
+
+
+def categories() -> dict[str, str]:
+    """Case name -> its category: for paired comparisons."""
+    return {case.name: case.category for case in (*_positives(), *_negatives())}
+
+
+def templates() -> dict[str, tuple[str, str]]:
+    """Case name -> (category, template): to report failures per template."""
+    return {case.name: (case.category, case.template) for case in (*_positives(), *_negatives())}
+
+
 def rates(rules: Redactor) -> dict[str, tuple[int, int]]:
     """Per category: (failures, cases). A failure is a leak for a positive category and a change
     for a negative one."""
@@ -333,7 +542,25 @@ def output_sha256(rules: Redactor) -> str:
     return hashlib.sha256(joined.encode()).hexdigest()
 
 
+def compare(first: Redactor, second: Redactor) -> dict[str, tuple[int, int, float]]:
+    """Per category with any discordant case: (failed only with `first`, failed only with
+    `second`, Holm-adjusted exact McNemar p) (EVALS section 4)."""
+    failed_first, failed_second = failures(first), failures(second)
+    category = categories()
+    only_first = Counter(category[name] for name in failed_first - failed_second)
+    only_second = Counter(category[name] for name in failed_second - failed_first)
+    tested = {
+        name: mcnemar_exact(only_first[name], only_second[name])
+        for name in set(only_first) | set(only_second)
+    }
+    adjusted = holm(tested)
+    return {name: (only_first[name], only_second[name], adjusted[name]) for name in adjusted}
+
+
 def main() -> None:
+    seeds = {"--eval": EVAL_SEED, "--eval-draft": EVAL_SEED_DRAFT}
+    if sys.argv[1:2] and sys.argv[1] in seeds:
+        use_corpus(seeds[sys.argv[1]])
     positive = {case.category for case in _positives()}
     for version, rules in REDACTION_VERSIONS.items():
         sys.stdout.write(f"version {version}\n")
@@ -344,6 +571,11 @@ def main() -> None:
                 f"  {category:22s} {kind:9s} {bad:4d}/{total:<4d} {100 * bad / total:5.1f}%"
                 f"  [{100 * low:5.1f}%, {100 * high:5.1f}%]\n"
             )
+    sys.stdout.write("version 2 against version 3 (only v2 fails, only v3 fails, Holm p)\n")
+    for category, (only_first, only_second, p) in sorted(
+        compare(REDACTION_VERSIONS["2"], REDACTION_VERSIONS["3"]).items()
+    ):
+        sys.stdout.write(f"  {category:22s} {only_first:4d} {only_second:4d}  p={p:.1e}\n")
 
 
 if __name__ == "__main__":

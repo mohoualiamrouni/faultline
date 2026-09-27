@@ -8,11 +8,21 @@ version, so a better redactor never changes the hash of an old full result. `RED
 maps each released version to a frozen `Redactor`; a released version is never edited (a golden
 hash per version over the test corpus fails if it is), a change adds a version.
 - "1": the M0 rules: secret-shaped values (`redact_secrets`) and e-mail addresses (`redact_pii`).
-- "2" (current): "1" plus payment card numbers that pass the Luhn check, values under keys that
-  name a card, CVV or e-mail, and high-entropy base64-like tokens (4.5 bits per character, the
-  default of detect-secrets, REFERENCES 33). Attribute maps are also redacted by key name.
-  Hexadecimal tokens are kept on purpose: trace ids, span ids and hashes are hexadecimal and are
-  what an investigation follows. The over-masking rate on the corpus measures this choice.
+- "2": "1" plus payment card numbers that pass the Luhn check, values under keys that name a
+  card, CVV or e-mail, and high-entropy base64-like tokens (4.5 bits per character, the default
+  of detect-secrets, REFERENCES 33). Attribute maps are also redacted by key name. Hexadecimal
+  tokens are kept on purpose: trace ids, span ids and hashes are hexadecimal and are what an
+  investigation follows. The over-masking rate on the corpus measures this choice.
+- "3" (current): "2" plus context, from the causes measured on the development corpus (owner's
+  decision, 2026-09-27): whole PEM private key blocks (BEGIN to END; without an END line, the
+  BEGIN line and the base64 lines that follow); the GitLab `glpat-` prefix; a value after a
+  secret-named word, with spaces, `=` or `:` and an optional quote (`api key: <token>`,
+  `password "P@ssw0rd!"`, `auth_token <hex>`), masked when the value itself looks like a secret
+  (`looks_like_secret_value`) and the word is not a measurement (`token_count 1200`); and the
+  version 2 entropy rule without masking base64 digests (an algorithm prefix with the digest's
+  exact length, or a digest header just before). Short random tokens with no secret context are
+  still kept: nothing tells them from an identifier (the draft's context-free shape rule masked
+  43 percent of acronym identifiers, see docs/RESULTS.md).
 
 Every rule runs in linear time (security review of slice 4, finding 1). The `key=value` rule of
 version 1 was a backtracking regular expression, cubic on text such as `token.token.token...`;
@@ -22,6 +32,7 @@ version's behavior is pinned twice: a hash of its output on the corpus and a has
 definition (`Redactor.definition`: pattern sources, flags, constants, the Unicode version).
 """
 
+import itertools
 import math
 import re
 import unicodedata
@@ -283,13 +294,227 @@ _V2_DEFINITION = _describe(
     "attribute keys: NFKC, Cf and Cc removed", unicodedata.unidata_version,
 )  # fmt: skip
 
+# Version 3 additions.
+PRIVATE_KEY_MARKER: Final = "[PRIVATE_KEY]"  # no space, so no later rule reads half of it
+_PEM_BEGIN = re.compile(r"(?i)-----BEGIN ([A-Z0-9 ]{0,40}PRIVATE KEY(?: BLOCK)?)-----")
+_PEM_GAP = r"(?:[ \t\r\n]|\\[rn]){0,8}"  # a real or JSON-escaped line break, bounded
+# Armor headers of an encrypted PEM or a PGP block. No quote or backslash, so a header cannot
+# reach past the string value it sits in.
+_PEM_HEADER_LINE = re.compile(
+    rf"{_PEM_GAP}(?:Proc-Type|DEK-Info|Version|Comment|Hash|Charset):[^\r\n\\\"]{{0,80}}"
+)
+_PEM_BODY_LINE = re.compile(rf"{_PEM_GAP}[A-Za-z0-9+/=]{{16,}}")
+_PEM_LAST_LINE = re.compile(rf"{_PEM_GAP}[A-Za-z0-9+/=]{{1,15}}")  # short final line, checksum
+_PEM_END = re.compile(rf"(?i){_PEM_GAP}-----END ([A-Z0-9 ]{{0,40}}PRIVATE KEY(?: BLOCK)?)-----")
+_V3_PROVIDER_KEYS: tuple[tuple[re.Pattern[str], str], ...] = (
+    *_PROVIDER_KEYS,
+    (re.compile(rf"{_START}glpat-[A-Za-z0-9_-]{{20,}}"), REDACTED),
+)
+# A secret-named word (also after a lower-case letter in camelCase: `userPassword`), an optional
+# name suffix, a separator (spaces or tabs, `=` or `:`, or one line break), an optional opening
+# quote or bracket, then the value: everything up to a space, quote, bracket or delimiter.
+_V3_WORD_VALUE = re.compile(
+    r"(?i)(?:(?<![a-z])|(?-i:(?<=[a-z])(?=[A-Z])))"
+    r"(?P<word>token|secret|password|passwd|pwd|api[_ -]?key|access[_ -]?key|private[_ -]?key"
+    r"|authorization|auth|credentials?|creds|cookie)(?:[_ -]?key)?(?![a-z])"
+    r"(?P<suffix>[A-Za-z0-9_.-]{0,32})"
+    r"(?P<separator>[ \t]{1,64}|[ \t]{0,64}[=:][ \t]{0,64}|[ \t]{0,8}(?:\r?\n|\\n)[ \t]{0,8})"
+    r"[\"'`(\[{]?(?P<value>[^\s\"'`<>,;()\[\]{}]{8,})"
+)
+# Name suffixes that make the word a measurement or a label, not a secret: `token_count 1200`,
+# `auth-service 00f067aa0ba902b7`.
+_NOT_SECRET_SUFFIX = re.compile(
+    r"(?i)[_.-]?(?:counts?|total|ms|secs?|seconds|bytes|size|len|length|type|name|ids?"
+    r"|expiry|expires|ttl|usage|limit|service|svc|server|client|span|trace)$"
+)
+_PASSWORD_WORDS: Final = frozenset({"password", "passwd", "pwd"})
+_CREDENTIAL_WORDS: Final = frozenset({"credential", "credentials", "creds"})
+_ISO_TIMESTAMP = re.compile(r"\d{4}-\d{2}-\d{2}(?:[T ]\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?)?"
+                            r"(?:Z|[+-]\d{2}:?\d{2})?")  # fmt: skip
+_CLF_TIMESTAMP = re.compile(r"\d{2}/[A-Za-z]{3}/\d{4}:\d{2}:\d{2}:\d{2}(?:[+-]\d{4})?")
+_IPV4 = re.compile(r"(?:\d{1,3}\.){3}\d{1,3}(?::\d{1,5})?")
+_SEMVER = re.compile(r"v?\d+(?:\.\d+)+(?:[-+][0-9A-Za-z.+-]*)?")
+_UUID = re.compile(r"[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}")
+# A nested `name=value`: the version 2 key rule already masks it when the name is secret-named.
+_NESTED_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_.-]{0,63}=")
+_USER_PASS = re.compile(r"[^:]{1,256}:[^:]{1,4096}")
+_SECRET_SYMBOLS: Final = frozenset("@!$#%^&*+/=")
+_V3_TOKEN = re.compile(r"(?<![A-Za-z0-9+/_=-])[A-Za-z0-9+/_=-]{20,}(?![A-Za-z0-9+/_=-])")
+# Base64 digests: an algorithm prefix with the exact digest length (as in subresource
+# integrity), or a digest header or field name just before a value of a base64 digest length.
+_DIGEST = re.compile(
+    r"(?i)(?:sha1-[A-Za-z0-9+/]{27}=|sha256-[A-Za-z0-9+/]{43}=|sha384-[A-Za-z0-9+/]{64}"
+    r"|sha512-[A-Za-z0-9+/]{86}==|md5-[A-Za-z0-9+/]{22}==)"
+)
+_DIGEST_CONTEXT = re.compile(
+    r"(?i)(?<![A-Za-z0-9])(?:content-md5|etag|digest|integrity|checksum|hash|sha\d{1,3}|md5)"
+    r"[\"']?\s*[:=]?\s*\"?$"
+)
+_DIGEST_NAME_VALUE = re.compile(r"(?P<name>[A-Za-z][A-Za-z0-9_.-]{0,31})=(?P<value>.+)")
+BASE64_DIGEST_LENGTHS: Final = frozenset({22, 24, 27, 28, 43, 44, 64, 86, 88})
+CONTEXT_SWITCH_BAR: Final = 0.35
+MIN_LETTERS_ONLY_SECRET: Final = 12
+# `Authorization: <scheme> <credentials>` for the registered schemes and common vendor ones
+# (version 1 covers Bearer and Basic). Any other word is a value, not a scheme.
+_AUTHORIZATION_SCHEME = re.compile(
+    r"(?i)(authorization[\"']?[ \t]{0,8}[:=][ \t]{0,8}[\"']?"
+    r"(?:Bearer|Basic|Token|Digest|Negotiate|NTLM|AWS4-HMAC-SHA256|ApiKey|SSWS|DPoP|MAC|Hawk"
+    r"|OAuth|JWT|Key)[ \t]{1,8})[A-Za-z0-9._~+/=-]{8,4096}"
+)
+
+
+def _mask_pem(text: str) -> str:
+    """Replace each private key block with `[PRIVATE_KEY]`. From a BEGIN line, the scan reads
+    forward over armor headers and base64 lines only; the block runs to the END line when that
+    line follows the body directly, and otherwise stops after the last long base64 line. A
+    planted BEGIN and END pair therefore hides nothing but base64 between them, and each
+    character is scanned a bounded number of times (security review of version 3)."""
+    out: list[str] = []
+    position = 0
+    for begin in _PEM_BEGIN.finditer(text):
+        if begin.start() < position:
+            continue
+        out.append(text[position : begin.start()])
+        out.append(PRIVATE_KEY_MARKER)
+        position = begin.end()
+        while header := _PEM_HEADER_LINE.match(text, position):
+            position = header.end()
+        while body := _PEM_BODY_LINE.match(text, position):
+            position = body.end()
+        tail = position
+        for _ in range(2):  # a short last line, then a PGP checksum line
+            if last := _PEM_LAST_LINE.match(text, tail):
+                tail = last.end()
+        end = _PEM_END.match(text, tail)
+        if end is not None and end.group(1).casefold() == begin.group(1).casefold():
+            position = end.end()
+    out.append(text[position:])
+    return "".join(out)
+
+
+def _switch_ratio(value: str) -> float:
+    switches = sum(_char_class(a) != _char_class(b) for a, b in itertools.pairwise(value))
+    return switches / max(1, len(value) - 1)
+
+
+def looks_like_secret_value(value: str, word: str = "token") -> bool:
+    """Whether a value written after a secret-named word looks like a secret. Pure.
+
+    Kept: timestamps, IP addresses, versions, UUIDs, paths, URLs, nested `name=value` pairs,
+    plain numbers and plain words. Masked: hexadecimal of 16 or more with letters and digits;
+    letters and digits with a symbol common in passwords; letters in both cases and digits with
+    frequent class changes; long high-entropy tokens. After a password word, any value with
+    letters and digits; after a credential word, any `user:secret` pair."""
+    if value.isdigit():
+        return False
+    if (
+        _ISO_TIMESTAMP.fullmatch(value)
+        or _CLF_TIMESTAMP.fullmatch(value)
+        or _IPV4.fullmatch(value)
+        or _SEMVER.fullmatch(value)
+        or _UUID.fullmatch(value)
+        or _NESTED_NAME.match(value)
+        or value.startswith("/")
+        or "://" in value
+    ):
+        return False
+    if word in _CREDENTIAL_WORDS and _USER_PASS.fullmatch(value):
+        return True
+    mixed_case = any(c.isupper() for c in value) and any(c.islower() for c in value)
+    if value.isalpha():  # a random letters-only token, not a word or an identifier
+        return (
+            mixed_case
+            and len(value) >= MIN_LETTERS_ONLY_SECRET
+            and _switch_ratio(value) >= CONTEXT_SWITCH_BAR
+        )
+    letters = any(c.isalpha() for c in value)
+    digits = any(c.isdigit() for c in value)
+    if not (letters and digits):
+        return False
+    if word in _PASSWORD_WORDS:
+        return True
+    if _HEX.fullmatch(value) and len(value) >= 16:
+        return True
+    if any(c in _SECRET_SYMBOLS for c in value):
+        return True
+    if mixed_case and _switch_ratio(value) >= CONTEXT_SWITCH_BAR:
+        return True
+    return len(value) >= MIN_TOKEN_CHARS and shannon_entropy(value) >= BASE64_ENTROPY_LIMIT
+
+
+def _mask_word_value(match: re.Match[str]) -> str:
+    word = re.sub(r"[_ -]", "", match.group("word").casefold())
+    if _NOT_SECRET_SUFFIX.search(match.group("suffix")):
+        return match.group(0)
+    if word == "auth" and not match.group("suffix") and match.group("separator").isspace():
+        return match.group(0)  # `auth` alone before a space is ordinary prose: `auth failed`
+    if not looks_like_secret_value(match.group("value"), word):
+        return match.group(0)
+    return match.group(0)[: match.start("value") - match.start()] + REDACTED
+
+
+def _char_class(char: str) -> str:
+    return "u" if char.isupper() else "l" if char.islower() else "d" if char.isdigit() else "o"
+
+
+def _mask_token_v3(match: re.Match[str]) -> str:
+    """Version 2's entropy rule, without masking digests: a digest-shaped token or a value right
+    after a digest header or field is kept."""
+    token = match.group(0)
+    if _HEX.fullmatch(token) or _KNOWN_IDS.fullmatch(token) or _DIGEST.fullmatch(token):
+        return token
+    if len(token) in BASE64_DIGEST_LENGTHS and _DIGEST_CONTEXT.search(
+        match.string[max(0, match.start() - 24) : match.start()]
+    ):
+        return token
+    named = _DIGEST_NAME_VALUE.fullmatch(token)
+    if (
+        named
+        and len(named["value"]) in BASE64_DIGEST_LENGTHS
+        and _DIGEST_CONTEXT.search(named["name"])
+    ):
+        return token
+    if not (re.search(r"[A-Za-z]", token) and re.search(r"[0-9]", token)):
+        return token
+    return REDACTED if shannon_entropy(token) >= BASE64_ENTROPY_LIMIT else token
+
+
+def _v3_text(text: str) -> str:
+    text = _mask_pem(text)
+    for pattern, replacement in _SECRET_VALUES:
+        text = pattern.sub(replacement, text)
+    text = _AUTHORIZATION_SCHEME.sub(rf"\1{REDACTED}", text)
+    text = _mask_key_values(text, _V2_KEY_WORD, _V2_SEPARATOR_VALUE)
+    for pattern, replacement in _V3_PROVIDER_KEYS:
+        text = pattern.sub(replacement, text)
+    text = _mask_emails(text, "@", _LOCAL_RUN)
+    text = _mask_emails(text, "%40", _ENCODED_LOCAL_RUN)
+    text = _V3_WORD_VALUE.sub(_mask_word_value, text)
+    text = _CARD.sub(_mask_card, text)
+    return _V3_TOKEN.sub(_mask_token_v3, text)
+
+
+_V3_DEFINITION = _describe(
+    _PEM_BEGIN, _PEM_HEADER_LINE, _PEM_BODY_LINE, _PEM_LAST_LINE, _PEM_END, PRIVATE_KEY_MARKER,
+    *(p for p, _ in _SECRET_VALUES), _NAME_RUN, _V2_KEY_WORD, _V2_SEPARATOR_VALUE,
+    *(p for p, _ in _V3_PROVIDER_KEYS), _LOCAL_RUN, _WORD, _DOMAIN, "@", _ENCODED_LOCAL_RUN, "%40",
+    _V3_WORD_VALUE, _NOT_SECRET_SUFFIX, sorted(_PASSWORD_WORDS), sorted(_CREDENTIAL_WORDS),
+    "auth alone before a space is kept", _ISO_TIMESTAMP, _CLF_TIMESTAMP, _IPV4, _SEMVER, _UUID,
+    _NESTED_NAME, "/ and ://", _USER_PASS, sorted(_SECRET_SYMBOLS), CONTEXT_SWITCH_BAR,
+    MIN_LETTERS_ONLY_SECRET, _AUTHORIZATION_SCHEME, _CARD, sorted(CARD_LENGTHS),
+    _V3_TOKEN, MIN_TOKEN_CHARS, BASE64_ENTROPY_LIMIT, _HEX, _KNOWN_IDS, _DIGEST, _DIGEST_CONTEXT,
+    _DIGEST_NAME_VALUE, sorted(BASE64_DIGEST_LENGTHS),
+    "attribute keys: NFKC, Cf and Cc removed", unicodedata.unidata_version,
+)  # fmt: skip
+
 REDACTION_VERSIONS: Final[Mapping[str, Redactor]] = MappingProxyType(
     {
         "1": Redactor("1", _v1_text, None, _V1_DEFINITION),
         "2": Redactor("2", _v2_text, _V2_SENSITIVE_KEY, _V2_DEFINITION),
+        "3": Redactor("3", _v3_text, _V2_SENSITIVE_KEY, _V3_DEFINITION),
     }
 )
-REDACTION_VERSION: Final = "2"
+REDACTION_VERSION: Final = "3"
 
 
 def redactor(version: str = REDACTION_VERSION) -> Redactor:

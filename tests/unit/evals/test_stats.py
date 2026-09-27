@@ -48,3 +48,37 @@ def test_more_trials_give_a_narrower_interval() -> None:
 def test_invalid_arguments(k: int, n: int, c: float) -> None:
     with pytest.raises(ValueError, match="must"):
         wilson_interval(k, n, c)
+
+
+def test_mcnemar_known_values() -> None:
+    from faultline.evals.stats import mcnemar_exact
+
+    assert mcnemar_exact(0, 0) == 1.0
+    assert mcnemar_exact(5, 5) == 1.0
+    assert mcnemar_exact(10, 0) == pytest.approx(2 / 1024)  # 2 x 0.5^10
+    assert mcnemar_exact(170, 0) < 1e-50
+    assert mcnemar_exact(0, 2) == pytest.approx(0.5)
+
+
+@given(st.integers(0, 200), st.integers(0, 200))
+def test_mcnemar_is_symmetric_and_a_probability(a: int, b: int) -> None:
+    from faultline.evals.stats import mcnemar_exact
+
+    assert mcnemar_exact(a, b) == mcnemar_exact(b, a)
+    assert 0.0 <= mcnemar_exact(a, b) <= 1.0
+
+
+def test_holm_adjustment() -> None:
+    from faultline.evals.stats import holm
+
+    adjusted = holm({"a": 0.01, "b": 0.04, "c": 0.03})
+    assert adjusted == pytest.approx({"a": 0.03, "c": 0.06, "b": 0.06})
+    assert holm({}) == {}
+
+
+def test_holm_with_ties_and_invalid_values() -> None:
+    from faultline.evals.stats import holm
+
+    assert holm({"a": 0.02, "b": 0.02}) == pytest.approx({"a": 0.04, "b": 0.04})
+    with pytest.raises(ValueError, match="between 0 and 1"):
+        holm({"a": 1.5})

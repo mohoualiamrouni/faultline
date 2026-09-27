@@ -14,7 +14,7 @@
  "metric_step_s": 15,
  "ok_trace_sample_pct": 10,
  "recorded_at": "2026-09-27T12:15:00Z",
- "redaction_version": "2",
+ "redaction_version": "3",
  "snapshot_id": "synthetic-payment-v1",
  "tool_versions": {
   "faultline": "0.1.0.dev0",

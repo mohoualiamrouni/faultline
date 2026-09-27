@@ -8,6 +8,7 @@ import duckdb
 import pytest
 
 from faultline.domain.errors import SnapshotError
+from faultline.security.redaction import REDACTION_VERSION
 from faultline.telemetry.metric_catalog import catalog_sha256
 from faultline.telemetry.snapshot.format import DATA_FILES, META_FILE
 from faultline.telemetry.snapshot.store import file_sha256, load_snapshot, write_snapshot
@@ -64,7 +65,7 @@ def test_manifest_records_catalog_step_redaction_and_sampling() -> None:
     meta = load_snapshot(COMMITTED, fixture.SNAPSHOT_ID).meta
     assert meta.metric_catalog_sha256 == catalog_sha256()
     assert meta.metric_step_s == 15
-    assert meta.redaction_version == "2"
+    assert meta.redaction_version == REDACTION_VERSION
     assert meta.ok_trace_sample_pct == 10
     assert set(meta.tool_versions) == {"faultline", "pyarrow"}
 
