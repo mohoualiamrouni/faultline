@@ -16,7 +16,10 @@ Sources, checked 2026-09-27 against the pinned demo (3.1.0):
   `traces_span_metrics_duration_milliseconds_bucket` with labels `service_name` and `status_code`
   (values such as `STATUS_CODE_ERROR`), as the demo's own Grafana dashboards query them
   (`src/grafana/provisioning/dashboards/demo/`);
-- the demo's Prometheus scrapes every 60 s, so `RATE_WINDOW` is 4 minutes, four sample intervals;
+- the demo's Prometheus scrapes nothing: every series is pushed over OTLP by the collector, whose
+  span metrics connector and `docker_stats` receiver set the resolution. `RATE_WINDOW` is 4
+  minutes, four samples if they arrive every 60 s; slice 6 measures the real interval (M1 plan,
+  slice 2 open question);
 - provisional until slice 6 checks them against the running demo: the `span_kind` label and its
   value, and the names of the `docker_stats` container metrics (`verified=False` below).
 """
