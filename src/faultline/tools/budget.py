@@ -18,6 +18,7 @@ from typing import Final
 DEFAULT_BUDGET: Final = 800
 BYTES_PER_TOKEN: Final = 3
 MIN_BUDGET: Final = 32
+MIN_CUT_ROOM: Final = 16  # tokens a cut header needs for its marker
 
 
 def estimate_tokens(text: str) -> int:
@@ -35,32 +36,38 @@ class Fitted:
         return self.rows_shown < self.rows_total
 
 
-def fit_to_budget(header: Sequence[str], rows: Sequence[str], budget: int) -> Fitted:
-    """Header lines, then as many rows as fit, then a line counting the rows left out."""
+def fit_to_budget(
+    header: Sequence[str], rows: Sequence[str], budget: int, footer: Sequence[str] = ()
+) -> Fitted:
+    """Header lines, then as many rows as fit, then a line counting the rows left out, then the
+    footer. The footer (for example the closing line of a data block) is always kept."""
     if budget < MIN_BUDGET:
         raise ValueError(f"a digest budget is at least {MIN_BUDGET} tokens")
     lines = list(header)
     for shown, row in enumerate(rows):
         left_out = len(rows) - shown - 1
-        candidate = [*lines, row, *([_more(left_out)] if left_out else [])]
+        candidate = [*lines, row, *([_more(left_out)] if left_out else []), *footer]
         if estimate_tokens("\n".join(candidate)) > budget:
-            return Fitted(_with_more(lines, len(rows) - shown, budget), len(rows), shown)
+            tail = [_more(len(rows) - shown), *footer]
+            return Fitted(_with_tail(lines, tail, budget), len(rows), shown)
         lines.append(row)
-    text = "\n".join(lines)
-    if estimate_tokens(text) > budget:  # only the header can be too long here
-        return Fitted(_cut(text, budget), 0, 0)
+    text = "\n".join([*lines, *footer])
+    if estimate_tokens(text) > budget:  # only the header and footer can be too long here
+        return Fitted(_with_tail(list(header), list(footer), budget), len(rows), len(rows))
     return Fitted(text, len(rows), len(rows))
 
 
-def _with_more(lines: list[str], left_out: int, budget: int) -> str:
-    """The lines that fit plus the count of rows left out, cutting the header if even that is
-    too long: the count is never lost."""
-    tail = _more(left_out)
-    text = "\n".join([*lines, tail])
+def _with_tail(lines: list[str], tail: list[str], budget: int) -> str:
+    """The lines then the tail, cutting the lines if needed so the tail (the count of rows left
+    out, the footer) is never lost; if even the tail is too long, everything is cut."""
+    text = "\n".join([*lines, *tail])
     if estimate_tokens(text) <= budget:
         return text
-    room = budget - estimate_tokens("\n" + tail)
-    return _cut("\n".join(lines), room) + "\n" + tail
+    tail_text = "\n".join(tail)
+    room = budget - estimate_tokens("\n" + tail_text) if tail else budget
+    if room < MIN_CUT_ROOM:
+        return _cut(text, budget)
+    return _cut("\n".join(lines), room) + ("\n" + tail_text if tail else "")
 
 
 def _more(count: int) -> str:

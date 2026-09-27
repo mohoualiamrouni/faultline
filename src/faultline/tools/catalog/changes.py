@@ -7,6 +7,7 @@ Descriptions and authors are text from the change feed: sanitized, capped and JS
 
 from faultline.domain.base import TimeWindow
 from faultline.domain.calls import ChangesRecent
+from faultline.security.redaction import Redactor
 from faultline.telemetry.backend import TelemetryBackend
 from faultline.telemetry.types import ChangeEvent
 from faultline.tools import digests as fmt
@@ -14,12 +15,12 @@ from faultline.tools.digests import Digest
 from faultline.tools.registry import JsonObject, ToolContext
 
 
-def _change_json(change: ChangeEvent) -> JsonObject:
+def _change_json(change: ChangeEvent, rules: Redactor) -> JsonObject:
     data = change.model_dump(mode="json")
-    data["target"] = fmt.clean_name(change.target)
-    data["service"] = None if change.service is None else fmt.clean_name(change.service)
-    data["description"] = fmt.clean(change.description)
-    data["author"] = None if change.author is None else fmt.clean(change.author)
+    data["target"] = fmt.clean_name(change.target, rules)
+    data["service"] = None if change.service is None else fmt.clean_name(change.service, rules)
+    data["description"] = fmt.clean(change.description, rules)
+    data["author"] = None if change.author is None else fmt.clean(change.author, rules)
     return data
 
 
@@ -36,13 +37,17 @@ class Recent:
         return call.window
 
     async def fetch(
-        self, call: ChangesRecent, window: TimeWindow, backend: TelemetryBackend
+        self,
+        call: ChangesRecent,
+        window: TimeWindow,
+        backend: TelemetryBackend,
+        rules: Redactor,
     ) -> JsonObject:
         changes = await backend.list_changes(call.window, service=call.service)
         return {
             "window": {"start": window.start.isoformat(), "end": window.end.isoformat()},
             "service": call.service,
-            "changes": [_change_json(change) for change in changes],
+            "changes": [_change_json(change, rules) for change in changes],
         }
 
     def render(self, call: ChangesRecent, window: TimeWindow, result: JsonObject) -> Digest:

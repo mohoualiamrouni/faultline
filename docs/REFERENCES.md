@@ -191,6 +191,15 @@ resolved DOI, or the PDF itself. Nothing here is quoted from memory. When a clai
     remediation proposals come only from runbooks, a poisoned runbook is a direct path to an unsafe
     action: label corpus provenance and carry that label into the ledger.
 
+33. **detect-secrets, `HighEntropyStringsPlugin`.** Yelp, v1.5.0.
+    https://github.com/Yelp/detect-secrets/blob/v1.5.0/detect_secrets/plugins/high_entropy_strings.py
+    Checked in the source on 2026-09-27: Shannon entropy per character, default limits 4.5 bits
+    for the base64 charset and 3.0 for hexadecimal (with a length correction for all-digit strings).
+    Faultline's redaction version 2 uses the base64 limit on unquoted tokens of 20 characters or
+    more and keeps hexadecimal tokens (trace ids, hashes). Measured limit of a fixed threshold: the
+    entropy of an n-character string is at most log2(n), so it catches 0 percent of random
+    20-character alphanumeric tokens, 65 percent at 32 and 100 percent at 64 (docs/RESULTS.md).
+
 ## What the literature warns about
 
 - Multi-agent does not pay for itself by default (4). A controlled study at fixed model over 9

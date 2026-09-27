@@ -40,10 +40,11 @@ from faultline.domain.contracts import Evidence, QuerySpec
 from faultline.domain.errors import BackendUnavailable, ToolError, ToolPermissionDenied
 from faultline.llm.budgets import BudgetTracker, utc_now
 from faultline.observability.logging import get_logger
-from faultline.security.redaction import REDACTION_VERSION
+from faultline.security.redaction import Redactor, redactor
 from faultline.telemetry.backend import TelemetryBackend
 from faultline.tools import budget as token_budget
 from faultline.tools import digests as fmt
+from faultline.tools import untrusted
 from faultline.tools.digests import Digest
 from faultline.tools.evidence import (
     EvidenceSink,
@@ -63,6 +64,10 @@ LIVE_CACHE_TTL: Final = timedelta(seconds=30)
 CACHE_MAX_ENTRIES: Final = 256
 CACHE_MAX_BYTES: Final = 64 * 1024 * 1024
 INTERNAL_ERROR: Final = "the tool failed with an internal error"
+REFUSED_TEXT: Final = (
+    "the call's text contains something redaction masks (a secret, an address, a card number);"
+    " search without it"
+)
 
 
 @dataclass(frozen=True)
@@ -103,8 +108,11 @@ class ToolHandler(Protocol):
         """The range the query reads (it must cover the call's own windows)."""
         ...
 
-    async def fetch(self, call: Any, window: TimeWindow, backend: TelemetryBackend) -> JsonObject:
-        """The full result, from the call and the query window only (so a `QuerySpec` replays)."""
+    async def fetch(
+        self, call: Any, window: TimeWindow, backend: TelemetryBackend, rules: Redactor
+    ) -> JsonObject:
+        """The full result, from the call, the query window and the redaction rules only (so an
+        evidence row replays)."""
         ...
 
     def render(self, call: Any, window: TimeWindow, result: JsonObject) -> Digest:
@@ -137,18 +145,24 @@ class ToolRegistry:
             raise ToolError(f"{call.tool} is not available in this build")
         if context.budget is not None:
             await context.budget.reserve_tool_call()
+        rules = redactor()  # one redactor per call: it cleans, and the evidence records it
+        call, redacted = untrusted.cleaned_call(call, rules)
+        if redacted:
+            spec = self._spec(call, _call_cover(call, context), context)
+            refusal: JsonObject = {"outcome": "error", "reason": REFUSED_TEXT}
+            return await self._record(context, spec, handler, refusal, started, rules)
         try:
             clamped = clamp_call(call, context.bounds, context.clock())
             spec = self._spec(clamped, handler.query_window(clamped, context), context)
         except ToolError as error:
             spec = self._spec(call, _call_cover(call, context), context)
-            return await self._record(context, spec, handler, _failure(error), started)
+            return await self._record(context, spec, handler, _failure(error), started, rules)
         key = call_key(spec)
         earlier = await context.sink.find(context.investigation_id, key)
         if earlier is not None and earlier.outcome != "unavailable":
             return _repeated(earlier, started)
-        result, cached = await self._fetch(context, spec, handler)
-        return await self._record(context, spec, handler, result, started, cached, key)
+        result, cached = await self._fetch(context, spec, handler, rules)
+        return await self._record(context, spec, handler, result, started, rules, cached, key)
 
     async def recompute(self, evidence: Evidence, backend: TelemetryBackend) -> bytes:
         """The canonical full result of an `ok` row's query, run again (evidence replay).
@@ -161,7 +175,8 @@ class ToolRegistry:
                 f"{evidence.id} records a failure ({evidence.outcome}); it does not replay"
             )
         handler = self.handlers[evidence.query.tool]
-        result = await _run(handler, evidence.query, backend, DEFAULT_TIMEOUT_SECONDS)
+        rules = redactor(evidence.redaction_version)
+        result = await _run(handler, evidence.query, backend, DEFAULT_TIMEOUT_SECONDS, rules)
         return canonical_bytes(result)
 
     def _spec(self, call: AnyToolCall, window: TimeWindow, context: ToolContext) -> QuerySpec:
@@ -171,16 +186,16 @@ class ToolRegistry:
         )
 
     async def _fetch(
-        self, context: ToolContext, spec: QuerySpec, handler: ToolHandler
+        self, context: ToolContext, spec: QuerySpec, handler: ToolHandler, rules: Redactor
     ) -> tuple[JsonObject, bool]:
         now = context.clock()
-        key = f"{context.backend.cache_identity}|{call_key(spec)}"
+        key = f"{context.backend.cache_identity}|{rules.version}|{call_key(spec)}"
         self._evict_expired(now)
         entry = self._cache.get(key)
         if entry is not None:
             self._cache.move_to_end(key)
             return json.loads(entry.data), True
-        result = await _run(handler, spec, context.backend, context.timeout_seconds)
+        result = await _run(handler, spec, context.backend, context.timeout_seconds, rules)
         if result.get("outcome", "ok") == "ok":
             self._store(key, spec.backend, result, now)
         return result, False
@@ -212,6 +227,7 @@ class ToolRegistry:
         handler: ToolHandler,
         result: JsonObject,
         started: float,
+        rules: Redactor,
         cached: bool = False,
         key: str | None = None,
     ) -> ToolResult:
@@ -233,7 +249,9 @@ class ToolRegistry:
             result, outcome = {"outcome": "error", "reason": INTERNAL_ERROR}, "error"
             data = canonical_bytes(result)
             digest = Digest([f"{spec.tool}: error: {fmt.quoted(INTERNAL_ERROR)}"])
-        fitted = token_budget.fit_to_budget(digest.header, digest.rows, context.token_budget)
+        fitted = token_budget.fit_to_budget(
+            digest.header, digest.rows, context.token_budget, digest.footer
+        )
         evidence = Evidence(
             id=new_evidence_id(),
             investigation_id=context.investigation_id,
@@ -242,7 +260,7 @@ class ToolRegistry:
             digest=fitted.text,
             full_result_ref=await context.sink.store_full_result(data),
             full_result_sha256=sha256_hex(data),
-            redaction_version=REDACTION_VERSION,
+            redaction_version=rules.version,
             outcome=outcome,
             created_at=context.clock(),
         )
@@ -263,12 +281,16 @@ class ToolRegistry:
 
 
 async def _run(
-    handler: ToolHandler, spec: QuerySpec, backend: TelemetryBackend, timeout_seconds: float
+    handler: ToolHandler,
+    spec: QuerySpec,
+    backend: TelemetryBackend,
+    timeout_seconds: float,
+    rules: Redactor,
 ) -> JsonObject:
     """The handler's full result, or a failure result with a fixed message."""
     try:
         async with asyncio.timeout(timeout_seconds):
-            return await handler.fetch(spec.call, spec.window, backend)
+            return await handler.fetch(spec.call, spec.window, backend, rules)
     except TimeoutError:
         return {"outcome": "unavailable", "reason": f"timed out after {timeout_seconds:g} s"}
     except BackendUnavailable:

@@ -8,7 +8,8 @@
    characters, soft hyphens, tag characters that can carry hidden instructions), unassigned tag
    code points, and control characters except tab and newline. This runs before masking, so an
    invisible character cannot split a secret and hide it from step 3.
-3. Mask secret-shaped substrings and e-mail addresses (`faultline.security.redaction`).
+3. Mask secret-shaped substrings, e-mail addresses and card numbers with a redaction version
+   (`faultline.security.redaction`; the current one unless the caller replays an older one).
 4. Cap the length, keeping the head, and record that the value was cut and its original length.
    The gateway copies this onto the call record (CLAUDE.md rule 4: a cut is never silent).
 
@@ -24,7 +25,7 @@ is the prompt's job.
 import unicodedata
 from typing import Final
 
-from faultline.security.redaction import redact_pii, redact_secrets
+from faultline.security.redaction import Redactor, redactor
 
 DEFAULT_MAX_CHARS: Final = 8000
 
@@ -93,13 +94,19 @@ class SanitizedText:
         return hash(self.text)
 
 
-def sanitize(raw: str, *, max_chars: int = DEFAULT_MAX_CHARS) -> SanitizedText:
-    """Normalize, remove invisible characters, mask secrets and PII, then cap the length. Pure."""
+def sanitize(
+    raw: str, *, max_chars: int = DEFAULT_MAX_CHARS, rules: Redactor | None = None
+) -> SanitizedText:
+    """Normalize, remove invisible characters, mask secrets and PII, then cap the length. Pure.
+
+    `rules` is the redaction version to apply: the current one by default (prompts), the recorded
+    one when evidence is replayed (tools).
+    """
     if max_chars <= 0:
         raise ValueError("max_chars must be positive")
     normalized = unicodedata.normalize("NFKC", raw.replace("\r\n", "\n"))
     visible = "".join(char for char in normalized if not is_removed(char))
-    masked = redact_pii(redact_secrets(visible))
+    masked = (rules or redactor()).text(visible)
     truncated = max(0, len(masked) - max_chars)
     if truncated:
         masked = f"{masked[:max_chars]}\n[truncated {truncated} characters]"

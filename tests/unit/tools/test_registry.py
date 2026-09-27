@@ -18,6 +18,7 @@ from faultline.domain.errors import (
 )
 from faultline.llm.budgets import BudgetTracker
 from faultline.telemetry.replay.backend import ReplayBackend
+from faultline.tools.catalog import default_registry
 from faultline.tools.evidence import InMemoryEvidenceSink, canonical_bytes, sha256_hex
 from faultline.tools.registry import ToolContext, ToolRegistry
 from faultline.tools.windows import FUTURE_SKEW
@@ -55,7 +56,7 @@ async def test_every_call_writes_one_evidence_row(
         assert row.digest == result.digest
         assert row.investigation_id == "inv-1"
         assert row.agent == "cli"
-        assert row.redaction_version == "1"
+        assert row.redaction_version == "2"
         assert row.query.backend == "replay"
         assert row.query.snapshot_id == fixture.SNAPSHOT_ID
         assert row.id.startswith("ev_")
@@ -209,3 +210,31 @@ async def test_live_cache_expires(registry: ToolRegistry, backend: ReplayBackend
 def test_canonical_bytes_refuse_nan() -> None:
     with pytest.raises(ValueError, match="Out of range"):
         canonical_bytes({"x": float("nan")})
+
+
+async def test_replay_applies_the_recorded_redaction_version(
+    registry: ToolRegistry, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """M1 plan, condition 2: evidence written when "1" was current replays with "1", so moving
+    to "2" (which masks card numbers) does not change its full_result_sha256."""
+    from faultline.security.redaction import REDACTION_VERSIONS
+    from faultline.telemetry.types import ChangeEvent
+    from faultline.tools import registry as registry_module
+    from tests.unit.tools.fakes import FakeBackend
+
+    card = "4111111111111111"
+    backend = FakeBackend(changes=[ChangeEvent(
+        id="c1", kind="config", target="billing", service=None, description=f"test card {card}",
+        author=None, ts_earliest=T0, ts_latest=T0, observed_at=T0)])  # fmt: skip
+    sink = InMemoryEvidenceSink()
+    changes = call(TOOL_CALLS["changes_recent"])
+    with monkeypatch.context() as patch:  # the past: version "1" is current
+        patch.setattr(registry_module, "redactor", lambda version="1": REDACTION_VERSIONS[version])
+        await registry.call(make_context(backend, sink), changes)
+    [row] = sink.rows
+    assert row.redaction_version == "1"
+    assert card in (await sink.full_result(row.full_result_ref)).decode()
+    replayed = await registry.recompute(row, backend)  # today: "2" is current
+    assert sha256_hex(replayed) == row.full_result_sha256
+    fresh = await default_registry().call(make_context(backend, InMemoryEvidenceSink()), changes)
+    assert "[CARD]" in fresh.digest

@@ -12,6 +12,7 @@ from typing import Final
 
 from faultline.domain.base import TimeWindow
 from faultline.domain.calls import StatusUpstream
+from faultline.security.redaction import Redactor
 from faultline.telemetry.backend import TelemetryBackend
 from faultline.tools import digests as fmt
 from faultline.tools.digests import Digest
@@ -25,12 +26,21 @@ class Upstream:
         return context.bounds
 
     async def fetch(
-        self, call: StatusUpstream, window: TimeWindow, backend: TelemetryBackend
+        self,
+        call: StatusUpstream,
+        window: TimeWindow,
+        backend: TelemetryBackend,
+        rules: Redactor,
     ) -> JsonObject:
         if call.provider not in PROVIDERS:
             return {"provider": call.provider, "configured": False}
         status = await backend.upstream_status(call.provider, PROVIDERS[call.provider])
-        return {"provider": call.provider, "configured": True, **status.model_dump(mode="json")}
+        return {
+            "provider": call.provider,
+            "configured": True,
+            "indicator": status.indicator,
+            "incidents": [fmt.clean(incident, rules) for incident in status.incidents],
+        }
 
     def render(self, call: StatusUpstream, window: TimeWindow, result: JsonObject) -> Digest:
         if not result["configured"]:

@@ -34,6 +34,7 @@ from faultline.domain.base import TimeWindow
 from faultline.domain.contracts import Alert, SafeId
 from faultline.domain.errors import SnapshotError
 from faultline.observability.logging import get_logger
+from faultline.security.redaction import redactor
 from faultline.telemetry.metric_catalog import STEP, catalog_sha256
 from faultline.telemetry.snapshot import parquet
 from faultline.telemetry.snapshot.format import (
@@ -114,6 +115,7 @@ def write_snapshot(
     ok_trace_sample_pct: int,
 ) -> SnapshotMeta:
     case = contents.case
+    redactor(redaction_version)  # UnknownRedactionVersion: a snapshot names a released version
     directory = snapshot_dir(cases_dir, case.case_id)
     if directory.exists() or directory.is_symlink():
         raise SnapshotError(f"snapshot {case.case_id} already exists; snapshots are immutable")

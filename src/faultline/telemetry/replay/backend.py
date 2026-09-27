@@ -36,6 +36,7 @@ from faultline.domain.errors import (
     ToolError,
     WindowOutsideSnapshot,
 )
+from faultline.security.redaction import redactor
 from faultline.telemetry.metric_catalog import STEP, align, catalog_sha256
 from faultline.telemetry.snapshot import parquet
 from faultline.telemetry.snapshot.format import LOGS_FILE, METRICS_FILE, TRACES_FILE
@@ -120,6 +121,7 @@ class ReplayBackend:
                 f"snapshot {snapshot.meta.snapshot_id} was recorded with another metric catalog;"
                 " re-record it"
             )
+        redactor(snapshot.meta.redaction_version)  # UnknownRedactionVersion if not in this build
         self._snapshot = snapshot
         self._db = _load(snapshot)
 

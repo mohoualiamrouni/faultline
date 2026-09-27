@@ -87,6 +87,17 @@ All notable changes to this project are recorded here. Format:
   `metrics.top_anomalies` (median and MAD robust z, L1 change point), `changes.recent` (change
   times as intervals), `topology.graph`, `topology.neighbors`, `topology.blast_radius`, and a
   `status.upstream` stub. New dependency: `python-ulid`.
+- Logs and traces tools and redaction v2 (M1 slice 4): `logs.templates` and
+  `logs.new_templates` (Drain3, order-independent), `logs.search`, `traces.error_hotspots` (error
+  origins), `traces.latency_breakdown` (self-time shares against a baseline) and `traces.get`
+  (at most 60 spans, error paths first). Untrusted text appears only as JSON strings inside a data
+  block. Redaction is versioned: version 2 adds card numbers (issuer digit, card length, Luhn),
+  sensitive attribute keys (after NFKC), percent-encoded addresses, JSON-escaped values and
+  high-entropy tokens; evidence replays with the version it recorded, and search text that
+  redaction would change is refused. Every redaction rule runs in linear time (the M0 `key=value`
+  and e-mail expressions were cubic and quadratic; same output). Trace tools survive cyclic and
+  duplicated span ids. Faultline's own logs redact e-mails, namedtuples and other objects and never
+  raise. New dependency: `drain3` (pinned).
 
 ### Changed
 - Tool and action parameters are typed per tool and per action (ADR 0003, M1 slice 1):

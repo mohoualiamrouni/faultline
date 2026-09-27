@@ -64,7 +64,7 @@ def test_manifest_records_catalog_step_redaction_and_sampling() -> None:
     meta = load_snapshot(COMMITTED, fixture.SNAPSHOT_ID).meta
     assert meta.metric_catalog_sha256 == catalog_sha256()
     assert meta.metric_step_s == 15
-    assert meta.redaction_version == "1"
+    assert meta.redaction_version == "2"
     assert meta.ok_trace_sample_pct == 10
     assert set(meta.tool_versions) == {"faultline", "pyarrow"}
 

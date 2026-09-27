@@ -16,6 +16,7 @@ from pydantic import JsonValue
 
 from faultline.domain.base import TimeWindow
 from faultline.domain.calls import TopologyBlastRadius, TopologyGraph, TopologyNeighbors
+from faultline.security.redaction import Redactor
 from faultline.telemetry.backend import TelemetryBackend
 from faultline.telemetry.types import TopologyEdge
 from faultline.tools import digests as fmt
@@ -23,10 +24,12 @@ from faultline.tools.digests import Digest
 from faultline.tools.registry import JsonObject, ToolContext
 
 
-def cleaned(edges: Iterable[TopologyEdge]) -> list[TopologyEdge]:
+def cleaned(edges: Iterable[TopologyEdge], rules: Redactor) -> list[TopologyEdge]:
     return [
         TopologyEdge(
-            caller=fmt.clean_name(edge.caller), callee=fmt.clean_name(edge.callee), calls=edge.calls
+            caller=fmt.clean_name(edge.caller, rules),
+            callee=fmt.clean_name(edge.callee, rules),
+            calls=edge.calls,
         )
         for edge in edges
     ]
@@ -69,9 +72,13 @@ class _FromControlWindow:
 
 class Graph(_FromControlWindow):
     async def fetch(
-        self, call: TopologyGraph, window: TimeWindow, backend: TelemetryBackend
+        self,
+        call: TopologyGraph,
+        window: TimeWindow,
+        backend: TelemetryBackend,
+        rules: Redactor,
     ) -> JsonObject:
-        edges = cleaned(await backend.topology())
+        edges = cleaned(await backend.topology(), rules)
         return {
             "nodes": _nodes(edges),
             "edges": [edge.model_dump(mode="json") for edge in edges],
@@ -93,9 +100,13 @@ class Graph(_FromControlWindow):
 
 class Neighbors(_FromControlWindow):
     async def fetch(
-        self, call: TopologyNeighbors, window: TimeWindow, backend: TelemetryBackend
+        self,
+        call: TopologyNeighbors,
+        window: TimeWindow,
+        backend: TelemetryBackend,
+        rules: Redactor,
     ) -> JsonObject:
-        edges = cleaned(await backend.topology())
+        edges = cleaned(await backend.topology(), rules)
         return {
             "service": call.service,
             "known": call.service in _nodes(edges),
@@ -114,9 +125,13 @@ class Neighbors(_FromControlWindow):
 
 class BlastRadius(_FromControlWindow):
     async def fetch(
-        self, call: TopologyBlastRadius, window: TimeWindow, backend: TelemetryBackend
+        self,
+        call: TopologyBlastRadius,
+        window: TimeWindow,
+        backend: TelemetryBackend,
+        rules: Redactor,
     ) -> JsonObject:
-        edges = cleaned(await backend.topology())
+        edges = cleaned(await backend.topology(), rules)
         return {
             "service": call.service,
             "known": call.service in _nodes(edges),

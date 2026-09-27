@@ -20,6 +20,7 @@ from faultline.domain.calls import (
     MetricsServiceKpis,
     MetricsTopAnomalies,
 )
+from faultline.security.redaction import Redactor
 from faultline.telemetry.backend import TelemetryBackend
 from faultline.telemetry.metric_catalog import catalog_names, template
 from faultline.telemetry.types import SeriesPoint
@@ -118,7 +119,11 @@ class ServiceKpis:
         return cover(_baseline_before(call.window, context), call.window)
 
     async def fetch(
-        self, call: MetricsServiceKpis, window: TimeWindow, backend: TelemetryBackend
+        self,
+        call: MetricsServiceKpis,
+        window: TimeWindow,
+        backend: TelemetryBackend,
+        rules: Redactor,
     ) -> JsonObject:
         baseline = TimeWindow(start=window.start, end=call.window.start)
         metrics: list[JsonValue] = []
@@ -154,7 +159,11 @@ class Compare:
         return cover(call.baseline, call.window)
 
     async def fetch(
-        self, call: MetricsCompare, window: TimeWindow, backend: TelemetryBackend
+        self,
+        call: MetricsCompare,
+        window: TimeWindow,
+        backend: TelemetryBackend,
+        rules: Redactor,
     ) -> JsonObject:
         series = await backend.query_series(call.metric, window, call.service)
         points = list(series[0].points) if series else []
@@ -197,7 +206,11 @@ class TopAnomalies:
         return cover(_baseline_before(call.window, context), call.window)
 
     async def fetch(
-        self, call: MetricsTopAnomalies, window: TimeWindow, backend: TelemetryBackend
+        self,
+        call: MetricsTopAnomalies,
+        window: TimeWindow,
+        backend: TelemetryBackend,
+        rules: Redactor,
     ) -> JsonObject:
         baseline = TimeWindow(start=window.start, end=call.window.start)
         fetched = [
@@ -216,7 +229,7 @@ class TopAnomalies:
                 )  # fmt: skip
                 z = _f(summary["robust_z"])
                 if z is not None:
-                    scored.append((-abs(z), metric, fmt.clean_name(series.service), summary))
+                    scored.append((-abs(z), metric, fmt.clean_name(series.service, rules), summary))
             return sorted(scored, key=lambda item: item[:3])
 
         scored = await asyncio.to_thread(score)

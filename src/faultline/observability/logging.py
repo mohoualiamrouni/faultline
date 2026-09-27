@@ -7,22 +7,20 @@ before rendering (`redact_secret_keys`), and exception frames are rendered witho
 """
 
 import logging
-import re
 import sys
 from collections.abc import Iterator, Mapping
 from contextlib import contextmanager
+from types import TracebackType
 from typing import Any, TextIO
 
 import structlog
 from structlog.typing import EventDict, Processor
 
-from faultline.security.redaction import REDACTED, redact_secrets
+from faultline.security.redaction import REDACTED, normalize_key, redactor
+from faultline.security.sanitize import sanitize
 
 # Provider SDKs and their HTTP stacks.
-QUIET_LOGGERS = ("anthropic", "openai", "httpx", "httpx2", "httpcore", "httpcore2")
-_SECRET_KEY = re.compile(
-    r"(api[_-]?key|token|secret|password|passwd|authorization|cookie|credential)", re.IGNORECASE
-)
+QUIET_LOGGERS = ("anthropic", "openai", "httpx", "httpx2", "httpcore", "httpcore2", "drain3")
 
 
 def redact_secret_keys(logger: Any, method_name: str, event_dict: EventDict) -> EventDict:
@@ -35,21 +33,53 @@ def redact_secret_keys(logger: Any, method_name: str, event_dict: EventDict) -> 
     return redacted
 
 
-def _redact(value: Any) -> Any:
+_KEPT_AS_IS = (bool, int, float, BaseException, type, TracebackType)
+MAX_DEPTH = 20
+LOG_TEXT_MAX_CHARS = 20_000
+
+
+def _redact(value: Any, depth: int = 0, seen: frozenset[int] = frozenset()) -> Any:
+    """Redact an event value. Never raises: a value that cannot be printed is logged as
+    `<unprintable TYPE>`, and nesting deeper than `MAX_DEPTH` or a cycle is cut (security review
+    of M1 slice 4)."""
+    if value is None or isinstance(value, _KEPT_AS_IS):
+        return value  # numbers stay numbers; exceptions go to the formatter, which drops locals
+    if isinstance(value, str):
+        # Last-resort net for secrets and PII in free text, such as a formatted library message.
+        return sanitize(value, max_chars=LOG_TEXT_MAX_CHARS).text
+    if depth >= MAX_DEPTH or id(value) in seen:
+        return f"<{type(value).__name__} not logged: nested too deep or cyclic>"
+    inner = seen | {id(value)}
     if isinstance(value, Mapping):
         return {
-            key: REDACTED if _SECRET_KEY.search(str(key)) else _redact(item)
+            key: REDACTED if _secret_key(str(key)) else _redact(item, depth + 1, inner)
             for key, item in value.items()
         }
     if isinstance(value, list):
-        return [_redact(item) for item in value]
-    if isinstance(value, tuple) and not hasattr(value, "_fields"):
+        return [_redact(item, depth + 1, inner) for item in value]
+    if isinstance(value, tuple) and hasattr(value, "_fields"):
+        # A namedtuple: redact its fields by name and keep its type when it can be rebuilt.
+        items = [REDACTED if _secret_key(str(name)) else _redact(item, depth + 1, inner)
+                 for name, item in zip(value._fields, value, strict=False)]  # fmt: skip
+        try:
+            return type(value)(*items)
+        except Exception:  # noqa: BLE001  a custom __new__: fall back to a plain tuple
+            return tuple(items)
+    if isinstance(value, tuple):
         # Keep tuples as tuples: `exc_info` is a (type, value, traceback) tuple.
-        return tuple(_redact(item) for item in value)
-    if isinstance(value, str):
-        # Last-resort net for secrets in free text, such as a formatted standard library message.
-        return redact_secrets(value)
-    return value
+        return tuple(_redact(item, depth + 1, inner) for item in value)
+    try:
+        text = str(value)
+    except Exception:  # noqa: BLE001  logging must never fail because of a value
+        return f"<unprintable {type(value).__name__}>"
+    return sanitize(text, max_chars=LOG_TEXT_MAX_CHARS).text
+
+
+def _secret_key(key: str) -> bool:
+    """A key that names a secret, checked like attribute keys (NFKC, invisible characters
+    removed, key words ending at a letter boundary, so `input_tokens` is not a secret key)."""
+    sensitive = redactor().sensitive_key
+    return sensitive is not None and sensitive.search(normalize_key(key)) is not None
 
 
 def _shared_processors() -> list[Processor]:
