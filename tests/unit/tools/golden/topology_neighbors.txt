@@ -1,0 +1,4 @@
+topology.neighbors service=checkout depth=2
+caller frontend (1 hop(s))
+callee cart (1 hop(s))
+callee payment (1 hop(s))

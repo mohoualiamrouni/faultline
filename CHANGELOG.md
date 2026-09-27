@@ -79,6 +79,14 @@ All notable changes to this project are recorded here. Format:
   step, redaction version, sampling rate and file hashes); and the replay backend over DuckDB,
   which refuses tampered snapshots, snapshots from another catalog and windows outside the data,
   and locks DuckDB so it can read no file after loading. New dependencies: `duckdb`, `pyarrow`.
+- Tool layer (M1 slice 3): `ToolRegistry` with agent allowlists, window clamping to the
+  investigation, tool-call budget charging, repeated-call dedupe, a per-query cache and timeouts;
+  every call writes one `Evidence` row whose `QuerySpec` replays to the same `full_result_sha256`,
+  failures included. Digests are built from the full result only and fitted to a token budget
+  (default 800, estimated as UTF-8 bytes / 3). Tools: `metrics.service_kpis`, `metrics.compare`,
+  `metrics.top_anomalies` (median and MAD robust z, L1 change point), `changes.recent` (change
+  times as intervals), `topology.graph`, `topology.neighbors`, `topology.blast_radius`, and a
+  `status.upstream` stub. New dependency: `python-ulid`.
 
 ### Changed
 - Tool and action parameters are typed per tool and per action (ADR 0003, M1 slice 1):

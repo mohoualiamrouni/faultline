@@ -1,0 +1,9 @@
+metrics.service_kpis service=checkout window=2026-09-27T11:58:00Z..2026-09-27T12:10:00Z baseline=2026-09-27T11:28:00Z..2026-09-27T11:58:00Z
+robust z = (window median - baseline median) / (1.4826 MAD); 15 s step
+rps (1/s): now median 19.79 (min 19, max 20.99, n=49) | baseline 20.02 (MAD 0.4783, n=120) | z -0.3
+error_ratio (1): now median 0.2982 (min 0.001953, max 0.3145, n=49) | baseline 0.002016 (MAD 4.95e-05, n=120) | z >=1000 | shift at 2026-09-27T12:00:30Z
+latency_p50_ms (ms): now median 35.57 (min 11.47, max 37.77, n=49) | baseline 11.95 (MAD 0.3149, n=120) | z +50.6 | shift at 2026-09-27T12:00:30Z
+latency_p95_ms (ms): now median 119.6 (min 38.01, max 126, n=49) | baseline 40.12 (MAD 1.081, n=120) | z +49.6 | shift at 2026-09-27T12:00:30Z
+latency_p99_ms (ms): now median 266.4 (min 86.12, max 283, n=49) | baseline 90.77 (MAD 2.373, n=120) | z +49.9 | shift at 2026-09-27T12:00:30Z
+cpu_cores (cores): now median 0.05009 (min 0.04765, max 0.05234, n=49) | baseline 0.05015 (MAD 0.001009, n=120) | z +0.0
+memory_bytes (By): now median 1.206e+08 (min 1.143e+08, max 1.26e+08, n=49) | baseline 1.192e+08 (MAD 3.098e+06, n=120) | z +0.3

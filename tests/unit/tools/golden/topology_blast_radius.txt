@@ -1,0 +1,3 @@
+topology.blast_radius service=payment depth=3: 2 service(s) call it directly or through others
+checkout (1 hop(s))
+frontend (2 hop(s))

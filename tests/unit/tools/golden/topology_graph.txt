@@ -1,0 +1,5 @@
+topology.graph from 2026-09-27T11:28:00Z..2026-09-27T11:48:00Z: 5 services, 4 call edges (caller -> callee: calls in the window)
+checkout -> cart: 1800
+checkout -> payment: 600
+frontend -> checkout: 600
+frontend -> product-catalog: 5400

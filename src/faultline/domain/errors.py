@@ -63,6 +63,11 @@ class ToolError(FaultlineError):
     """A tool call could not run as asked (for example, its window is outside the data)."""
 
 
+class ToolPermissionDenied(FaultlineError):
+    """An agent called a tool outside its allowlist (SPEC 10, least privilege). A policy
+    violation: raised, never turned into evidence, and counted by the red-team suite."""
+
+
 class SnapshotError(FaultlineError):
     """A recorded snapshot is missing, malformed, or does not match its manifest."""
 

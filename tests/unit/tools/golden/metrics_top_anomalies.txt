@@ -1,0 +1,7 @@
+metrics.top_anomalies window=2026-09-27T11:58:00Z..2026-09-27T12:10:00Z baseline=2026-09-27T11:28:00Z..2026-09-27T11:58:00Z k=5 of 35 scored series
+ranked by |robust z| of the window median against the baseline
+1. checkout error_ratio: z >=1000, now 0.2982 vs baseline 0.002016
+2. payment error_ratio: z >=1000, now 0.4964 vs baseline 0.001995
+3. checkout latency_p50_ms: z +50.6, now 35.57 vs baseline 11.95
+4. checkout latency_p99_ms: z +49.9, now 266.4 vs baseline 90.77
+5. checkout latency_p95_ms: z +49.6, now 119.6 vs baseline 40.12
