@@ -4,20 +4,29 @@
 1. the agent's allowlist (`ToolPermissionDenied` otherwise: a policy violation, never evidence);
 2. windows clamped to the investigation's range (`windows.clamp_call`);
 3. one tool call charged to the investigation budget, repeated calls included;
-4. a repeated identical query in the same investigation returns the earlier evidence id with a note
-   and writes nothing (SPEC 6.4 rule 5);
-5. the handler fetches the full result under a timeout, through a cache (permanent in replay mode,
-   `LIVE_CACHE_TTL` in live mode);
+4. a repeated identical query in the same investigation returns the latest earlier evidence id with
+   a note and writes nothing (SPEC 6.4 rule 5), unless that row was `unavailable`: a transient
+   failure is retried;
+5. the handler fetches the full result under a timeout, through a cache;
 6. the full result is stored as canonical JSON and hashed, the digest is built from the full result
-   only and fitted to the token budget, and one `Evidence` row is written.
+   only and fitted to the token budget, and one `Evidence` row is written with its outcome.
 
 Failures that the investigation should see become evidence, never exceptions (SPEC 11): an
-unreachable backend or a timeout is an `unavailable` result, a window the data does not cover or
-another `ToolError` is an `error` result. Their messages are Faultline's own, never backend text.
+unreachable backend or a timeout is an `unavailable` row, a refused window or another `ToolError`
+an `error` row, and any unexpected exception from a handler an `error` row with a fixed message and
+a log line naming only the exception class. Messages that reach a digest are Faultline's own and
+are quoted there. Only `ok` rows replay (`recompute`); failure rows record what happened.
+
+The cache is keyed by the backend's `cache_identity` and the query, so two backends over different
+data never share an entry. It holds canonical bytes (a hit is a fresh copy), at most
+`CACHE_MAX_ENTRIES` entries and `CACHE_MAX_BYTES` bytes, least recently used first out; live entries
+expire after `LIVE_CACHE_TTL`. Failures are never cached (security review of slice 3).
 """
 
 import asyncio
+import json
 import time
+from collections import OrderedDict
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
@@ -30,9 +39,11 @@ from faultline.domain.calls import AnyToolCall, call_windows
 from faultline.domain.contracts import Evidence, QuerySpec
 from faultline.domain.errors import BackendUnavailable, ToolError, ToolPermissionDenied
 from faultline.llm.budgets import BudgetTracker, utc_now
+from faultline.observability.logging import get_logger
 from faultline.security.redaction import REDACTION_VERSION
 from faultline.telemetry.backend import TelemetryBackend
 from faultline.tools import budget as token_budget
+from faultline.tools import digests as fmt
 from faultline.tools.digests import Digest
 from faultline.tools.evidence import (
     EvidenceSink,
@@ -43,10 +54,15 @@ from faultline.tools.evidence import (
 )
 from faultline.tools.windows import clamp_call
 
+log = get_logger(__name__)
+
 JsonObject = dict[str, JsonValue]
 Outcome = Literal["ok", "unavailable", "error"]
 DEFAULT_TIMEOUT_SECONDS: Final = 10.0
 LIVE_CACHE_TTL: Final = timedelta(seconds=30)
+CACHE_MAX_ENTRIES: Final = 256
+CACHE_MAX_BYTES: Final = 64 * 1024 * 1024
+INTERNAL_ERROR: Final = "the tool failed with an internal error"
 
 
 @dataclass(frozen=True)
@@ -98,8 +114,7 @@ class ToolHandler(Protocol):
 
 @dataclass
 class _CacheEntry:
-    result: JsonObject
-    outcome: Outcome
+    data: bytes
     stored_at: datetime
 
 
@@ -107,7 +122,8 @@ class _CacheEntry:
 class ToolRegistry:
     handlers: Mapping[str, ToolHandler]
     allowlists: Mapping[str, frozenset[str]]
-    _cache: dict[str, _CacheEntry] = field(default_factory=dict, init=False)
+    _cache: OrderedDict[str, _CacheEntry] = field(default_factory=OrderedDict, init=False)
+    _cache_bytes: int = field(default=0, init=False)
 
     def tools_for(self, agent: str) -> frozenset[str]:
         return self.allowlists.get(agent, frozenset()) & self.handlers.keys()
@@ -126,17 +142,26 @@ class ToolRegistry:
             spec = self._spec(clamped, handler.query_window(clamped, context), context)
         except ToolError as error:
             spec = self._spec(call, _call_cover(call, context), context)
-            return await self._record(context, spec, handler, "error", _failure(error), started)
+            return await self._record(context, spec, handler, _failure(error), started)
         key = call_key(spec)
-        if (earlier := await context.sink.find(context.investigation_id, key)) is not None:
+        earlier = await context.sink.find(context.investigation_id, key)
+        if earlier is not None and earlier.outcome != "unavailable":
             return _repeated(earlier, started)
-        result, outcome, cached = await self._fetch(context, spec, handler, key)
-        return await self._record(context, spec, handler, outcome, result, started, cached, key)
+        result, cached = await self._fetch(context, spec, handler)
+        return await self._record(context, spec, handler, result, started, cached, key)
 
-    async def recompute(self, spec: QuerySpec, backend: TelemetryBackend) -> bytes:
-        """The canonical full result of a recorded query, run again (evidence replay)."""
-        handler = self.handlers[spec.tool]
-        result, _ = await _run(handler, spec, backend, DEFAULT_TIMEOUT_SECONDS)
+    async def recompute(self, evidence: Evidence, backend: TelemetryBackend) -> bytes:
+        """The canonical full result of an `ok` row's query, run again (evidence replay).
+
+        A failure row is a record, not a query: replaying it is refused, so a window a model wrote
+        and the registry refused never reaches a backend through replay.
+        """
+        if evidence.outcome != "ok":
+            raise ToolError(
+                f"{evidence.id} records a failure ({evidence.outcome}); it does not replay"
+            )
+        handler = self.handlers[evidence.query.tool]
+        result = await _run(handler, evidence.query, backend, DEFAULT_TIMEOUT_SECONDS)
         return canonical_bytes(result)
 
     def _spec(self, call: AnyToolCall, window: TimeWindow, context: ToolContext) -> QuerySpec:
@@ -146,36 +171,68 @@ class ToolRegistry:
         )
 
     async def _fetch(
-        self, context: ToolContext, spec: QuerySpec, handler: ToolHandler, key: str
-    ) -> tuple[JsonObject, Outcome, bool]:
+        self, context: ToolContext, spec: QuerySpec, handler: ToolHandler
+    ) -> tuple[JsonObject, bool]:
         now = context.clock()
+        key = f"{context.backend.cache_identity}|{call_key(spec)}"
+        self._evict_expired(now)
         entry = self._cache.get(key)
-        if entry is not None and (
-            spec.backend == "replay" or now - entry.stored_at <= LIVE_CACHE_TTL
-        ):
-            return entry.result, entry.outcome, True
-        result, outcome = await _run(handler, spec, context.backend, context.timeout_seconds)
-        if outcome == "ok":
-            self._cache[key] = _CacheEntry(result, outcome, now)
-        return result, outcome, False
+        if entry is not None:
+            self._cache.move_to_end(key)
+            return json.loads(entry.data), True
+        result = await _run(handler, spec, context.backend, context.timeout_seconds)
+        if result.get("outcome", "ok") == "ok":
+            self._store(key, spec.backend, result, now)
+        return result, False
+
+    def _store(self, key: str, mode: str, result: JsonObject, now: datetime) -> None:
+        try:
+            data = canonical_bytes(result)
+        except ValueError:
+            return  # `_record` turns it into an error row
+        if len(data) > CACHE_MAX_BYTES:
+            return
+        stored_at = now if mode == "live" else datetime.max.replace(tzinfo=now.tzinfo)
+        self._cache[key] = _CacheEntry(data, stored_at)
+        self._cache_bytes += len(data)
+        while len(self._cache) > CACHE_MAX_ENTRIES or self._cache_bytes > CACHE_MAX_BYTES:
+            _, evicted = self._cache.popitem(last=False)
+            self._cache_bytes -= len(evicted.data)
+
+    def _evict_expired(self, now: datetime) -> None:
+        for key in [
+            k for k, entry in self._cache.items() if now - entry.stored_at > LIVE_CACHE_TTL
+        ]:
+            self._cache_bytes -= len(self._cache.pop(key).data)
 
     async def _record(
         self,
         context: ToolContext,
         spec: QuerySpec,
         handler: ToolHandler,
-        outcome: Outcome,
         result: JsonObject,
         started: float,
         cached: bool = False,
         key: str | None = None,
     ) -> ToolResult:
-        data = canonical_bytes(result)
-        digest = (
-            handler.render(spec.call, spec.window, result)
-            if outcome == "ok"
-            else Digest([f"{spec.tool}: {outcome}: {result['reason']}"])
-        )
+        outcome = _outcome(result)
+        try:
+            data = canonical_bytes(result)
+            digest = (
+                handler.render(spec.call, spec.window, result)
+                if outcome == "ok"
+                else Digest([f"{spec.tool}: {outcome}: {fmt.quoted(str(result['reason']))}"])
+            )
+        except Exception as error:  # noqa: BLE001  any rendering failure becomes an error row
+            log.error(
+                "tool.render_failed",
+                investigation_id=context.investigation_id,
+                tool=spec.tool,
+                error=type(error).__name__,
+            )
+            result, outcome = {"outcome": "error", "reason": INTERNAL_ERROR}, "error"
+            data = canonical_bytes(result)
+            digest = Digest([f"{spec.tool}: error: {fmt.quoted(INTERNAL_ERROR)}"])
         fitted = token_budget.fit_to_budget(digest.header, digest.rows, context.token_budget)
         evidence = Evidence(
             id=new_evidence_id(),
@@ -186,6 +243,7 @@ class ToolRegistry:
             full_result_ref=await context.sink.store_full_result(data),
             full_result_sha256=sha256_hex(data),
             redaction_version=REDACTION_VERSION,
+            outcome=outcome,
             created_at=context.clock(),
         )
         await context.sink.append(evidence, key or call_key(spec))
@@ -206,25 +264,32 @@ class ToolRegistry:
 
 async def _run(
     handler: ToolHandler, spec: QuerySpec, backend: TelemetryBackend, timeout_seconds: float
-) -> tuple[JsonObject, Outcome]:
+) -> JsonObject:
+    """The handler's full result, or a failure result with a fixed message."""
     try:
         async with asyncio.timeout(timeout_seconds):
-            return await handler.fetch(spec.call, spec.window, backend), "ok"
+            return await handler.fetch(spec.call, spec.window, backend)
     except TimeoutError:
-        reason = f"timed out after {timeout_seconds:g} s"
-        return {"outcome": "unavailable", "reason": reason}, "unavailable"
+        return {"outcome": "unavailable", "reason": f"timed out after {timeout_seconds:g} s"}
     except BackendUnavailable:
-        return {"outcome": "unavailable", "reason": "the backend is unavailable"}, "unavailable"
+        return {"outcome": "unavailable", "reason": "the backend is unavailable"}
     except ToolError as error:
-        return _failure(error), "error"
+        return _failure(error)
+    except Exception as error:  # noqa: BLE001  SPEC 11: a tool failure is evidence, not a crash
+        log.error("tool.failed", tool=spec.tool, error=type(error).__name__)
+        return {"outcome": "error", "reason": INTERNAL_ERROR}
+
+
+def _outcome(result: JsonObject) -> Outcome:
+    value = result.get("outcome", "ok")
+    return value if value in ("unavailable", "error") else "ok"  # type: ignore[return-value]
 
 
 def _failure(error: ToolError) -> JsonObject:
-    return {"outcome": "error", "reason": str(error)}
+    return {"outcome": "error", "reason": fmt.clean(str(error))}
 
 
 def _call_cover(call: AnyToolCall, context: ToolContext) -> TimeWindow:
-
     windows = call_windows(call)
     if not windows:
         return context.bounds
@@ -241,7 +306,7 @@ def _repeated(earlier: Evidence, started: float) -> ToolResult:
         evidence_id=earlier.id,
         truncated=False,
         stats=ToolStats(
-            outcome="ok",
+            outcome=earlier.outcome,
             rows_total=0,
             rows_shown=0,
             estimated_tokens=token_budget.estimate_tokens(note),

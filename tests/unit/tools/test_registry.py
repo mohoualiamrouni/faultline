@@ -68,7 +68,7 @@ async def test_replaying_a_query_spec_reproduces_the_hash(
     for payload in TOOL_CALLS.values():
         await registry.call(context, call(payload))
     for row in sink.rows:
-        data = await registry.recompute(row.query, context.backend)
+        data = await registry.recompute(row, context.backend)
         assert sha256_hex(data) == row.full_result_sha256
         assert await sink.full_result(row.full_result_ref) == data
 
@@ -127,7 +127,7 @@ async def test_an_unavailable_backend_becomes_evidence_without_its_message(
 ) -> None:
     result = await registry.call(make_context(CountingBackend(backend, fail=True), sink), KPIS)
     assert result.stats.outcome == "unavailable"
-    assert result.digest == "metrics.service_kpis: unavailable: the backend is unavailable"
+    assert result.digest == 'metrics.service_kpis: unavailable: "the backend is unavailable"'
     assert "secret" not in result.digest
     assert [row.id for row in sink.rows] == [result.evidence_id]
 

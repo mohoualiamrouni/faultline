@@ -7,6 +7,8 @@ results keep every point read, so the Verifier can check a claim such as "the er
 12:00:30" against the data, not the digest.
 """
 
+import asyncio
+import math
 from datetime import timedelta
 from typing import Final
 
@@ -36,12 +38,19 @@ def _baseline_before(window: TimeWindow, context: ToolContext) -> TimeWindow:
 
 
 def summarize(
-    points: list[SeriesPoint], window: TimeWindow, baseline: TimeWindow, *, keep_points: bool
+    points: list[SeriesPoint],
+    window: TimeWindow,
+    baseline: TimeWindow,
+    *,
+    keep_points: bool,
+    find_change_point: bool = True,
 ) -> JsonObject:
     """Baseline and current statistics of one series, with its change point. Pure.
 
     The baseline is half-open (`[start, end)`), the window closed, and the change point is searched
-    over every point of the range that covers both, in time order.
+    over every point of the range that covers both, in time order. A statistic that is not a
+    finite number (a series near the float limits overflows) is `None`, never infinity, so the
+    full result always serializes (security review of slice 3, finding 2).
     """
     before = [p.value for p in points if baseline.start <= p.ts < baseline.end]
     during = [p.value for p in points if window.start <= p.ts <= window.end]
@@ -49,28 +58,33 @@ def summarize(
     ordered = [p for p in points if span.start <= p.ts <= span.end]
     reference = stats.baseline(before) if before else None
     current = stats.baseline(during) if during else None
-    split = stats.change_point([p.value for p in ordered])
+    split = stats.change_point([p.value for p in ordered]) if find_change_point else None
+    z = None
+    if reference is not None and current is not None and math.isfinite(reference.scale):
+        z = finite(stats.robust_z(current.median, reference))
     summary: JsonObject = {
         "baseline": None
         if reference is None
-        else {"median": reference.median, "mad": reference.mad, "n": reference.n},
+        else {"median": finite(reference.median), "mad": finite(reference.mad), "n": reference.n},
         "current": None
         if current is None
         else {
-            "median": current.median,
+            "median": finite(current.median),
             "min": min(during),
             "max": max(during),
             "last": during[-1],
             "n": current.n,
         },
-        "robust_z": None
-        if reference is None or current is None
-        else stats.robust_z(current.median, reference),
+        "robust_z": z,
         "change_point": None if split is None else ordered[split].ts.isoformat(),
     }
     if keep_points:
         summary["points"] = [[p.ts.isoformat(), p.value] for p in ordered]
     return summary
+
+
+def finite(value: float | None) -> float | None:
+    return value if value is not None and math.isfinite(value) else None
 
 
 def _row(metric: str, unit: str, summary: JsonObject) -> str:
@@ -111,7 +125,9 @@ class ServiceKpis:
         for metric in catalog_names():
             series = await backend.query_series(metric, window, call.service)
             points = list(series[0].points) if series else []
-            entry = summarize(points, call.window, baseline, keep_points=True)
+            entry = await asyncio.to_thread(
+                summarize, points, call.window, baseline, keep_points=True
+            )
             metrics.append({"metric": metric, "unit": template(metric).unit, **entry})
         return {
             "service": call.service,
@@ -142,14 +158,16 @@ class Compare:
     ) -> JsonObject:
         series = await backend.query_series(call.metric, window, call.service)
         points = list(series[0].points) if series else []
-        summary = summarize(points, call.window, call.baseline, keep_points=True)
+        summary = await asyncio.to_thread(
+            summarize, points, call.window, call.baseline, keep_points=True
+        )
         current, reference = summary["current"], summary["baseline"]
         delta = relative = None
         if isinstance(current, dict) and isinstance(reference, dict):
             now, before = _f(current["median"]), _f(reference["median"])
             if now is not None and before is not None:
-                delta = now - before
-                relative = delta / abs(before) if before else None
+                delta = finite(now - before)
+                relative = finite(delta / abs(before)) if delta is not None and before else None
         return {
             "service": call.service,
             "metric": call.metric,
@@ -182,14 +200,26 @@ class TopAnomalies:
         self, call: MetricsTopAnomalies, window: TimeWindow, backend: TelemetryBackend
     ) -> JsonObject:
         baseline = TimeWindow(start=window.start, end=call.window.start)
-        scored: list[tuple[float, str, str, JsonObject]] = []
-        for metric in catalog_names():
-            for series in await backend.query_series(metric, window):
-                summary = summarize(list(series.points), call.window, baseline, keep_points=False)
+        fetched = [
+            (metric, series)
+            for metric in catalog_names()
+            for series in await backend.query_series(metric, window)
+        ]
+
+        def score() -> list[tuple[float, str, str, JsonObject]]:
+            # No change point here: the ranking needs only z, and this runs over every series.
+            scored = []
+            for metric, series in fetched:
+                summary = summarize(
+                    list(series.points), call.window, baseline,
+                    keep_points=False, find_change_point=False,
+                )  # fmt: skip
                 z = _f(summary["robust_z"])
                 if z is not None:
-                    scored.append((-abs(z), metric, series.service, summary))
-        scored.sort(key=lambda item: item[:3])
+                    scored.append((-abs(z), metric, fmt.clean_name(series.service), summary))
+            return sorted(scored, key=lambda item: item[:3])
+
+        scored = await asyncio.to_thread(score)
         return {
             "window": _window_json(call.window),
             "baseline": _window_json(baseline),
@@ -208,7 +238,8 @@ class TopAnomalies:
             "ranked by |robust z| of the window median against the baseline",
         ]
         rows = [
-            f"{rank}. {entry['service']} {entry['metric']}: z {fmt.zscore(_f(entry['robust_z']))},"
+            f"{rank}. {fmt.name(str(entry['service']))} {entry['metric']}:"
+            f" z {fmt.zscore(_f(entry['robust_z']))},"
             f" now {fmt.num(_current_median(entry))}"
             f" vs baseline {fmt.num(_baseline_median(entry))}"
             for rank, entry in enumerate(entries[: call.k], start=1)

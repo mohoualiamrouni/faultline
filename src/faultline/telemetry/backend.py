@@ -34,6 +34,13 @@ class TelemetryBackend(Protocol):
         """The snapshot a replay backend reads; None in live mode."""
         ...
 
+    @property
+    def cache_identity(self) -> str:
+        """What the data behind this backend is: two backends with the same identity return the
+        same results. Replay: the snapshot id and the hash of its manifest; live: the endpoints
+        and tenant (slice 6). Part of every cache key (security review of slice 3, finding 5)."""
+        ...
+
     async def query_series(
         self, metric: KpiMetric, window: TimeWindow, service: str | None = None
     ) -> list[Series]:
@@ -82,6 +89,8 @@ class TelemetryBackend(Protocol):
         """The service graph of the control window. Ordered by (caller, callee)."""
         ...
 
-    async def upstream_status(self, provider: str) -> UpstreamStatus:
-        """Status of one external provider; indicator `unknown` when none was recorded."""
+    async def upstream_status(self, provider: str, status_url: str) -> UpstreamStatus:
+        """Status of one external provider, read from `status_url`, a URL the tool layer takes
+        from its fixed provider table (never from a model); indicator `unknown` when none was
+        recorded."""
         ...

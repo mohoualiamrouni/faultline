@@ -17,6 +17,7 @@ snapshot) raise `SnapshotError` with a fixed message, never the row's content.
 """
 
 import asyncio
+import hashlib
 import json
 import re
 from collections.abc import Callable
@@ -135,6 +136,14 @@ class ReplayBackend:
         return self._snapshot.meta.snapshot_id
 
     @property
+    def cache_identity(self) -> str:
+        meta = self._snapshot.meta
+        manifest = hashlib.sha256(
+            json.dumps(meta.files, sort_keys=True).encode("utf-8")
+        ).hexdigest()
+        return f"replay:{meta.snapshot_id}:{manifest}"
+
+    @property
     def snapshot(self) -> LoadedSnapshot:
         return self._snapshot
 
@@ -161,9 +170,13 @@ class ReplayBackend:
         if len(rows) > MAX_SERIES_ROWS:
             raise ToolError(f"more than {MAX_SERIES_ROWS} points; narrow the window or service")
 
+        step_us = STEP // _US
+
         def convert() -> list[Series]:
             grouped: dict[str, list[SeriesPoint]] = {}
             for name, ts_us, value in rows:
+                if ts_us % step_us:  # one point per step: a denser series is a corrupted snapshot
+                    raise ValueError("series point off the catalog grid")
                 grouped.setdefault(name, []).append(SeriesPoint(ts=_from_us(ts_us), value=value))
             return [
                 Series(metric=metric, service=name, points=tuple(points))
@@ -252,7 +265,7 @@ class ReplayBackend:
     async def topology(self) -> list[TopologyEdge]:
         return list(self._snapshot.topology)
 
-    async def upstream_status(self, provider: str) -> UpstreamStatus:
+    async def upstream_status(self, provider: str, status_url: str) -> UpstreamStatus:
         for status in self._snapshot.status:
             if status.provider == provider:
                 return status

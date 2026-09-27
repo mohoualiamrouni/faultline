@@ -7,7 +7,6 @@ Descriptions and authors are text from the change feed: sanitized, capped and JS
 
 from faultline.domain.base import TimeWindow
 from faultline.domain.calls import ChangesRecent
-from faultline.security.sanitize import sanitize
 from faultline.telemetry.backend import TelemetryBackend
 from faultline.telemetry.types import ChangeEvent
 from faultline.tools import digests as fmt
@@ -17,8 +16,10 @@ from faultline.tools.registry import JsonObject, ToolContext
 
 def _change_json(change: ChangeEvent) -> JsonObject:
     data = change.model_dump(mode="json")
-    data["description"] = sanitize(change.description).text
-    data["author"] = None if change.author is None else sanitize(change.author).text
+    data["target"] = fmt.clean_name(change.target)
+    data["service"] = None if change.service is None else fmt.clean_name(change.service)
+    data["description"] = fmt.clean(change.description)
+    data["author"] = None if change.author is None else fmt.clean(change.author)
     return data
 
 
@@ -52,14 +53,23 @@ class Recent:
             "times are intervals when the feed knows a change only within a range",
         ]
         rows = [
-            f"{change['id']} [{change['kind']}] {change['target']}"
-            f"{' (service ' + str(change['service']) + ')' if change['service'] else ''}"
+            f"{change['id']} [{change['kind']}] {fmt.name(_text(change['target']))}"
+            f"{_scope(change)}"
             f" {when(str(change['ts_earliest']), str(change['ts_latest']))}:"
             f" {fmt.quoted(str(change['description']))}"
-            f" by {fmt.quoted(change['author'] if isinstance(change['author'], str) else None)}"
+            f" by {fmt.quoted(_text(change['author']))}"
             for change in changes
         ]
         return Digest(header, rows)
+
+
+def _scope(change: dict[str, object]) -> str:
+    service = _text(change["service"])
+    return f" (service {fmt.name(service)})" if service else ""
+
+
+def _text(value: object) -> str | None:
+    return value if isinstance(value, str) else None
 
 
 def _list(value: object) -> list[object]:

@@ -17,6 +17,7 @@ Names, fields and semantics follow the SPEC skeleton. Extensions, all stricter t
   windows of its call, and a replay query names its snapshot;
 - `RemediationProposal.requires_approval` can only be true; snapshot and runbook ids have a safe
   id pattern;
+- `Evidence.outcome` separates replayable rows ("ok") from recorded failures;
 - `Evidence.redaction_version` records the redaction its full result went through, so a replay
   applies the same one (M1 plan, condition 2).
 """
@@ -119,6 +120,9 @@ class Evidence(Contract):
     full_result_ref: NonEmptyStr
     full_result_sha256: Annotated[str, Field(pattern=r"^[0-9a-f]{64}$")]
     redaction_version: Annotated[str, Field(pattern=r"^[1-9][0-9]*$")]
+    # What the call produced. Only "ok" rows are queries that replay; "unavailable" and "error"
+    # rows record a failure or a refused call (security review of M1 slice 3, finding 4).
+    outcome: Literal["ok", "unavailable", "error"] = "ok"
     created_at: UtcDatetime
 
 

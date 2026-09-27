@@ -14,6 +14,11 @@ evenly spaced splits, then every split around the best one, which bounds the cos
 window (5,760 points at 15 s). A split is reported only when the right side's median differs from
 the left side's by at least `SHIFT_THRESHOLD` robust scales; otherwise the series has no change
 point and noise is not reported as one.
+
+Cost is bounded whatever the input (security review of slice 3, finding 3): a series longer than
+`MAX_POINTS` is decimated to at most that many points and the index mapped back, so the resolution
+of the change point is then `ceil(n / MAX_POINTS)` points (one minute for 24 hours at 15 s), and a
+series holding a non-finite or extreme value (beyond `EXTREME`) has no change point.
 """
 
 import math
@@ -28,6 +33,8 @@ Z_CAP: Final = 1000.0
 MAX_CANDIDATES: Final = 64
 MIN_SIDE: Final = 2
 SHIFT_THRESHOLD: Final = 3.0
+MAX_POINTS: Final = 1500  # longer series are decimated first (security review of slice 3)
+EXTREME: Final = 1e150  # beyond this, sums of deviations can overflow to infinity
 
 
 @dataclass(frozen=True)
@@ -55,6 +62,16 @@ def robust_z(value: float, reference: Baseline) -> float:
 
 def change_point(values: Sequence[float]) -> int | None:
     """Index of the first point after the shift, or None when there is no clear shift."""
+    if any(not math.isfinite(value) or abs(value) > EXTREME for value in values):
+        return None
+    if len(values) > MAX_POINTS:
+        factor = math.ceil(len(values) / MAX_POINTS)
+        found = _change_point(values[::factor])
+        return None if found is None else found * factor
+    return _change_point(values)
+
+
+def _change_point(values: Sequence[float]) -> int | None:
     n = len(values)
     if n < 2 * MIN_SIDE:
         return None

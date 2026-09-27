@@ -120,7 +120,9 @@ async def test_changes_overlap_and_service(backend: ReplayBackend) -> None:
 async def test_topology_and_status(backend: ReplayBackend) -> None:
     edges = await backend.topology()
     assert [(e.caller, e.callee) for e in edges] == sorted((c, d) for c, d, _ in fixture.EDGES)
-    status = await backend.upstream_status("stripe")
+    status = await backend.upstream_status(
+        "stripe", "https://status.example.com/api/v2/summary.json"
+    )
     assert status.indicator == "unknown"
     assert status.incidents == ()
 

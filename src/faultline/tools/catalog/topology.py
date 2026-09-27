@@ -4,6 +4,9 @@ The graph is the service call graph of the control window (in replay mode, `topo
 snapshot). `neighbors` follows edges both ways; `blast_radius` follows them backwards, to the
 services that call the given one directly or through others, which is what fails with it. The
 query window recorded in the evidence is the control window the graph comes from.
+
+Service names come from telemetry, which anyone can write to: they are cleaned in the full result
+and printed with `digests.name` (security review of slice 3, finding 1).
 """
 
 from collections import deque
@@ -20,8 +23,13 @@ from faultline.tools.digests import Digest
 from faultline.tools.registry import JsonObject, ToolContext
 
 
-def _edges_json(edges: Iterable[TopologyEdge]) -> list[JsonValue]:
-    return [edge.model_dump(mode="json") for edge in edges]
+def cleaned(edges: Iterable[TopologyEdge]) -> list[TopologyEdge]:
+    return [
+        TopologyEdge(
+            caller=fmt.clean_name(edge.caller), callee=fmt.clean_name(edge.callee), calls=edge.calls
+        )
+        for edge in edges
+    ]
 
 
 def reach(edges: list[TopologyEdge], start: str, depth: int, *, forward: bool) -> dict[str, int]:
@@ -44,13 +52,14 @@ def reach(edges: list[TopologyEdge], start: str, depth: int, *, forward: bool) -
     return hops
 
 
-def _nodes(edges: list[TopologyEdge]) -> list[str]:
-    return sorted({edge.caller for edge in edges} | {edge.callee for edge in edges})
+def _nodes(edges: list[TopologyEdge]) -> list[JsonValue]:
+    names = {edge.caller for edge in edges} | {edge.callee for edge in edges}
+    return list[JsonValue](sorted(names))
 
 
 def _ranked(hops: dict[str, int]) -> list[JsonValue]:
-    return [{"service": name, "hops": count} for name, count in sorted(hops.items(),
-            key=lambda item: (item[1], item[0]))]  # fmt: skip
+    ordered = sorted(hops.items(), key=lambda item: (item[1], item[0]))
+    return [{"service": service, "hops": count} for service, count in ordered]
 
 
 class _FromControlWindow:
@@ -62,8 +71,11 @@ class Graph(_FromControlWindow):
     async def fetch(
         self, call: TopologyGraph, window: TimeWindow, backend: TelemetryBackend
     ) -> JsonObject:
-        edges = await backend.topology()
-        return {"nodes": list(_nodes(edges)), "edges": _edges_json(edges)}
+        edges = cleaned(await backend.topology())
+        return {
+            "nodes": _nodes(edges),
+            "edges": [edge.model_dump(mode="json") for edge in edges],
+        }
 
     def render(self, call: TopologyGraph, window: TimeWindow, result: JsonObject) -> Digest:
         edges = _items(result["edges"])
@@ -71,7 +83,11 @@ class Graph(_FromControlWindow):
             f"topology.graph from {fmt.window(window)}: {_count(result['nodes'])} services,"
             f" {len(edges)} call edges (caller -> callee: calls in the window)"
         ]
-        rows = [f"{edge['caller']} -> {edge['callee']}: {edge['calls']}" for edge in edges]
+        rows = [
+            f"{fmt.name(_text(edge['caller']))} -> {fmt.name(_text(edge['callee']))}:"
+            f" {edge['calls']}"
+            for edge in edges
+        ]
         return Digest(header, rows)
 
 
@@ -79,7 +95,7 @@ class Neighbors(_FromControlWindow):
     async def fetch(
         self, call: TopologyNeighbors, window: TimeWindow, backend: TelemetryBackend
     ) -> JsonObject:
-        edges = await backend.topology()
+        edges = cleaned(await backend.topology())
         return {
             "service": call.service,
             "known": call.service in _nodes(edges),
@@ -90,16 +106,9 @@ class Neighbors(_FromControlWindow):
     def render(self, call: TopologyNeighbors, window: TimeWindow, result: JsonObject) -> Digest:
         header = [f"topology.neighbors service={call.service} depth={call.depth}"]
         if not result["known"]:
-            return Digest(
-                [*header, f"{call.service} is not in the topology of {fmt.window(window)}"]
-            )
-        rows = [
-            f"caller {entry['service']} ({entry['hops']} hop(s))"
-            for entry in _items(result["callers"])
-        ] + [
-            f"callee {entry['service']} ({entry['hops']} hop(s))"
-            for entry in _items(result["callees"])
-        ]
+            return Digest([*header, _unknown(call.service, window)])
+        rows = [_hop("caller ", entry) for entry in _items(result["callers"])]
+        rows += [_hop("callee ", entry) for entry in _items(result["callees"])]
         return Digest(header, rows)
 
 
@@ -107,7 +116,7 @@ class BlastRadius(_FromControlWindow):
     async def fetch(
         self, call: TopologyBlastRadius, window: TimeWindow, backend: TelemetryBackend
     ) -> JsonObject:
-        edges = await backend.topology()
+        edges = cleaned(await backend.topology())
         return {
             "service": call.service,
             "known": call.service in _nodes(edges),
@@ -121,11 +130,8 @@ class BlastRadius(_FromControlWindow):
             f" {len(affected)} service(s) call it directly or through others"
         ]
         if not result["known"]:
-            return Digest(
-                [*header, f"{call.service} is not in the topology of {fmt.window(window)}"]
-            )
-        rows = [_hop("", entry).lstrip() for entry in affected]
-        return Digest(header, rows)
+            return Digest([*header, _unknown(call.service, window)])
+        return Digest(header, [_hop("", entry) for entry in affected])
 
 
 def _count(value: object) -> int:
@@ -137,7 +143,11 @@ def _unknown(service: str, window: TimeWindow) -> str:
 
 
 def _hop(role: str, entry: JsonObject) -> str:
-    return f"{role} {entry['service']} ({entry['hops']} hop(s))"
+    return f"{role}{fmt.name(_text(entry['service']))} ({entry['hops']} hop(s))"
+
+
+def _text(value: JsonValue) -> str | None:
+    return value if isinstance(value, str) else None
 
 
 def _items(value: object) -> list[JsonObject]:

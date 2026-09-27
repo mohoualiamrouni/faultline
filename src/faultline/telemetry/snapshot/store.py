@@ -51,6 +51,7 @@ from faultline.telemetry.snapshot.format import (
     SnapshotCase,
     SnapshotMeta,
 )
+from faultline.telemetry.timeparse import EPOCH
 from faultline.telemetry.types import (
     ChangeEvent,
     LogRecord,
@@ -124,6 +125,9 @@ def write_snapshot(
         [point.ts for entry in series for point in entry.points],
         case.windows.history,
     )
+    step = STEP.total_seconds()
+    if any((point.ts - EPOCH).total_seconds() % step for entry in series for point in entry.points):
+        raise SnapshotError("series points must lie on the catalog grid")
     events = case.windows.event_window
     _check_inside("span", [span.start_ts for span in spans], events)
     _check_inside("log", [record.ts for record in logs], events)

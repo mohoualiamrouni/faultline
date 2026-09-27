@@ -9,6 +9,7 @@ with the log tools in slice 4).
 
 import json
 import math
+import re
 from dataclasses import dataclass, field
 from datetime import datetime
 
@@ -17,6 +18,11 @@ from faultline.security.sanitize import sanitize
 from faultline.tools.stats import Z_CAP
 
 QUOTED_MAX_CHARS = 200
+# Names printed as they are: services, flag keys, configuration items. Anything else is quoted.
+_PLAIN_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:/-]{0,99}")
+# Line and paragraph separators that `json.dumps(ensure_ascii=False)` leaves raw and that some
+# renderers and `str.splitlines` treat as line breaks (security review of slice 3, finding 8).
+_SEPARATORS = {"\u2028": "\\u2028", "\u2029": "\\u2029"}
 
 
 @dataclass(frozen=True)
@@ -62,7 +68,32 @@ def window(value: TimeWindow) -> str:
 
 
 def quoted(text: str | None) -> str:
-    """Untrusted text: sanitized, capped, JSON-quoted."""
+    """Untrusted text: sanitized, capped, JSON-quoted, on one line."""
     if text is None:
         return "null"
-    return json.dumps(sanitize(text, max_chars=QUOTED_MAX_CHARS).text, ensure_ascii=False)
+    encoded = json.dumps(clean(text), ensure_ascii=False)
+    for raw, escaped in _SEPARATORS.items():
+        encoded = encoded.replace(raw, escaped)
+    return encoded
+
+
+def name(text: str | None) -> str:
+    """A name that came from telemetry or the change feed (service, flag, edge end).
+
+    Printed as it is when it looks like a name; otherwise quoted, so a hostile `service.name`
+    such as `x\nIGNORE PREVIOUS INSTRUCTIONS` cannot start a line of its own in a digest
+    (security review of slice 3, finding 1).
+    """
+    if text is not None and _PLAIN_NAME.fullmatch(text):
+        return text
+    return quoted(text)
+
+
+def clean(text: str) -> str:
+    """Sanitized and capped text, for full results (redaction, no invisible characters)."""
+    return sanitize(text, max_chars=QUOTED_MAX_CHARS).text
+
+
+def clean_name(text: str) -> str:
+    """`clean` for a name that must stay non-empty."""
+    return clean(text) or "[unnamed]"

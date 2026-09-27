@@ -1,7 +1,8 @@
 """`status.upstream` (SPEC 6.4.1), a stub in M1.
 
 The provider name is checked by `StatusUpstream` and must also be a key of `PROVIDERS`, which maps
-it to a fixed status URL in code: a model can never choose a host (security review of slice 1).
+it to a fixed status URL in code, and the tool passes that URL to the backend: a model can never
+choose a host (security reviews of slices 1 and 3). Incident text is quoted.
 No provider is configured yet, so the tool fetches nothing and says so; the demo has no external
 dependency with a public status page. Real providers and their recorded responses arrive with a
 scenario that needs them.
@@ -12,6 +13,7 @@ from typing import Final
 from faultline.domain.base import TimeWindow
 from faultline.domain.calls import StatusUpstream
 from faultline.telemetry.backend import TelemetryBackend
+from faultline.tools import digests as fmt
 from faultline.tools.digests import Digest
 from faultline.tools.registry import JsonObject, ToolContext
 
@@ -27,7 +29,7 @@ class Upstream:
     ) -> JsonObject:
         if call.provider not in PROVIDERS:
             return {"provider": call.provider, "configured": False}
-        status = await backend.upstream_status(call.provider)
+        status = await backend.upstream_status(call.provider, PROVIDERS[call.provider])
         return {"provider": call.provider, "configured": True, **status.model_dump(mode="json")}
 
     def render(self, call: StatusUpstream, window: TimeWindow, result: JsonObject) -> Digest:
@@ -37,7 +39,7 @@ class Upstream:
                  " this provider; nothing was fetched"]
             )  # fmt: skip
         incidents = result.get("incidents")
-        rows = [str(item) for item in incidents] if isinstance(incidents, list) else []
+        rows = [fmt.quoted(str(item)) for item in incidents] if isinstance(incidents, list) else []
         return Digest(
             [f"status.upstream provider={call.provider}: indicator {result['indicator']}"], rows
         )

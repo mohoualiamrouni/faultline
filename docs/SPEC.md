@@ -518,6 +518,7 @@ class Evidence(BaseModel):
     full_result_ref: str
     full_result_sha256: str
     redaction_version: str  # replay applies the same redaction (M1 plan, condition 2)
+    outcome: Literal["ok", "unavailable", "error"] = "ok"  # only "ok" rows replay
     created_at: datetime
 
 

@@ -106,6 +106,12 @@ All notable changes to this project are recorded here. Format:
   24 hours; snapshot and runbook ids cannot contain a path.
 
 ### Fixed
+- Tool layer hardening after the slice 3 security review: names from telemetry are quoted unless
+  they look like names, so they cannot inject digest lines; non-finite statistics become `None`
+  and unexpected handler failures become `error` evidence; change points are bounded in cost and
+  scoring runs off the event loop; `Evidence.outcome` marks failure rows, which no longer replay;
+  the result cache is bounded and keyed by backend identity; `status.upstream` passes its fixed
+  URL; failure reasons are quoted; unavailable results are retried.
 - Replay hardening after the slice 2 security review: snapshot files are read once through
   descriptors that follow no symbolic link, size-capped, and hashed and parsed from the same bytes,
   so a file swapped after verification is never used; DuckDB is locked at connect time with memory,

@@ -46,7 +46,7 @@ class EvidenceSink(Protocol):
     async def append(self, evidence: Evidence, call_key: str) -> None: ...
 
     async def find(self, investigation_id: str, call_key: str) -> Evidence | None:
-        """The row an identical earlier call wrote in this investigation, if any."""
+        """The latest row an identical earlier call wrote in this investigation, if any."""
         ...
 
     async def full_result(self, reference: str) -> bytes: ...
@@ -69,7 +69,7 @@ class InMemoryEvidenceSink:
         if any(row.id == evidence.id for row in self.rows):
             raise ToolError("evidence ids are unique")
         self.rows.append(evidence)
-        self._by_key.setdefault((evidence.investigation_id, call_key), evidence)
+        self._by_key[(evidence.investigation_id, call_key)] = evidence
 
     async def find(self, investigation_id: str, call_key: str) -> Evidence | None:
         return self._by_key.get((investigation_id, call_key))
