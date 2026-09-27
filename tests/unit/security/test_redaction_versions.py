@@ -16,8 +16,8 @@ from tests.fixtures import redaction_corpus as corpus
 # The output of each released version on the corpus. A change to a released version fails here:
 # add a version instead (never edit one), then pin its hash below.
 GOLDEN = {
-    "1": "d4d4bc62cd400c094aee6cd0c46226ce36e11bb0402185c9cb5acf270e2d6cf7",
-    "2": "801619470c8c1604f6c5a3ef2db46446ab06043410def4a9a3df0d13e1c3bfcc",
+    "1": "1e7acdb6365e8b2f8fed1ab602df177e7cf4557ba998475dcb092c138f2e749d",
+    "2": "ec9d8739c061b04f144964689359a1d5542cb78d87769bf0c074df79cc3cfa02",
 }
 # The definition of each released version: pattern sources, flags, constants, Unicode version.
 # Catches an edit the corpus does not exercise (security review of slice 4, finding 6).
@@ -48,18 +48,26 @@ def test_unknown_version_is_refused() -> None:
         redactor("9")
 
 
-def test_version_2_leaks_and_over_masks_what_docs_results_says() -> None:
-    """Numbers recorded in docs/RESULTS.md. `opaque-token` is a 32-character random token below
-    the 4.5-bit entropy limit (see the corpus module)."""
-    rules = REDACTION_VERSIONS["2"]
-    assert corpus.leaks(rules) == ["opaque-token"]
-    assert corpus.over_masked(rules) == []
+# Failures per corpus category (leaks for positives, changes for negatives): the numbers in
+# docs/RESULTS.md, with their intervals there. Categories not listed have 0.
+FAILURES = {
+    "1": {"key-glpat": 200, "pem-block": 200, "high-entropy-20-64": 200, "hex-32": 200,
+          "hex-40": 200, "hex-64": 200, "card-plain": 200, "card-spaced": 200,
+          "card-dashed": 200, "email-idn": 200, "attr-sensitive-key": 200, "token-counter": 330},
+    "2": {"key-glpat": 171, "pem-block": 80, "high-entropy-20-64": 54, "hex-32": 200,
+          "hex-40": 200, "hex-64": 200, "email-idn": 200, "hash-base64": 330,
+          "uuid-digits-only": 30},
+}  # fmt: skip
 
 
-def test_version_1_is_the_m0_behavior() -> None:
-    rules = REDACTION_VERSIONS["1"]
-    assert "card-plain" in corpus.leaks(rules)
-    assert corpus.over_masked(rules) == ["keep-11", "keep-14"]  # max_tokens, input_tokens
+@pytest.mark.parametrize("version", sorted(FAILURES))
+def test_failures_per_category_are_what_docs_results_says(version: str) -> None:
+    measured = corpus.rates(REDACTION_VERSIONS[version])
+    assert {category: bad for category, (bad, _) in measured.items() if bad} == FAILURES[version]
+    # Every category has at least 200 cases, except the distinct real demo lines (n = 10).
+    assert all(
+        total >= corpus.PER_CATEGORY for c, (_, total) in measured.items() if c != "demo-line"
+    )
 
 
 def test_emit_raw_pii_attributes_redacted() -> None:
@@ -103,3 +111,33 @@ def test_tokens_below_twenty_characters_are_kept() -> None:
     nineteen, twenty = "aB3dE5fG7hJ9kL1mN2p", "aB3dE5fG7hJ9kL1mN2pQ"
     assert redactor("2").text(f"t {nineteen}") == f"t {nineteen}"
     assert len(twenty) == 20
+
+
+@pytest.mark.parametrize("key", ["token", "secret", "api_key", "password", "authorization"])
+def test_hex_under_a_secret_key_is_masked_by_the_key_rule(key: str) -> None:
+    """Owner's review of slice 4: the value rule keeps hexadecimal tokens (trace ids, hashes), so
+    a hexadecimal secret is caught only by its key. Both the `key=value` text form and the
+    attribute form must mask it."""
+    value = "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08"
+    rules = redactor("2")
+    assert rules.text(f"trace 4bf92f3577b34da6a3ce929d0e0e4736 {value}").endswith(value)
+    assert value not in rules.text(f"{key}={value}")
+    assert value not in rules.text(f'{{"{key}": "{value}"}}')
+    assert rules.attrs({key: value}) == {key: REDACTED}
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        '{\\"password\\":\\"hunter2abc\\"}',  # JSON-escaped
+        "GET /reset?to=alice.martin%40example.com",  # percent-encoded address
+        "card 4111.1111.1111.1111 ok",  # dotted card
+        "items 4111 1111 1111 1111 500",  # card next to other digits
+        "payment failed cvv=731",
+        '{"card_cvv": 482}',
+    ],
+)
+def test_shapes_found_by_the_slice_4_review_are_masked(text: str) -> None:
+    out = redactor("2").text(text)
+    for secret in ("hunter2abc", "alice.martin", "4111", "731", "482"):
+        assert secret not in out

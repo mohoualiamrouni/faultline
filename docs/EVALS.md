@@ -128,6 +128,10 @@ check).
 - Repetitions: k = 3 runs per case for dev and test suites, k = 1 for smoke.
 - Confidence intervals: cluster bootstrap (resample cases, then runs within a case), 10,000 resamples, 95%
   percentile intervals.
+- Deterministic component measurements with one binary outcome per case and no repetition (for
+  example redaction leak and over-masking rates) report the 95% Wilson score interval
+  (`faultline.evals.stats.wilson_interval`); a percentile bootstrap degenerates at 0 or n
+  failures.
 - Paired comparisons on identical cases. Binary metrics: exact McNemar test on per-case majority
   correctness. Continuous metrics: paired bootstrap of the mean difference. Ablation tables apply the Holm
   correction.

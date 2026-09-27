@@ -98,6 +98,9 @@ All notable changes to this project are recorded here. Format:
   and e-mail expressions were cubic and quadratic; same output). Trace tools survive cyclic and
   duplicated span ids. Faultline's own logs redact e-mails, namedtuples and other objects and never
   raise. New dependency: `drain3` (pinned).
+- Redaction measurement with intervals: `faultline.evals.stats.wilson_interval`, and a generated
+  redaction corpus of 4,200 positives (21 categories) and 5,290 negatives; every rate in
+  docs/RESULTS.md carries its 95 percent Wilson interval (EVALS section 4 amended).
 
 ### Changed
 - Tool and action parameters are typed per tool and per action (ADR 0003, M1 slice 1):
