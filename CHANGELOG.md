@@ -109,6 +109,14 @@ All notable changes to this project are recorded here. Format:
   `faultline tools list`, `tools call`, `evidence show`, `evidence replay` and `db upgrade`.
   `make test-int` runs integration tests in a throwaway database; CI runs them against Postgres.
   New dependencies: `sqlalchemy[asyncio]`, `alembic`, `psycopg[binary]`.
+- Redaction version 3 (current): whole PEM private key blocks (END only right after a body,
+  linear scan), the `glpat-` prefix, and a context signal (a secret-named word, a key name or
+  prefix, a value position) instead of the entropy threshold alone; base64 digests kept.
+  Pre-registered and measured once against version 2 on a held-out corpus (docs/RESULTS.md):
+  targeted leaks go to 0 of 200 except 1 short token, context-free random tokens are unchanged
+  (49 of 200, 24.5 percent, 95 percent Wilson 19.1 to 30.9), and 81 of 330 identifiers written
+  after `password` or `api key` are now masked (24.5 percent, 20.2 to 29.5). Exact McNemar
+  with Holm correction in `faultline.evals.stats`.
 
 ### Changed
 - Tool and action parameters are typed per tool and per action (ADR 0003, M1 slice 1):

@@ -11,7 +11,154 @@ Deterministic measurements of single components, not evaluations: no model and n
 variance, so they carry the command that reproduces them instead of a run id. Rates carry a 95
 percent Wilson interval (EVALS section 4), which states what the sample size supports.
 
-### Redaction (M1 slice 4, corpus enlarged after the owner's review)
+### Redaction version 3 (before M1 slice 6)
+
+Owner's decision (2026-09-27): make version 3 before slice 6, whose recordings carry their
+redaction version. Scope: whole PEM private key blocks, the GitLab `glpat-` prefix, and a
+context signal instead of the entropy threshold alone (a secret-named word, a key name or
+prefix, a value position).
+
+Method (CLAUDE.md rule 8): rules and thresholds were chosen on the development corpus only.
+Version 3 was frozen and the measurement pre-registered in commit `6fccfcb` (docs/plans/M1.md,
+"Pre-registration"): last round for version 3, numbers published whatever they are, further
+fixes in a version 4. Then the evaluation corpus (seed `eval-2026-09-27-b`, same generator; the
+seed first appears in the repository in that commit) was generated and measured once: 4,800
+positives in 24 categories and 7,270 negatives in 23. Cells read `failures/cases (rate, 95
+percent Wilson interval)`. The comparison is paired (same cases): exact McNemar test on the
+discordant cases, Holm-adjusted over the categories with any discordance, a family fixed in the
+frozen `compare()` before the measurement (a category with no discordant case cannot reject, so
+leaving it out of the family is valid; Tarone) (EVALS section 4; `faultline.evals.stats`).
+
+Measurement record: 2026-09-27, code at `6fccfcb`, version 3 definition sha256
+`dc2a304ce6ff778dbe8e694ddb9b28b3c94fcca0f7a691942048b0bcac954684`. Command: `PYTHONPATH=. uv
+run python -m tests.fixtures.redaction_corpus --eval`. Output sha256 over the evaluation corpus:
+version 2 `92b8960c9d13b200749bfb3a076c13c0486462174186372306301ea6a3de9f42`, version 3
+`640ed31cb7c4ead5c15a8170bca6e23548795ca6ff9dd74fd6ddce615b2e4b64`.
+
+Evaluation corpus, version 2 against version 3:
+
+| Category | Leak rate, version 2 | Leak rate, version 3 | Discordant (v2 only, v3 only) | Holm-adjusted McNemar p |
+|---|---|---|---|---|
+| key-sk-ant | 0/200 (0.0%, 0.0 to 1.9) | 0/200 (0.0%, 0.0 to 1.9) | 0, 0 | no discordant case |
+| key-hf | 0/200 (0.0%, 0.0 to 1.9) | 0/200 (0.0%, 0.0 to 1.9) | 0, 0 | no discordant case |
+| key-ghp | 0/200 (0.0%, 0.0 to 1.9) | 0/200 (0.0%, 0.0 to 1.9) | 0, 0 | no discordant case |
+| key-akia | 0/200 (0.0%, 0.0 to 1.9) | 0/200 (0.0%, 0.0 to 1.9) | 0, 0 | no discordant case |
+| key-xox | 0/200 (0.0%, 0.0 to 1.9) | 0/200 (0.0%, 0.0 to 1.9) | 0, 0 | no discordant case |
+| key-glpat | 171/200 (85.5%, 80.0 to 89.7) | 0/200 (0.0%, 0.0 to 1.9) | 171, 0 | 4.7e-51 |
+| jwt | 0/200 (0.0%, 0.0 to 1.9) | 0/200 (0.0%, 0.0 to 1.9) | 0, 0 | no discordant case |
+| header-bearer | 0/200 (0.0%, 0.0 to 1.9) | 0/200 (0.0%, 0.0 to 1.9) | 0, 0 | no discordant case |
+| header-basic | 0/200 (0.0%, 0.0 to 1.9) | 0/200 (0.0%, 0.0 to 1.9) | 0, 0 | no discordant case |
+| url-credentials | 0/200 (0.0%, 0.0 to 1.9) | 0/200 (0.0%, 0.0 to 1.9) | 0, 0 | no discordant case |
+| pem-block | 67/200 (33.5%, 27.3 to 40.3) | 0/200 (0.0%, 0.0 to 1.9) | 67, 0 | 2.7e-20 |
+| high-entropy-20-64 | 49/200 (24.5%, 19.1 to 30.9) | 49/200 (24.5%, 19.1 to 30.9) | 0, 0 | no discordant case |
+| hex-32 | 200/200 (100.0%, 98.1 to 100.0) | 200/200 (100.0%, 98.1 to 100.0) | 0, 0 | no discordant case |
+| hex-40 | 200/200 (100.0%, 98.1 to 100.0) | 200/200 (100.0%, 98.1 to 100.0) | 0, 0 | no discordant case |
+| hex-64 | 200/200 (100.0%, 98.1 to 100.0) | 200/200 (100.0%, 98.1 to 100.0) | 0, 0 | no discordant case |
+| card-plain | 0/200 (0.0%, 0.0 to 1.9) | 0/200 (0.0%, 0.0 to 1.9) | 0, 0 | no discordant case |
+| card-spaced | 0/200 (0.0%, 0.0 to 1.9) | 0/200 (0.0%, 0.0 to 1.9) | 0, 0 | no discordant case |
+| card-dashed | 0/200 (0.0%, 0.0 to 1.9) | 0/200 (0.0%, 0.0 to 1.9) | 0, 0 | no discordant case |
+| email-ascii | 0/200 (0.0%, 0.0 to 1.9) | 0/200 (0.0%, 0.0 to 1.9) | 0, 0 | no discordant case |
+| email-idn | 200/200 (100.0%, 98.1 to 100.0) | 200/200 (100.0%, 98.1 to 100.0) | 0, 0 | no discordant case |
+| attr-sensitive-key | 0/200 (0.0%, 0.0 to 1.9) | 0/200 (0.0%, 0.0 to 1.9) | 0, 0 | no discordant case |
+| hex-after-key-word | 167/200 (83.5%, 77.7 to 88.0) | 0/200 (0.0%, 0.0 to 1.9) | 167, 0 | 6.4e-50 |
+| short-token-in-context | 166/200 (83.0%, 77.2 to 87.6) | 1/200 (0.5%, 0.1 to 2.8) | 165, 0 | 2.1e-49 |
+| password-shapes | 133/200 (66.5%, 59.7 to 72.7) | 0/200 (0.0%, 0.0 to 1.9) | 133, 0 | 7.3e-40 |
+
+| Category | Over-masking rate, version 2 | Over-masking rate, version 3 | Discordant (v2 only, v3 only) | Holm-adjusted McNemar p |
+|---|---|---|---|---|
+| trace-id | 0/330 (0.0%, 0.0 to 1.2) | 0/330 (0.0%, 0.0 to 1.2) | 0, 0 | no discordant case |
+| span-id | 0/330 (0.0%, 0.0 to 1.2) | 0/330 (0.0%, 0.0 to 1.2) | 0, 0 | no discordant case |
+| hash-hex | 0/330 (0.0%, 0.0 to 1.2) | 0/330 (0.0%, 0.0 to 1.2) | 0, 0 | no discordant case |
+| hash-base64 | 330/330 (100.0%, 98.8 to 100.0) | 0/330 (0.0%, 0.0 to 1.2) | 330, 0 | 7.3e-99 |
+| uuid-hex | 0/330 (0.0%, 0.0 to 1.2) | 0/330 (0.0%, 0.0 to 1.2) | 0, 0 | no discordant case |
+| uuid-digits-only | 32/330 (9.7%, 7.0 to 13.4) | 32/330 (9.7%, 7.0 to 13.4) | 0, 0 | no discordant case |
+| epoch-s | 0/330 (0.0%, 0.0 to 1.2) | 0/330 (0.0%, 0.0 to 1.2) | 0, 0 | no discordant case |
+| epoch-ms | 0/330 (0.0%, 0.0 to 1.2) | 0/330 (0.0%, 0.0 to 1.2) | 0, 0 | no discordant case |
+| epoch-ns | 0/330 (0.0%, 0.0 to 1.2) | 0/330 (0.0%, 0.0 to 1.2) | 0, 0 | no discordant case |
+| ipv4 | 0/330 (0.0%, 0.0 to 1.2) | 0/330 (0.0%, 0.0 to 1.2) | 0, 0 | no discordant case |
+| ipv6 | 0/330 (0.0%, 0.0 to 1.2) | 0/330 (0.0%, 0.0 to 1.2) | 0, 0 | no discordant case |
+| version | 0/330 (0.0%, 0.0 to 1.2) | 0/330 (0.0%, 0.0 to 1.2) | 0, 0 | no discordant case |
+| pod-name | 0/330 (0.0%, 0.0 to 1.2) | 0/330 (0.0%, 0.0 to 1.2) | 0, 0 | no discordant case |
+| ulid | 0/330 (0.0%, 0.0 to 1.2) | 0/330 (0.0%, 0.0 to 1.2) | 0, 0 | no discordant case |
+| token-counter | 0/330 (0.0%, 0.0 to 1.2) | 0/330 (0.0%, 0.0 to 1.2) | 0, 0 | no discordant case |
+| attr-plain | 0/330 (0.0%, 0.0 to 1.2) | 0/330 (0.0%, 0.0 to 1.2) | 0, 0 | no discordant case |
+| identifier | 0/330 (0.0%, 0.0 to 1.2) | 0/330 (0.0%, 0.0 to 1.2) | 0, 0 | no discordant case |
+| log-prose | 0/330 (0.0%, 0.0 to 1.2) | 0/330 (0.0%, 0.0 to 1.2) | 0, 0 | no discordant case |
+| identifier-acronym | 0/330 (0.0%, 0.0 to 1.2) | 0/330 (0.0%, 0.0 to 1.2) | 0, 0 | no discordant case |
+| word-then-value | 0/330 (0.0%, 0.0 to 1.2) | 81/330 (24.5%, 20.2 to 29.5) | 0, 81 | 2.5e-24 |
+| value-position-plain | 0/330 (0.0%, 0.0 to 1.2) | 0/330 (0.0%, 0.0 to 1.2) | 0, 0 | no discordant case |
+| digest-bare-base64 | 65/330 (19.7%, 15.8 to 24.3) | 0/330 (0.0%, 0.0 to 1.2) | 65, 0 | 5.4e-20 |
+| demo-line | 0/10 (0.0%, 0.0 to 27.8) | 0/10 (0.0%, 0.0 to 27.8) | 0, 0 | no discordant case |
+
+What the evaluation supports:
+- Version 3 removes the leaks it targeted. `glpat-` keys (171 of 200 under version 2), PEM
+  blocks (67), hexadecimal secrets after a secret-named word (167), short tokens after a secret
+  word (166) and common password shapes (133) all go to 0 of 200 (upper bound 1.9 percent),
+  except one short token (0.5 percent, 0.1 to 2.8). Every discordant case favors version 3: no
+  case in these categories fails only under version 3. It stops over-masking base64 digests (330
+  of 330, and 65 of 330 bare ones, to 0).
+- Not improved: random tokens of 20 to 64 characters with no context leak at the same rate as
+  version 2, 49 of 200 (24.5 percent, 19.1 to 30.9), the same 49 cases. The draft's shape rule
+  that caught them was dropped in the revision; context-free tokens are a version 4 candidate.
+- Its cost: a mixed-case identifier with digits written right after `password` or `api key`
+  (`password S3ClientV2Base64Url failed`, a generator shape) is masked, 81 of 330 (24.5 percent,
+  20.2 to 29.5), which version 2 kept. All 81 come from 2 of the category's 8 templates (40 of
+  41 and 41 of 41); the 6 others (timestamps, epoch numbers after `auth`, `token`, `secret`,
+  `credentials`, `cookie`) have none. The rule cannot tell such an identifier from a password by
+  shape.
+- Unchanged, out of scope: bare hexadecimal secrets and internationalized e-mail addresses leak
+  by design; digit-only UUIDs are over-masked by the card rule (32 of 330, 9.7 percent, 7.0 to
+  13.4).
+- Limits of the claim: both corpora come from one generator, so this tests new values of the
+  same shapes, not new shapes. Cases that share a template are not independent evidence for a
+  rule that decides by shape: the failure counts above cluster by template, so the intervals are
+  narrower, and the McNemar p-values smaller, than the template-level evidence supports (both
+  assume independent cases). Templates per category: `pem-block` 1, `hash-base64` 1,
+  `digest-bare-base64` 2, `key-glpat`, `hex-after-key-word`, `short-token-in-context`,
+  `password-shapes` and `high-entropy-20-64` 6 each, `word-then-value` 8. At template level,
+  `key-glpat` improves on 6 of 6 templates, a sign-test p of 0.031 before any correction; a
+  single-template category is one piece of shape evidence, however many cases. The 10 demo lines
+  are identical in every corpus. Real recorded lines are measured in slice 6, and an
+  out-of-distribution corpus written by the owner arrives in M2.
+
+History of the draft (for the record, not a claim). These numbers are recalled from the session
+record: they were never committed (the pre-registration expected them here, but no earlier
+commit of this file contains them) and cannot be reproduced. A first draft of version 3 was
+measured on the seed `eval-2026-09-27` (22 positive and 18 negative categories at the time):
+`glpat-` 170 to 0 of 200, PEM 76 to 0, random tokens 63 to 1, hexadecimal after a secret word
+167 to 0, base64 digests 330 to 0, at a cost of 2 of 330 identifiers. The eval audit and a
+security review then found shapes that corpus could not see (timestamps and identifiers after a
+secret word, planted PEM BEGIN lines, passwords in the space form, quoted values). The draft was
+revised on the development corpus and that seed is burned; the draft code was never committed. A
+second security review of the revision (5 major, 5 minor findings) was fixed on the development
+corpus before the freeze.
+
+Development corpus (the tuning set, for the record; not the claim), categories where either
+version fails:
+
+| Category | version 2 | version 3 |
+|---|---|---|
+| key-glpat | 171/200 (85.5%, 80.0 to 89.7) | 0/200 (0.0%, 0.0 to 1.9) |
+| pem-block | 80/200 (40.0%, 33.5 to 46.9) | 0/200 (0.0%, 0.0 to 1.9) |
+| high-entropy-20-64 | 54/200 (27.0%, 21.3 to 33.5) | 54/200 (27.0%, 21.3 to 33.5) |
+| hex-32 | 200/200 (100.0%, 98.1 to 100.0) | 200/200 (100.0%, 98.1 to 100.0) |
+| hex-40 | 200/200 (100.0%, 98.1 to 100.0) | 200/200 (100.0%, 98.1 to 100.0) |
+| hex-64 | 200/200 (100.0%, 98.1 to 100.0) | 200/200 (100.0%, 98.1 to 100.0) |
+| email-idn | 200/200 (100.0%, 98.1 to 100.0) | 200/200 (100.0%, 98.1 to 100.0) |
+| hex-after-key-word | 167/200 (83.5%, 77.7 to 88.0) | 0/200 (0.0%, 0.0 to 1.9) |
+| short-token-in-context | 164/200 (82.0%, 76.1 to 86.7) | 1/200 (0.5%, 0.1 to 2.8) |
+| password-shapes | 133/200 (66.5%, 59.7 to 72.7) | 0/200 (0.0%, 0.0 to 1.9) |
+| hash-base64 | 330/330 (100.0%, 98.8 to 100.0) | 0/330 (0.0%, 0.0 to 1.2) |
+| uuid-digits-only | 30/330 (9.1%, 6.4 to 12.7) | 30/330 (9.1%, 6.4 to 12.7) |
+| identifier-acronym | 1/330 (0.3%, 0.1 to 1.7) | 1/330 (0.3%, 0.1 to 1.7) |
+| word-then-value | 0/330 (0.0%, 0.0 to 1.2) | 82/330 (24.8%, 20.5 to 29.8) |
+| value-position-plain | 1/330 (0.3%, 0.1 to 1.7) | 1/330 (0.3%, 0.1 to 1.7) |
+| digest-bare-base64 | 57/330 (17.3%, 13.6 to 21.7) | 0/330 (0.0%, 0.0 to 1.2) |
+
+### Redaction versions 1 and 2 (M1 slice 4, corpus enlarged after the owner's review)
+
+Measured on what is now the development corpus, before version 3 existed and before the three
+categories added for it.
 
 Corpus: `tests/fixtures/redaction_corpus.py`, generated at run time (never committed as data):
 4,200 positives in 21 categories of 200 (secrets planted in demo-shaped log lines, and
