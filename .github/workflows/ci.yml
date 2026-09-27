@@ -28,6 +28,33 @@ jobs:
       # locally with `make check-arch`, since the runners are amd64.
       - run: make compose-config
 
+  integration:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    services:
+      postgres:
+        # Pinned by the index digest recorded in deploy/images.txt (pgvector/pgvector:0.8.6-pg18).
+        image: pgvector/pgvector@sha256:2ba9ca5f2e7daa0f0e7723cba1ee9167bab54efd3640516a44ac1a928dd67e7a
+        env:
+          POSTGRES_USER: faultline
+          POSTGRES_PASSWORD: faultline
+          POSTGRES_DB: faultline
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd "pg_isready -U faultline -d faultline"
+          --health-interval 5s --health-timeout 3s --health-retries 20
+    env:
+      FAULTLINE_MIGRATION_DATABASE_URL: postgresql://faultline:faultline@localhost:5432/faultline
+      FAULTLINE_REQUIRE_DB: "1"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: astral-sh/setup-uv@c18668ad3cf93ea998bef934396af7bb5c839dc7 # v10.2.0
+        with:
+          python-version: "3.12"
+          cache-suffix: integration
+      - run: uv sync --locked
+      - run: make test-int
+
   verify-frozen:
     runs-on: ubuntu-24.04
     timeout-minutes: 5

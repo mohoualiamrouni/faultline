@@ -31,9 +31,17 @@ class Settings(BaseSettings):
     mode: Literal["live", "replay"] = "replay"
     config_dir: Path = Path("config")
     cases_dir: Path = Path("data/cases")
+    evidence_dir: Path = Path("data/evidence")  # full results, content-addressed (SPEC 6.6)
 
     # Stores (local compose defaults, deploy/compose/core.yml).
-    database_url: SecretStr = SecretStr("postgresql://faultline:faultline@localhost:5432/faultline")
+    # The application connects as `faultline_app` (read and append only); migrations connect as
+    # the owner (security review of M1 slice 5).
+    database_url: SecretStr = SecretStr(
+        "postgresql://faultline_app:faultline_app@localhost:5432/faultline"
+    )
+    migration_database_url: SecretStr = SecretStr(
+        "postgresql://faultline:faultline@localhost:5432/faultline"
+    )
     redis_url: str = "redis://localhost:6379/0"
 
     # Model providers. Tier overrides replace the model id of that tier in config/models.yaml.

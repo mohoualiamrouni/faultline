@@ -1,17 +1,20 @@
 """Command-line entry point: `uv run faultline --help`."""
 
+import asyncio
 import json
 from pathlib import Path
-from typing import Annotated
+from typing import Annotated, Any
 
 import typer
 from pydantic import ValidationError
+from sqlalchemy.exc import SQLAlchemyError
 
 from faultline import __version__
 from faultline.config.models import load_config
 from faultline.config.settings import Settings
-from faultline.domain.errors import ConfigError, FrozenManifestMismatch
+from faultline.domain.errors import ConfigError, FaultlineError, FrozenManifestMismatch
 from faultline.evals.manifest import FROZEN_DIR, verify_frozen
+from faultline.ledger import commands
 
 app = typer.Typer(
     name="faultline",
@@ -21,6 +24,12 @@ app = typer.Typer(
 )
 config_app = typer.Typer(help="Inspect the resolved configuration.", no_args_is_help=True)
 app.add_typer(config_app, name="config")
+tools_app = typer.Typer(help="List and call telemetry tools (replay mode).", no_args_is_help=True)
+app.add_typer(tools_app, name="tools")
+evidence_app = typer.Typer(help="Show and replay evidence rows.", no_args_is_help=True)
+app.add_typer(evidence_app, name="evidence")
+db_app = typer.Typer(help="Manage the evidence ledger database.", no_args_is_help=True)
+app.add_typer(db_app, name="db")
 
 
 @app.callback()
@@ -73,3 +82,113 @@ def config_show() -> None:
         "config": config.model_dump(mode="json"),
     }
     typer.echo(json.dumps(resolved, indent=2, sort_keys=True))
+
+
+# Every failure a command can meet on bad input or an unreachable database: reported in one line,
+# never as a traceback (a traceback can show input values).
+_CALL_ERRORS = (
+    ValidationError, FaultlineError, ValueError, RecursionError, OSError, SQLAlchemyError,
+)  # fmt: skip
+MAX_PARAMS_BYTES = 64 * 1024
+
+
+def _fail(prefix: str, error: Exception) -> typer.Exit:
+    """Print a failure without echoing input values, and return the exit to raise."""
+    if isinstance(error, SQLAlchemyError):
+        # The message can hold SQL; the class says enough, with the usual cause.
+        typer.echo(f"{prefix}: FAILED: database error ({type(error).__name__});"
+                   " is Postgres running (`make up`) and migrated (`faultline db upgrade`)?",
+                   err=True)  # fmt: skip
+    elif isinstance(error, ValidationError):
+        for detail in error.errors(include_url=False, include_input=False, include_context=False):
+            location = ".".join(str(part) for part in detail["loc"])
+            typer.echo(f"{prefix}: FAILED: {location}: {detail['msg']}", err=True)
+    else:
+        typer.echo(f"{prefix}: FAILED: {type(error).__name__}: {error}", err=True)
+    return typer.Exit(code=1)
+
+
+@tools_app.command("list")
+def tools_list() -> None:
+    """List the telemetry tools."""
+    for name in commands.tool_names():
+        typer.echo(name)
+
+
+@tools_app.command("call")
+def tools_call(
+    tool: Annotated[str, typer.Argument(help="Tool name, for example metrics.service_kpis.")],
+    snapshot: Annotated[str, typer.Option(help="Snapshot id under FAULTLINE_CASES_DIR.")],
+    params: Annotated[str, typer.Option(help="The tool's parameters as a JSON object.")] = "{}",
+    investigation: Annotated[
+        str | None, typer.Option(help="Investigation id. Default: a new one.")
+    ] = None,
+    ledger: Annotated[
+        str, typer.Option(help="Where evidence goes: postgres (needs `make up`) or memory.")
+    ] = "postgres",
+) -> None:
+    """Call a tool on a recorded snapshot and print its digest and evidence id."""
+    try:
+        if ledger not in ("postgres", "memory"):
+            raise ConfigError("--ledger is postgres or memory")
+        if len(params.encode()) > MAX_PARAMS_BYTES:
+            raise ConfigError(f"--params is larger than {MAX_PARAMS_BYTES} bytes")
+        decoded: Any = json.loads(params)
+        if not isinstance(decoded, dict):
+            raise ConfigError("--params must be a JSON object")
+        call = commands.parse_call(tool, decoded)
+        called = asyncio.run(
+            commands.call_tool(
+                Settings(), call, snapshot, investigation or commands.new_investigation_id(), ledger
+            )
+        )
+    except (
+        ValidationError,
+        FaultlineError,
+        json.JSONDecodeError,
+        OSError,
+        SQLAlchemyError,
+    ) as error:
+        raise _fail("tools call", error) from error
+    result = called.result
+    typer.echo(result.digest)
+    typer.echo(
+        f"-- evidence {result.evidence_id} ({result.stats.outcome}), investigation"
+        f" {called.investigation_id}, ledger {ledger}"
+    )
+
+
+@evidence_app.command("show")
+def evidence_show(evidence_id: str) -> None:
+    """Print one evidence row as JSON."""
+    try:
+        found = asyncio.run(commands.show_evidence(Settings(), evidence_id))
+    except _CALL_ERRORS as error:
+        raise _fail("evidence show", error) from error
+    typer.echo(found.model_dump_json(indent=2))
+
+
+@evidence_app.command("replay")
+def evidence_replay(evidence_id: str) -> None:
+    """Recompute an evidence row's full result from its query and compare the hashes."""
+    try:
+        replayed = asyncio.run(commands.replay_evidence(Settings(), evidence_id))
+    except _CALL_ERRORS as error:
+        raise _fail("evidence replay", error) from error
+    verdict = "OK" if replayed.matches else "MISMATCH"
+    typer.echo(
+        f"evidence replay: {verdict}: recorded {replayed.evidence.full_result_sha256},"
+        f" stored {replayed.stored_sha256}, replayed {replayed.replayed_sha256}"
+    )
+    if not replayed.matches:
+        raise typer.Exit(code=1)
+
+
+@db_app.command("upgrade")
+def db_upgrade() -> None:
+    """Apply the ledger migrations to FAULTLINE_DATABASE_URL."""
+    try:
+        asyncio.run(commands.upgrade_database(Settings()))
+    except _CALL_ERRORS as error:
+        raise _fail("db upgrade", error) from error
+    typer.echo("db upgrade: OK")

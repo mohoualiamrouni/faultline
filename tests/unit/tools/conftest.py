@@ -11,7 +11,7 @@ from pydantic import TypeAdapter
 from faultline.domain.calls import AnyToolCall, ToolCall
 from faultline.telemetry.replay.backend import ReplayBackend
 from faultline.tools.catalog import default_registry
-from faultline.tools.evidence import InMemoryEvidenceSink
+from faultline.tools.evidence import EvidenceSink, InMemoryEvidenceSink
 from faultline.tools.registry import ToolContext, ToolRegistry
 from tests.fixtures import synthetic_snapshot as fixture
 
@@ -75,7 +75,7 @@ def registry() -> ToolRegistry:
     return default_registry()
 
 
-def make_context(backend: Any, sink: InMemoryEvidenceSink, **overrides: Any) -> ToolContext:
+def make_context(backend: Any, sink: EvidenceSink, **overrides: Any) -> ToolContext:
     fields: dict[str, Any] = {
         "investigation_id": "inv-1",
         "agent": "cli",

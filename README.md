@@ -7,10 +7,12 @@ every claim cites a replayable query. Every evaluation incident is injected on p
 root cause is known.
 
 Status: milestone M0 (foundations) done on 2026-09-27 (pull request #1), except the paid live test,
-which waits for an API key; M1 is next. See `docs/MILESTONES.md`. What runs today: the domain
-contracts, configuration, the prompt loader, and the LLM gateway with its budgets, cost accounting,
-validation repair and traces, driven by a scripted fake model in the tests (no container, no paid
-API); the core and LLMOps service stacks; and the OpenTelemetry Demo with Alertmanager.
+which waits for an API key; M1 (tools, MCP, snapshot and replay) is in progress. See
+`docs/MILESTONES.md`. What runs today: the domain contracts, configuration, the prompt loader, and
+the LLM gateway with its budgets, cost accounting, validation repair and traces, driven by a
+scripted fake model in the tests (no container, no paid API); the 14 v1 telemetry tools over a
+recorded snapshot (replay), with versioned redaction and an append-only evidence ledger in
+Postgres; the core and LLMOps service stacks; and the OpenTelemetry Demo with Alertmanager.
 
 ## Requirements
 
@@ -90,10 +92,28 @@ The demo images take 13.0 GB on disk and the core and LLMOps images 4.5 GB (`doc
 | `make demo-config` | Render the Faultline overlay and fail if any resolved image is not pinned |
 | `make demo-up` / `make demo-down` | The demo with Alertmanager added; shop at http://localhost:8080/, flags at `/feature`. Needs 20 GB free; once the images are local, `DEMO_MIN_FREE_GB=8` lowers the guard |
 | `make demo-alert-test` | Post a synthetic alert and wait for it and the always-firing watchdog in Alertmanager |
+| `make db-roles` | Create the application role `faultline_app` on an existing Postgres volume (new volumes get it at init) |
+| `make db-upgrade` | Apply the evidence ledger migrations as the owner (`FAULTLINE_MIGRATION_DATABASE_URL`) |
+| `make test-int` | Integration tests against Postgres from `make up`, each session in a throwaway database |
+
+### Tools on a recorded snapshot (M1, replay mode)
+
+```bash
+make up && make db-roles && make db-upgrade   # db-roles only for a volume created before M1
+export FAULTLINE_CASES_DIR=tests/fixtures/snapshots   # the synthetic snapshot
+uv run faultline tools list
+uv run faultline tools call metrics.service_kpis --snapshot synthetic-payment-v1 \
+  --params '{"service": "checkout", "window": {"start": "2026-09-27T11:58:00Z", "end": "2026-09-27T12:10:00Z"}}'
+uv run faultline evidence replay <ev_id printed above>   # recomputes the full result, compares hashes
+```
+
+`--ledger memory` skips Postgres. The application connects as `faultline_app`, which can only read
+and append evidence; migrations connect as the owner. Full results go to `FAULTLINE_EVIDENCE_DIR`
+(default `data/evidence`).
 
 ### Later milestones
 
-`make test-int` (M1), `make chaos-campaign` (M2), `make eval-smoke` and `make eval-dev` (M3) print
+`make chaos-campaign` (M2), `make eval-smoke` and `make eval-dev` (M3) print
 `not implemented yet (<milestone>)` and exit 0.
 
 ## Documentation

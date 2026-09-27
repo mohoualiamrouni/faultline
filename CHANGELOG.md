@@ -101,6 +101,14 @@ All notable changes to this project are recorded here. Format:
 - Redaction measurement with intervals: `faultline.evals.stats.wilson_interval`, and a generated
   redaction corpus of 4,200 positives (21 categories) and 5,290 negatives; every rate in
   docs/RESULTS.md carries its 95 percent Wilson interval (EVALS section 4 amended).
+- Evidence ledger (M1 slice 5): an append-only `evidence` table in Postgres (Alembic migration,
+  format and consistency constraints, triggers refusing UPDATE, DELETE and TRUNCATE even in
+  replica mode, a server-stamped `recorded_at`), an application role `faultline_app` limited to
+  SELECT and INSERT, full results in a content-addressed store checked on every read and safe
+  under concurrent writers, `PostgresEvidenceSink`, and the CLI commands
+  `faultline tools list`, `tools call`, `evidence show`, `evidence replay` and `db upgrade`.
+  `make test-int` runs integration tests in a throwaway database; CI runs them against Postgres.
+  New dependencies: `sqlalchemy[asyncio]`, `alembic`, `psycopg[binary]`.
 
 ### Changed
 - Tool and action parameters are typed per tool and per action (ADR 0003, M1 slice 1):

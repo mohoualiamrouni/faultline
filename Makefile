@@ -62,8 +62,16 @@ test: ## Unit tests (no network, no paid API)
 check: fmt-check lint typecheck test ## Format check, lint, typecheck, unit tests
 
 .PHONY: test-int
-test-int: ## Integration tests (replay snapshots, FakeLLM, no paid API)
-	$(call not_implemented,M1)
+test-int: ## Integration tests (Postgres from `make up`, replay snapshots, no paid API)
+	$(RUN) pytest tests/integration -m integration
+
+.PHONY: db-roles
+db-roles: ## Create the application role on an existing Postgres volume (new volumes get it at init)
+	docker compose -f deploy/compose/core.yml exec -T postgres sh /docker-entrypoint-initdb.d/20-roles.sh
+
+.PHONY: db-upgrade
+db-upgrade: ## Apply the evidence ledger migrations to FAULTLINE_DATABASE_URL
+	$(RUN) faultline db upgrade
 
 .PHONY: test-live
 test-live: ## Live tests (network and paid API, needs .env; about 0.01 USD per run)
