@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Annotated, Any
 
@@ -28,6 +29,8 @@ tools_app = typer.Typer(help="List and call telemetry tools (replay mode).", no_
 app.add_typer(tools_app, name="tools")
 evidence_app = typer.Typer(help="Show and replay evidence rows.", no_args_is_help=True)
 app.add_typer(evidence_app, name="evidence")
+changes_app = typer.Typer(help="Record and list changes in the change feed.", no_args_is_help=True)
+app.add_typer(changes_app, name="changes")
 db_app = typer.Typer(help="Manage the evidence ledger database.", no_args_is_help=True)
 app.add_typer(db_app, name="db")
 
@@ -182,6 +185,60 @@ def evidence_replay(evidence_id: str) -> None:
     )
     if not replayed.matches:
         raise typer.Exit(code=1)
+
+
+@changes_app.command("add")
+def changes_add(
+    kind: Annotated[str, typer.Option(help="flag, deploy or config.")],
+    target: Annotated[str, typer.Option(help="Flag key, service or configuration item.")],
+    description: Annotated[str, typer.Option(help="What changed.")],
+    service: Annotated[str | None, typer.Option(help="Service the change applies to.")] = None,
+    author: Annotated[str | None, typer.Option(help="Who made the change.")] = None,
+    at: Annotated[
+        str | None, typer.Option(help="Exact time, ISO 8601 with an offset (Z or +02:00).")
+    ] = None,
+    earliest: Annotated[
+        str | None, typer.Option(help="Earliest possible time, when the exact one is unknown.")
+    ] = None,
+    latest: Annotated[str | None, typer.Option(help="Latest possible time.")] = None,
+) -> None:
+    """Record a change the flag watcher cannot see (a deploy, a configuration change)."""
+    try:
+        change = commands.build_change(
+            kind=kind,
+            target=target,
+            service=service,
+            description=description,
+            author=author,
+            at=at,
+            earliest=earliest,
+            latest=latest,
+            now=datetime.now(UTC),
+            change_id=commands.new_change_id(),
+        )
+        asyncio.run(commands.add_change(Settings(), change))
+    except _CALL_ERRORS as error:
+        raise _fail("changes add", error) from error
+    typer.echo(
+        f"changes add: OK: {change.id} [{change.kind}] {change.target}"
+        f" {change.ts_earliest.isoformat()} to {change.ts_latest.isoformat()}"
+    )
+
+
+@changes_app.command("list")
+def changes_list(
+    start: Annotated[str, typer.Option(help="Window start, ISO 8601 with an offset.")],
+    end: Annotated[str, typer.Option(help="Window end, ISO 8601 with an offset.")],
+    service: Annotated[str | None, typer.Option(help="Only this service's changes.")] = None,
+) -> None:
+    """Print the changes whose time interval overlaps the window, one JSON object per line."""
+    try:
+        window = commands.parse_window(start, end)
+        found = asyncio.run(commands.list_changes(Settings(), window, service))
+    except _CALL_ERRORS as error:
+        raise _fail("changes list", error) from error
+    for change in found:
+        typer.echo(change.model_dump_json())
 
 
 @db_app.command("upgrade")

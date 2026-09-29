@@ -1,0 +1,58 @@
+"""The Postgres change feed: `ChangeEvent`s in the `change_events` table (SPEC 6.4.1).
+
+The flag watcher and `faultline changes add` write here; the live backend's `list_changes` reads
+here. Reads return what `select_changes` returns on the same rows, in the same order: ids sort by
+code point (`COLLATE "C"`), as Python sorts them, whatever the database's collation. Rows are only
+inserted; the table's triggers refuse any change. Every read filters by tenant.
+"""
+
+from typing import Final
+
+from sqlalchemy import insert, or_, select
+from sqlalchemy.engine import RowMapping
+from sqlalchemy.ext.asyncio import AsyncEngine
+
+from faultline.domain.base import TimeWindow
+from faultline.domain.errors import ToolError
+from faultline.ledger.repository import DEFAULT_TENANT
+from faultline.ledger.schema import change_events as table
+from faultline.telemetry.types import ChangeEvent
+
+MAX_CHANGES: Final = 1000  # per read; a window with more is refused, never silently cut
+
+
+class PostgresChangeFeed:
+    def __init__(self, engine: AsyncEngine, tenant_id: str = DEFAULT_TENANT) -> None:
+        self._engine = engine
+        self._tenant = tenant_id
+
+    async def add(self, changes: list[ChangeEvent]) -> None:
+        """Insert the changes in one transaction: all of them or none."""
+        if not changes:
+            return
+        rows = [{**change.model_dump(), "tenant_id": self._tenant} for change in changes]
+        async with self._engine.begin() as connection:
+            await connection.execute(insert(table), rows)
+
+    async def list(self, window: TimeWindow, *, service: str | None = None) -> list[ChangeEvent]:
+        statement = (
+            select(table)
+            .where(
+                table.c.tenant_id == self._tenant,
+                table.c.ts_earliest < window.end,
+                table.c.ts_latest >= window.start,
+            )
+            .order_by(table.c.ts_latest, table.c.id.collate("C"))
+            .limit(MAX_CHANGES + 1)
+        )
+        if service is not None:
+            statement = statement.where(or_(table.c.service.is_(None), table.c.service == service))
+        async with self._engine.connect() as connection:
+            rows = (await connection.execute(statement)).mappings().all()
+        if len(rows) > MAX_CHANGES:
+            raise ToolError(f"more than {MAX_CHANGES} changes in the window; narrow it")
+        return [_change(row) for row in rows]
+
+
+def _change(row: RowMapping) -> ChangeEvent:
+    return ChangeEvent.model_validate({name: row[name] for name in ChangeEvent.model_fields})

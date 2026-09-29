@@ -9,11 +9,12 @@ gives equal lists whatever order a backend read it in.
 """
 
 import itertools
+from collections.abc import Iterable
 from typing import Annotated, Literal, Self
 
 from pydantic import Field, model_validator
 
-from faultline.domain.base import Contract
+from faultline.domain.base import Contract, TimeWindow
 from faultline.domain.calls import KpiMetric, LogLevel
 from faultline.domain.time import UtcDatetime
 
@@ -87,6 +88,24 @@ class ChangeEvent(Contract):
         if not self.ts_earliest <= self.ts_latest <= self.observed_at:
             raise ValueError("a change needs ts_earliest <= ts_latest <= observed_at")
         return self
+
+
+def select_changes(
+    changes: Iterable[ChangeEvent], window: TimeWindow, service: str | None = None
+) -> list[ChangeEvent]:
+    """`TelemetryBackend.list_changes` over a list: the changes whose interval overlaps the window
+    (with `service`, that service's and those attached to no service), ordered by (latest time,
+    id), ids compared by code point. The Postgres change feed must return the same list. Pure."""
+    return sorted(
+        (
+            change
+            for change in changes
+            if change.ts_earliest < window.end
+            and change.ts_latest >= window.start
+            and (service is None or change.service in (None, service))
+        ),
+        key=lambda change: (change.ts_latest, change.id),
+    )
 
 
 class TopologyEdge(Contract):

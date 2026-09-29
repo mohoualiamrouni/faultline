@@ -1,4 +1,4 @@
-"""What the `faultline tools`, `evidence` and `db` commands do, apart from their I/O.
+"""What the `faultline tools`, `evidence`, `changes` and `db` commands do, apart from their I/O.
 
 Replay only in this slice: live backends arrive in slice 6. A call runs with the snapshot's
 history window as the investigation's range, its control window as the topology window, and the
@@ -6,6 +6,7 @@ snapshot's recording time as "now", so a replayed call sees the world as it was 
 """
 
 from dataclasses import dataclass
+from datetime import datetime
 from pathlib import Path
 from typing import Any
 
@@ -13,13 +14,17 @@ from pydantic import TypeAdapter
 from ulid import ULID
 
 from faultline.config.settings import Settings
+from faultline.domain.base import TimeWindow
 from faultline.domain.calls import AnyToolCall, ToolCall
 from faultline.domain.contracts import Evidence
-from faultline.domain.errors import ToolError
+from faultline.domain.errors import ConfigError, ToolError
 from faultline.ledger import db
+from faultline.ledger.changes import PostgresChangeFeed
 from faultline.ledger.repository import PostgresEvidenceSink
 from faultline.ledger.store import FileContentStore
 from faultline.telemetry.replay.backend import ReplayBackend
+from faultline.telemetry.timeparse import from_iso8601
+from faultline.telemetry.types import ChangeEvent
 from faultline.tools.catalog import default_registry
 from faultline.tools.evidence import EvidenceSink, InMemoryEvidenceSink, sha256_hex
 from faultline.tools.registry import ToolContext, ToolResult
@@ -31,6 +36,71 @@ CLI_AGENT = "cli"
 def parse_call(tool: str, params: dict[str, Any]) -> AnyToolCall:
     """A typed call from a tool name and its JSON parameters (`ValidationError` otherwise)."""
     return _CALLS.validate_python({**params, "tool": tool})
+
+
+def new_change_id() -> str:
+    return f"chg-{str(ULID()).lower()}"
+
+
+def build_change(
+    *,
+    kind: str,
+    target: str,
+    service: str | None,
+    description: str,
+    author: str | None,
+    at: str | None,
+    earliest: str | None,
+    latest: str | None,
+    now: datetime,
+    change_id: str,
+) -> ChangeEvent:
+    """A change entered by hand. Its time is `at`, or the interval `earliest` to `latest`; text
+    must carry an offset (never assumed UTC) and is converted to UTC. Pure."""
+    if (at is None) == (earliest is None and latest is None):
+        raise ConfigError("give either --at or both --earliest and --latest")
+    if at is None and (earliest is None or latest is None):
+        raise ConfigError("--earliest and --latest go together")
+    first = from_iso8601(at if at is not None else str(earliest))
+    last = from_iso8601(at if at is not None else str(latest))
+    if last > now:
+        raise ConfigError("a change cannot end in the future")
+    return ChangeEvent.model_validate(
+        {
+            "id": change_id,
+            "kind": kind,
+            "target": target,
+            "service": service,
+            "description": description,
+            "author": author,
+            "ts_earliest": first,
+            "ts_latest": last,
+            "observed_at": now,
+        }
+    )
+
+
+def parse_window(start: str, end: str) -> TimeWindow:
+    """A window from two offset-carrying ISO 8601 texts, in UTC. Pure."""
+    return TimeWindow(start=from_iso8601(start), end=from_iso8601(end))
+
+
+async def add_change(settings: Settings, change: ChangeEvent) -> None:
+    engine = db.create_engine(settings)
+    try:
+        await PostgresChangeFeed(engine).add([change])
+    finally:
+        await engine.dispose()
+
+
+async def list_changes(
+    settings: Settings, window: TimeWindow, service: str | None
+) -> list[ChangeEvent]:
+    engine = db.create_engine(settings)
+    try:
+        return await PostgresChangeFeed(engine).list(window, service=service)
+    finally:
+        await engine.dispose()
 
 
 def new_investigation_id() -> str:

@@ -51,6 +51,7 @@ from faultline.telemetry.types import (
     SpanRecord,
     TopologyEdge,
     UpstreamStatus,
+    select_changes,
 )
 
 _US: Final = timedelta(microseconds=1)
@@ -256,13 +257,7 @@ class ReplayBackend:
         self, window: TimeWindow, *, service: str | None = None
     ) -> list[ChangeEvent]:
         _require_inside(window, self._snapshot.case.windows.history, "history")
-        return [
-            change
-            for change in self._snapshot.changes
-            if change.ts_earliest < window.end
-            and change.ts_latest >= window.start
-            and (service is None or change.service in (None, service))
-        ]
+        return select_changes(self._snapshot.changes, window, service)
 
     async def topology(self) -> list[TopologyEdge]:
         return list(self._snapshot.topology)
