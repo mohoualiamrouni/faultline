@@ -109,6 +109,7 @@ testpaths = ["tests"]
 addopts = ["-ra", "--strict-markers", "--strict-config", "-m", "not live"]
 markers = [
   "live: calls a real network service or paid API; run with `make test-live`",
+  "demo: needs the OpenTelemetry Demo running (`make demo-up`); also marked live; run with `make test-demo`, never in CI",
   "integration: replay snapshots and FakeLLM, no paid API; run with `make test-int`",
 ]
 asyncio_mode = "auto"

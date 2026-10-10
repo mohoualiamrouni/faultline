@@ -32,6 +32,8 @@ class Settings(BaseSettings):
     config_dir: Path = Path("config")
     cases_dir: Path = Path("data/cases")
     evidence_dir: Path = Path("data/evidence")  # full results, content-addressed (SPEC 6.6)
+    # Total budget of the evidence directory, compressed bytes (security review of slice 5).
+    evidence_max_bytes: int = Field(default=1024 * 1024 * 1024, gt=0)
 
     # Stores (local compose defaults, deploy/compose/core.yml).
     # The application connects as `faultline_app` (read and append only); migrations connect as

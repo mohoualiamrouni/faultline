@@ -75,7 +75,11 @@ db-upgrade: ## Apply the evidence ledger migrations to FAULTLINE_DATABASE_URL
 
 .PHONY: test-live
 test-live: ## Live tests (network and paid API, needs .env; about 0.01 USD per run)
-	$(RUN) pytest tests/live -m live -v
+	$(RUN) pytest tests/live -m "live and not demo" -v
+
+.PHONY: test-demo
+test-demo: ## Live backend tests against the running demo (`make demo-up` first; no paid API)
+	$(RUN) pytest tests/live -m demo -v
 
 .PHONY: check-frozen-diff
 check-frozen-diff: ## Fail if evals/datasets/frozen/ differs from BASE (default origin/main)

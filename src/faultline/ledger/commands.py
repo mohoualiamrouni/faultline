@@ -142,7 +142,9 @@ async def call_tool(
     backend = ReplayBackend.open(settings.cases_dir, snapshot_id)
     engine = db.create_engine(settings) if ledger == "postgres" else None
     sink: EvidenceSink = (
-        PostgresEvidenceSink(engine, FileContentStore(settings.evidence_dir))
+        PostgresEvidenceSink(
+            engine, FileContentStore(settings.evidence_dir, settings.evidence_max_bytes)
+        )
         if engine is not None
         else InMemoryEvidenceSink()
     )
@@ -167,7 +169,9 @@ async def call_tool(
 async def show_evidence(settings: Settings, evidence_id: str) -> Evidence:
     engine = db.create_engine(settings)
     try:
-        sink = PostgresEvidenceSink(engine, FileContentStore(settings.evidence_dir))
+        sink = PostgresEvidenceSink(
+            engine, FileContentStore(settings.evidence_dir, settings.evidence_max_bytes)
+        )
         found = await sink.get(evidence_id)
     finally:
         await engine.dispose()
@@ -191,7 +195,9 @@ async def replay_evidence(settings: Settings, evidence_id: str) -> Replayed:
     """Recompute an `ok` row's full result from its `QuerySpec` and compare the hashes."""
     engine = db.create_engine(settings)
     try:
-        sink = PostgresEvidenceSink(engine, FileContentStore(settings.evidence_dir))
+        sink = PostgresEvidenceSink(
+            engine, FileContentStore(settings.evidence_dir, settings.evidence_max_bytes)
+        )
         found = await sink.get(evidence_id)
         if found is None:
             raise ToolError(f"no evidence {evidence_id}")

@@ -13,6 +13,14 @@ the shard directory is fsynced so the rename survives a crash. Writing content t
 stored and intact is a no-op; a corrupted copy is rewritten. Every read decompresses under a size
 cap and checks the hash. The root and shard directories are private (0700), files 0600 (security
 review of slice 5).
+
+The store has a total size budget (`FAULTLINE_EVIDENCE_MAX_BYTES`, compressed bytes; security
+review of slice 5, finding 11): live mode can write many distinct results. The first write of a
+store object sums the blobs on disk, later writes add their own size. A write that would exceed
+the budget raises `EvidenceStoreError`, so the tool call fails rather than leaving a result
+without evidence or filling the disk; crossing `WARN_FRACTION` of the budget logs a warning.
+Several processes writing at once can each overshoot by what they write before their next scan,
+which a fresh store object per command keeps small.
 """
 
 import contextlib
@@ -27,8 +35,13 @@ from pathlib import Path
 from typing import Final
 
 from faultline.domain.errors import FaultlineError
+from faultline.observability.logging import get_logger
 
 MAX_RESULT_BYTES: Final = 64 * 1024 * 1024  # uncompressed; the largest full results are series
+DEFAULT_MAX_TOTAL_BYTES: Final = 1024 * 1024 * 1024  # compressed, on disk
+WARN_FRACTION: Final = 0.8
+_SHARD: Final = re.compile(r"[0-9a-f]{2}")
+_log = get_logger(__name__)
 _REFERENCE: Final = re.compile(r"cas:sha256:(?P<sha>[0-9a-f]{64})")
 _DIRECTORY_FLAGS: Final = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
 
@@ -42,8 +55,41 @@ def reference_for(data: bytes) -> str:
 
 
 class FileContentStore:
-    def __init__(self, root: Path) -> None:
+    def __init__(self, root: Path, max_total_bytes: int = DEFAULT_MAX_TOTAL_BYTES) -> None:
         self._root = root
+        self._max_total = max_total_bytes
+        self._used: int | None = None
+
+    def used_bytes(self) -> int:
+        """The size of the blobs on disk: regular files in the shard directories, symbolic links
+        not followed. Temporary files of writes in progress count too."""
+        total = 0
+        try:
+            shards = list(os.scandir(self._root))
+        except FileNotFoundError:
+            return 0
+        for shard in shards:
+            if not (_SHARD.fullmatch(shard.name) and shard.is_dir(follow_symlinks=False)):
+                continue
+            with os.scandir(shard.path) as entries:
+                for entry in entries:
+                    if entry.is_file(follow_symlinks=False):
+                        total += entry.stat(follow_symlinks=False).st_size
+        return total
+
+    def _reserve(self, size: int) -> None:
+        if self._used is None:
+            self._used = self.used_bytes()
+        if self._used + size > self._max_total:
+            _log.error("evidence_store_full", used=self._used, budget=self._max_total)
+            raise EvidenceStoreError(
+                f"the evidence store would exceed its budget of {self._max_total} bytes"
+                " (FAULTLINE_EVIDENCE_MAX_BYTES)"
+            )
+        before = self._used
+        self._used += size
+        if before < WARN_FRACTION * self._max_total <= self._used:
+            _log.warning("evidence_store_nearly_full", used=self._used, budget=self._max_total)
 
     def put(self, data: bytes) -> str:
         if len(data) > MAX_RESULT_BYTES:
@@ -55,13 +101,15 @@ class FileContentStore:
             return reference  # already stored and intact
         except EvidenceStoreError:
             pass  # absent or corrupted: (re)write it
+        payload = gzip.compress(data, mtime=0)
+        self._reserve(len(payload))
         self._root.mkdir(parents=True, exist_ok=True)
         self._root.chmod(0o700)
         root = os.open(self._root, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
         try:
             shard = _open_shard(root, sha[:2], create=True)
             try:
-                _write_atomically(shard, f"{sha}.json.gz", gzip.compress(data, mtime=0))
+                _write_atomically(shard, f"{sha}.json.gz", payload)
             finally:
                 os.close(shard)
         finally:

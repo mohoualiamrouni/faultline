@@ -172,3 +172,37 @@ def test_tools_call_errors_do_not_echo_values(cli_env: None, args: list[str], me
     result = CliRunner().invoke(app, ["tools", "call", *args, "--snapshot", fixture.SNAPSHOT_ID])
     assert result.exit_code == 1
     assert message in result.output
+
+
+def test_a_write_past_the_budget_is_refused_and_writes_nothing(tmp_path: Path) -> None:
+    """Security review of slice 5, finding 11: the evidence directory has a total budget."""
+    first, second = os.urandom(4000), os.urandom(4000)  # incompressible
+    store = FileContentStore(tmp_path / "evidence", max_total_bytes=6000)
+    store.put(first)
+    with pytest.raises(EvidenceStoreError, match="budget"):
+        store.put(second)
+    with pytest.raises(EvidenceStoreError):
+        store.get(reference_for(second))
+    assert store.put(first) == reference_for(first)  # stored content costs nothing again
+
+
+def test_the_budget_counts_what_is_already_on_disk(tmp_path: Path) -> None:
+    root = tmp_path / "evidence"
+    FileContentStore(root).put(os.urandom(4000))
+    (root / "not-a-shard").mkdir()
+    (root / "not-a-shard" / "big").write_bytes(b"x" * 10_000)
+    fresh = FileContentStore(root, max_total_bytes=6000)
+    assert 4000 < fresh.used_bytes() < 5000
+    with pytest.raises(EvidenceStoreError, match="budget"):
+        fresh.put(os.urandom(4000))
+
+
+def test_a_symlink_in_a_shard_is_not_counted(tmp_path: Path) -> None:
+    root = tmp_path / "evidence"
+    store = FileContentStore(root)
+    reference = store.put(b"{}")
+    outside = tmp_path / "outside"
+    outside.write_bytes(b"x" * 10_000)
+    shard = root / reference.removeprefix("cas:sha256:")[:2]
+    (shard / "link").symlink_to(outside)
+    assert store.used_bytes() < 100
