@@ -59,14 +59,21 @@ class Settings(BaseSettings):
     prometheus_url: AnyHttpUrl = Field(
         default=AnyHttpUrl("http://localhost:9090"), validation_alias="PROMETHEUS_URL"
     )
+    # The demo serves Jaeger's query API under its `base_path` (`src/jaeger/config.yml`).
     jaeger_url: AnyHttpUrl = Field(
-        default=AnyHttpUrl("http://localhost:16686"), validation_alias="JAEGER_URL"
+        default=AnyHttpUrl("http://localhost:16686/jaeger/ui"), validation_alias="JAEGER_URL"
     )
     opensearch_url: AnyHttpUrl = Field(
         default=AnyHttpUrl("http://localhost:9200"), validation_alias="OPENSEARCH_URL"
     )
     flagd_url: AnyHttpUrl = Field(
         default=AnyHttpUrl("http://localhost:8013"), validation_alias="FLAGD_URL"
+    )
+    # flagd's sync service (native gRPC, plaintext), the only API that returns flag definitions.
+    flagd_sync_address: str = Field(
+        default="localhost:8015",
+        pattern=r"^[A-Za-z0-9.-]{1,253}:[0-9]{1,5}$",
+        validation_alias="FLAGD_SYNC_ADDRESS",
     )
 
     # Self-telemetry: OTLP over HTTP to Phoenix. Unset means no exporter.

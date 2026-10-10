@@ -17,7 +17,7 @@ from faultline.domain.base import TimeWindow
 from faultline.domain.calls import KpiMetric, LogLevel
 from faultline.telemetry.types import (
     ChangeEvent,
-    LogRecord,
+    LogPage,
     Series,
     SpanRecord,
     TopologyEdge,
@@ -72,9 +72,10 @@ class TelemetryBackend(Protocol):
         min_severity: LogLevel | None = None,
         text: str | None = None,
         limit: int,
-    ) -> list[LogRecord]:
-        """Log records in the window; `text` matches as a case-insensitive substring of the body.
-        Ordered by (time, service, body); at most `limit`."""
+    ) -> LogPage:
+        """Log records in the window; `text` matches as a substring of the body, both lowercased
+        (DuckDB `lower`, Python `str.lower`). Ordered by (time, service, body); at most `limit`.
+        `complete` is False when a live backend hit its scan bound first (`LogPage`)."""
         ...
 
     async def list_changes(

@@ -18,7 +18,7 @@ from faultline.domain.base import TimeWindow
 from faultline.domain.calls import LogsNewTemplates, LogsSearch, LogsTemplates
 from faultline.security.redaction import Redactor
 from faultline.telemetry.backend import TelemetryBackend
-from faultline.telemetry.types import LogRecord
+from faultline.telemetry.types import LogPage, LogRecord
 from faultline.tools import digests as fmt
 from faultline.tools import untrusted
 from faultline.tools.digests import Digest
@@ -117,11 +117,12 @@ class Templates:
         backend: TelemetryBackend,
         rules: Redactor,
     ) -> JsonObject:
-        records = await backend.search_logs(
+        page = await backend.search_logs(
             call.window, service=call.service, min_severity=call.min_level, limit=MAX_LINES
         )
-        lines = _lines(records, rules)
+        lines = _lines(page.records, rules)
         return {
+            **_scan(page),
             "service": call.service,
             "min_level": call.min_level,
             "lines_read": len(lines),
@@ -141,7 +142,7 @@ class Templates:
                 _header_notes(
                     _int(result['lines_read']), bool(result['capped']), _int(result['flagged'])
                 )
-            }",
+            }{scan_note(result)}",
             *opening,
         ]
         rows = [_template_row(entry, with_baseline=False) for entry in templates[: call.k]]
@@ -159,14 +160,17 @@ class NewTemplates:
         backend: TelemetryBackend,
         rules: Redactor,
     ) -> JsonObject:
-        before = _lines(await backend.search_logs(call.baseline, limit=MAX_LINES), rules)
-        during = _lines(await backend.search_logs(call.window, limit=MAX_LINES), rules)
+        before_page = await backend.search_logs(call.baseline, limit=MAX_LINES)
+        during_page = await backend.search_logs(call.window, limit=MAX_LINES)
+        before = _lines(before_page.records, rules)
+        during = _lines(during_page.records, rules)
         # Baseline first, then the window, so a template the baseline already had keeps its count.
         templates = _templates(
             before + during, ["baseline"] * len(before) + ["window"] * len(during)
         )
         new = [t for t in templates if _int(t["count"]) > 0 and _int(t["baseline_count"]) == 0]
         return {
+            **_scan(before_page, during_page),
             "baseline_lines": len(before),
             "window_lines": len(during),
             "capped": len(before) >= MAX_LINES or len(during) >= MAX_LINES,
@@ -184,7 +188,8 @@ class NewTemplates:
             f" baseline; {result['window_lines']} window and {result['baseline_lines']} baseline"
             " line(s) read"
             + (f" (capped at {MAX_LINES} each)" if result["capped"] else "")
-            + (f"; {result['flagged']} flagged as instruction-like" if result["flagged"] else ""),
+            + (f"; {result['flagged']} flagged as instruction-like" if result["flagged"] else "")
+            + scan_note(result),
             "novelty = count in the window (the template never occurs in the baseline)",
             *opening,
         ]
@@ -203,13 +208,16 @@ class Search:
         backend: TelemetryBackend,
         rules: Redactor,
     ) -> JsonObject:
-        records = await backend.search_logs(
+        page = await backend.search_logs(
             call.window, service=call.service, text=call.text, limit=call.limit
         )
         # Match on the cleaned body: a match inside a redacted secret must not count.
         needle = call.text.casefold()
-        lines = [line for line in _lines(records, rules) if needle in str(line["body"]).casefold()]
+        lines = [
+            line for line in _lines(page.records, rules) if needle in str(line["body"]).casefold()
+        ]
         return {
+            **_scan(page),
             "service": call.service,
             "text": fmt.clean(call.text, rules),
             "lines": list[JsonValue](lines),
@@ -223,7 +231,8 @@ class Search:
             f"logs.search service={call.service} window={fmt.window(call.window)}"
             f" text={untrusted.tag_safe(fmt.quoted(str(result['text'])))}:"
             f" {len(lines)} line(s) (limit {call.limit})"
-            + (f"; {result['flagged']} flagged as instruction-like" if result["flagged"] else ""),
+            + (f"; {result['flagged']} flagged as instruction-like" if result["flagged"] else "")
+            + scan_note(result),
             *opening,
         ]
         rows = [
@@ -232,6 +241,19 @@ class Search:
             for line in lines
         ]
         return Digest(header, rows, closing)
+
+
+def _scan(*pages: LogPage) -> JsonObject:
+    """`{"scan_complete": False}` when a live backend stopped at its scan bound, else nothing:
+    a complete scan adds no key, so the full result (and its hash) is what replay produces."""
+    return {} if all(page.complete for page in pages) else {"scan_complete": False}
+
+
+def scan_note(result: JsonObject) -> str:
+    """The digest's warning for an incomplete scan, or an empty string."""
+    if result.get("scan_complete", True):
+        return ""
+    return "; INCOMPLETE: the backend stopped at its scan bound, later lines may be missing"
 
 
 def _objects(value: JsonValue) -> list[JsonObject]:

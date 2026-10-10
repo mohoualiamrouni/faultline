@@ -268,7 +268,8 @@ class ToolRegistry:
         return ToolResult(
             digest=fitted.text,
             evidence_id=evidence.id,
-            truncated=fitted.truncated,
+            # A live log scan that stopped at its bound is truncated data, not only a fitted digest.
+            truncated=fitted.truncated or result.get("scan_complete") is False,
             stats=ToolStats(
                 outcome=outcome,
                 rows_total=fitted.rows_total,

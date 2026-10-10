@@ -45,6 +45,7 @@ from faultline.telemetry.timeparse import EPOCH
 from faultline.telemetry.types import (
     LOG_LEVELS,
     ChangeEvent,
+    LogPage,
     LogRecord,
     Series,
     SeriesPoint,
@@ -223,7 +224,7 @@ class ReplayBackend:
         min_severity: LogLevel | None = None,
         text: str | None = None,
         limit: int,
-    ) -> list[LogRecord]:
+    ) -> LogPage:
         self._require_events(window)
         levels = list(LOG_LEVELS[LOG_LEVELS.index(min_severity) :] if min_severity else LOG_LEVELS)
         rows = await self._query(
@@ -238,18 +239,20 @@ class ReplayBackend:
             },
         )
 
-        def convert() -> list[LogRecord]:
-            return [
-                LogRecord(
-                    ts=_from_us(ts_us),
-                    service=name,
-                    severity=severity,
-                    body=body,
-                    attrs=json.loads(attrs),
-                    trace_id=trace_id,
+        def convert() -> LogPage:
+            return LogPage(
+                records=tuple(
+                    LogRecord(
+                        ts=_from_us(ts_us),
+                        service=name,
+                        severity=severity,
+                        body=body,
+                        attrs=json.loads(attrs),
+                        trace_id=trace_id,
+                    )
+                    for ts_us, name, severity, body, attrs, trace_id in rows
                 )
-                for ts_us, name, severity, body, attrs, trace_id in rows
-            ]
+            )
 
         return self._convert(LOGS_FILE, convert)
 

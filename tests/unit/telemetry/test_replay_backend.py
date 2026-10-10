@@ -94,15 +94,19 @@ async def test_get_trace_returns_the_whole_trace(backend: ReplayBackend) -> None
 
 async def test_logs_by_severity_and_text(backend: ReplayBackend) -> None:
     events = window(-32 * MIN, 10 * MIN)
-    errors = await backend.search_logs(events, min_severity="error", limit=50)
+    page = await backend.search_logs(events, min_severity="error", limit=50)
+    assert page.complete
+    errors = page.records
     assert len(errors) == 30
     assert {log.service for log in errors} == {"payment"}
-    found = await backend.search_logs(events, service="payment", text="PROCESSOR", limit=5)
+    found = (
+        await backend.search_logs(events, service="payment", text="PROCESSOR", limit=5)
+    ).records
     assert len(found) == 5
     assert all("processor" in log.body for log in found)
     # `%` and `_` are plain characters, not LIKE wildcards.
-    assert await backend.search_logs(events, text="%", limit=5) == []
-    assert await backend.search_logs(events, text="order_placed", limit=5) == []
+    assert (await backend.search_logs(events, text="%", limit=5)).records == ()
+    assert (await backend.search_logs(events, text="order_placed", limit=5)).records == ()
 
 
 async def test_changes_overlap_and_service(backend: ReplayBackend) -> None:

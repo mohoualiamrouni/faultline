@@ -71,7 +71,7 @@ async def test_a_file_swapped_after_verification_is_never_used(cases: Path) -> N
     swapped = logs_parquet(lambda c: c.update(body=[INJECTED] * len(c["body"])))
     _write_tmp(cases, swapped).replace(snapshot_path(cases, "logs.parquet"))
     backend = ReplayBackend(snapshot)
-    logs = await backend.search_logs(EVENTS, limit=100)
+    logs = (await backend.search_logs(EVENTS, limit=100)).records
     assert logs
     assert all(INJECTED not in record.body for record in logs)
 

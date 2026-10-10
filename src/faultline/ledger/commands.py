@@ -6,7 +6,7 @@ snapshot's recording time as "now", so a replayed call sees the world as it was 
 """
 
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
@@ -22,6 +22,10 @@ from faultline.ledger import db
 from faultline.ledger.changes import PostgresChangeFeed
 from faultline.ledger.repository import PostgresEvidenceSink
 from faultline.ledger.store import FileContentStore
+from faultline.telemetry.live import flag_watcher
+from faultline.telemetry.live import http as live_http
+from faultline.telemetry.live.flagd import FlagdClient
+from faultline.telemetry.live.flagd_sync import FlagdSyncClient
 from faultline.telemetry.replay.backend import ReplayBackend
 from faultline.telemetry.timeparse import from_iso8601
 from faultline.telemetry.types import ChangeEvent
@@ -100,6 +104,25 @@ async def list_changes(
     try:
         return await PostgresChangeFeed(engine).list(window, service=service)
     finally:
+        await engine.dispose()
+
+
+async def watch_changes(settings: Settings) -> None:
+    """Run the flag watcher until cancelled: flagd's event stream (evaluation port), definitions
+    from the sync service, changes into the Postgres change feed."""
+    engine = db.create_engine(settings)
+    http = live_http.client(str(settings.flagd_url))
+    sync = FlagdSyncClient(settings.flagd_sync_address)
+    try:
+        await flag_watcher.watch(
+            FlagdClient(http).events,
+            sync.fetch_all,
+            PostgresChangeFeed(engine),
+            lambda: datetime.now(UTC),
+        )
+    finally:
+        await sync.close()
+        await http.aclose()
         await engine.dispose()
 
 

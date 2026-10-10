@@ -7,6 +7,7 @@ from faultline.domain.base import TimeWindow
 from faultline.domain.errors import ToolError
 from faultline.telemetry.types import (
     ChangeEvent,
+    LogPage,
     LogRecord,
     Series,
     SpanRecord,
@@ -29,6 +30,7 @@ class FakeBackend:
     status_calls: list[tuple[str, str]] = field(default_factory=list)
     mode: Literal["live", "replay"] = "replay"
     snapshot_id: str | None = "fake"
+    logs_complete: bool = True  # False: act as a live backend that hit its scan bound
 
     @property
     def cache_identity(self) -> str:
@@ -67,7 +69,7 @@ class FakeBackend:
         min_severity: Any = None,
         text: str | None = None,
         limit: int,
-    ) -> list[LogRecord]:
+    ) -> LogPage:
         found = [
             r
             for r in self.logs
@@ -75,7 +77,8 @@ class FakeBackend:
             and (service is None or r.service == service)
             and (text is None or text.lower() in r.body.lower())
         ]
-        return sorted(found, key=lambda r: (r.ts, r.service, r.body))[:limit]
+        ordered = sorted(found, key=lambda r: (r.ts, r.service, r.body))[:limit]
+        return LogPage(records=tuple(ordered), complete=self.logs_complete)
 
     async def query_series(self, metric: str, window: TimeWindow, service: str | None = None):
         if self.raise_tool_error:

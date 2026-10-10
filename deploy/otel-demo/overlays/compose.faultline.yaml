@@ -4,8 +4,10 @@
 #    (./faultline/ is rendered into the demo directory by deploy/otel-demo/render.py).
 # 2. Publishes only what Faultline and the owner use, on 127.0.0.1 and fixed ports: the shop and
 #    flag UI behind the proxy (8080), Prometheus (9090), Jaeger (16686), OpenSearch (9200),
-#    flagd (8013) and Alertmanager (9093). Every other upstream publication, which Docker would bind
-#    on all interfaces with a random host port, is reset.
+#    flagd (8013 evaluation and event stream, 8015 sync service: the only API that returns flag
+#    definitions, read by `faultline changes watch`, ADR 0009) and Alertmanager (9093). Every
+#    other upstream publication, which Docker would bind on all interfaces with a random host
+#    port, is reset.
 # 3. Joins the services Faultline queries to the shared `faultline` network.
 # 4. Gives OpenSearch a longer health check start period: upstream allows about 60 s (10 s start
 #    period plus 10 retries at 5 s), and on the ARM64 WSL VM the node took 92 s to start next to the
@@ -62,6 +64,7 @@ services:
   flagd:
     ports: !override
       - "127.0.0.1:8013:8013"
+      - "127.0.0.1:8015:8015"
     networks: [default, faultline]
 
   frontend-proxy:

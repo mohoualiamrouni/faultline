@@ -10,6 +10,7 @@ from pydantic import ValidationError
 from typer.testing import CliRunner
 
 from faultline.cli import app
+from faultline.config.settings import Settings
 from faultline.domain.base import TimeWindow
 from faultline.domain.errors import ConfigError, TimestampError
 from faultline.ledger import commands
@@ -151,3 +152,25 @@ def test_select_changes_is_the_overlap_in_canonical_order(
     assert set(chosen) == {
         c for c in changes if c.ts_earliest < window.end and c.ts_latest >= window.start
     }
+
+
+def test_cli_watch_runs_the_watcher_until_interrupted(monkeypatch: pytest.MonkeyPatch) -> None:
+    started: list[Settings] = []
+
+    async def interrupted(settings: Settings) -> None:
+        started.append(settings)
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(commands, "watch_changes", interrupted)
+    monkeypatch.setenv("FLAGD_SYNC_ADDRESS", "flagd:8015")
+    result = CliRunner().invoke(app, ["changes", "watch"])
+    assert result.exit_code == 0, result.output
+    assert "flagd:8015" in result.output
+    assert result.output.rstrip().endswith("changes watch: stopped")
+    assert [str(s.flagd_sync_address) for s in started] == ["flagd:8015"]
+
+
+def test_sync_address_must_be_host_and_port(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("FLAGD_SYNC_ADDRESS", "http://flagd:8015/x")
+    with pytest.raises(ValidationError):
+        Settings(_env_file=None)

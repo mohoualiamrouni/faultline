@@ -119,6 +119,11 @@ def test_overlay_publishes_only_loopback_ports() -> None:
         assert all(str(port).startswith("127.0.0.1:") for port in ports)
 
 
+def test_flagd_sync_service_is_published_on_loopback() -> None:
+    """The flag watcher reads definitions from flagd's sync service (ADR 0009)."""
+    assert overlay()["services"]["flagd"]["ports"] == ["127.0.0.1:8013:8013", "127.0.0.1:8015:8015"]
+
+
 def test_overlay_resets_every_other_upstream_publication() -> None:
     services = overlay()["services"]
     reset = {name for name, service in services.items() if service.get("ports") == []}

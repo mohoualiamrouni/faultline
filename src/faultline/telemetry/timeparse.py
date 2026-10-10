@@ -93,6 +93,12 @@ def to_unix_seconds(value: datetime) -> float:
     return (ensure_utc(value) - EPOCH) / timedelta(seconds=1)
 
 
+def to_rfc3339(value: datetime) -> str:
+    """Aware datetime to RFC 3339 text in UTC with a `Z` suffix, for query parameters (Jaeger,
+    OpenSearch, Prometheus); microseconds only when non-zero."""
+    return ensure_utc(value).isoformat().replace("+00:00", "Z")
+
+
 def to_unix_nanos(value: datetime) -> int:
     """Aware datetime to epoch nanoseconds, exact (integer microseconds times 1000)."""
     return ((ensure_utc(value) - EPOCH) // timedelta(microseconds=1)) * _NS_PER_US

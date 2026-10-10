@@ -64,6 +64,15 @@ class LogRecord(Contract):
     trace_id: Annotated[str, Field(pattern=r"^[0-9a-f]{32}$")] | None
 
 
+class LogPage(Contract):
+    """What `search_logs` returns. `complete` is False when a live backend stopped reading at its
+    scan bound before it could decide the first `limit` matches: later matches may be missing and
+    the records are not what replay would return. Replay always reads the whole window."""
+
+    records: tuple[LogRecord, ...]
+    complete: bool = True
+
+
 class ChangeEvent(Contract):
     """One change from the change feed: a flag variant, a deploy, a configuration change.
 

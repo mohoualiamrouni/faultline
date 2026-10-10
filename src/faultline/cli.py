@@ -241,6 +241,24 @@ def changes_list(
         typer.echo(change.model_dump_json())
 
 
+@changes_app.command("watch")
+def changes_watch() -> None:
+    """Record flag changes as they happen: follow flagd's event stream (FLAGD_URL), read the flag
+    definitions from its sync service (FLAGD_SYNC_ADDRESS) and write each change with its time
+    interval. Runs until interrupted (Ctrl-C)."""
+    settings = Settings()
+    typer.echo(
+        f"changes watch: following {settings.flagd_url} and {settings.flagd_sync_address};"
+        " Ctrl-C to stop"
+    )
+    try:
+        asyncio.run(commands.watch_changes(settings))
+    except KeyboardInterrupt:
+        typer.echo("changes watch: stopped")
+    except _CALL_ERRORS as error:
+        raise _fail("changes watch", error) from error
+
+
 @db_app.command("upgrade")
 def db_upgrade() -> None:
     """Apply the ledger migrations to FAULTLINE_DATABASE_URL."""

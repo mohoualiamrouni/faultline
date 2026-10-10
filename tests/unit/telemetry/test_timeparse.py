@@ -129,3 +129,19 @@ def test_any_input_parses_or_raises_timestamp_error(value: Any) -> None:
             continue
         assert tp.EARLIEST <= parsed <= tp.LATEST
         assert parsed.tzinfo is UTC
+
+
+def test_to_rfc3339_writes_utc_with_z() -> None:
+    paris = timezone(timedelta(hours=2))
+    assert tp.to_rfc3339(datetime(2026, 9, 27, 14, 0, tzinfo=paris)) == "2026-09-27T12:00:00Z"
+    assert tp.to_rfc3339(T) == "2026-09-27T12:00:00.123456Z"
+
+
+def test_to_rfc3339_rejects_naive_time() -> None:
+    with pytest.raises(TimestampError):
+        tp.to_rfc3339(datetime(2026, 9, 27, 12, 0))  # noqa: DTZ001
+
+
+@given(aware, offsets)
+def test_to_rfc3339_round_trips(value: datetime, offset: timezone) -> None:
+    assert tp.from_iso8601(tp.to_rfc3339(value.astimezone(offset))) == value

@@ -1,14 +1,16 @@
 """Logs and traces tools: untrusted text as data, redaction, bounded trees, stable templates."""
 
 import hashlib
+import json
 from collections import namedtuple
 from datetime import timedelta
 from typing import Any
 
+import pytest
 from hypothesis import given
 from hypothesis import strategies as st
 
-from faultline.telemetry.types import LogRecord, SpanRecord
+from faultline.telemetry.types import LogPage, LogRecord, SpanRecord
 from faultline.tools import untrusted
 from faultline.tools.budget import estimate_tokens, fit_to_budget
 from faultline.tools.catalog import default_registry
@@ -100,8 +102,9 @@ async def test_templates_do_not_depend_on_backend_order() -> None:
     backward = FakeBackend(logs=list(reversed(records)))
 
     class Unsorted(FakeBackend):
-        async def search_logs(self, *args: Any, **kwargs: Any) -> list[LogRecord]:
-            return list(reversed(await super().search_logs(*args, **kwargs)))
+        async def search_logs(self, *args: Any, **kwargs: Any) -> LogPage:
+            page = await super().search_logs(*args, **kwargs)
+            return LogPage(records=tuple(reversed(page.records)))
 
     payload = TOOL_CALLS["logs_templates"]
     first = await run(forward, payload)
@@ -181,3 +184,24 @@ class _Obj:
 
 def test_window_helper_is_used() -> None:
     assert window(0, 1)["start"].startswith("2026-09-27T12:00")
+
+
+@pytest.mark.parametrize("name", ["logs_templates", "logs_new_templates", "logs_search"])
+async def test_incomplete_live_scan_is_marked_in_result_digest_and_flag(name: str) -> None:
+    """A live backend that stopped at its scan bound (`LogPage.complete` False) is visible to the
+    model (digest), to the caller (`truncated`) and in the evidence (full result)."""
+    backend = FakeBackend(logs=[log(5, "charge failed")], logs_complete=False, mode="live")
+    sink = InMemoryEvidenceSink()
+    result = await default_registry().call(make_context(backend, sink), call(TOOL_CALLS[name]))
+    full = json.loads(await sink.full_result(sink.rows[0].full_result_ref))
+    assert full["scan_complete"] is False
+    assert "INCOMPLETE: the backend stopped at its scan bound" in result.digest
+    assert result.truncated
+
+
+@pytest.mark.parametrize("name", ["logs_templates", "logs_new_templates", "logs_search"])
+async def test_complete_scan_adds_no_key(name: str) -> None:
+    """Replay results, and their hashes, are unchanged by the scan marker."""
+    digest, full = await run(FakeBackend(logs=[log(5, "charge failed")]), TOOL_CALLS[name])
+    assert "scan_complete" not in json.loads(full)
+    assert "INCOMPLETE" not in digest
