@@ -135,8 +135,12 @@ def _insert(
     from faultline.domain.contracts import Evidence
 
     assert isinstance(evidence, Evidence)
+    # The copy's id differs from the original's in its last character. An id that already ends
+    # in `suffix` (1 in 32 ULIDs) gets another character, or the insert would fail on the
+    # primary key instead of on what the test checks (CI run 38072990703).
+    last = suffix if evidence.id[-1] != suffix else ("0" if suffix != "0" else "1")
     values = {
-        "id": f"'{evidence.id[:-1]}{suffix}'",
+        "id": f"'{evidence.id[:-1]}{last}'",
         "investigation_id": f"'{evidence.investigation_id}'",
         "agent": "'cli'",
         "tool": f"'{evidence.query.tool}'",
