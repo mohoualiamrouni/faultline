@@ -18,10 +18,14 @@ Sources, checked 2026-09-27 against the pinned demo (3.1.0):
   (`src/grafana/provisioning/dashboards/demo/`);
 - the demo's Prometheus scrapes nothing: every series is pushed over OTLP by the collector, whose
   span metrics connector and `docker_stats` receiver set the resolution. `RATE_WINDOW` is 4
-  minutes, four samples if they arrive every 60 s; slice 6 measures the real interval (M1 plan,
-  slice 2 open question);
-- provisional until slice 6 checks them against the running demo: the `span_kind` label and its
-  value, and the names of the `docker_stats` container metrics (`verified=False` below).
+  minutes, four samples at the measured 60 s;
+- checked on the running demo on 2026-10-10 (M1 plan, slice 6 demo session): `span_kind` has the
+  value `SPAN_KIND_SERVER`; raw samples arrive every 60 s for span metrics (median of 341 gaps,
+  58.8 to 61.2 s) and every 10 s for container metrics (median of 1,881 gaps, at most 32.5 s).
+  The `docker_stats` names first written here (`container_cpu_usage_total_nanoseconds_total`,
+  `container_memory_rss_bytes`) returned no series: the demo has
+  `container_cpu_usage_nanoseconds_total` and `container_memory_usage_total_bytes` (RSS is an
+  optional `docker_stats` metric, off by default), with the label `container_name`.
 """
 
 import hashlib
@@ -62,7 +66,7 @@ def _quantile(q: str) -> str:
 
 
 CATALOG: Final[tuple[MetricTemplate, ...]] = (
-    MetricTemplate("rps", _rate_by_service(_CALLS), "service_name", "1/s", verified=False),
+    MetricTemplate("rps", _rate_by_service(_CALLS), "service_name", "1/s", verified=True),
     MetricTemplate(
         "error_ratio",
         # A service with no error series gets 0, not a missing point.
@@ -70,25 +74,25 @@ CATALOG: Final[tuple[MetricTemplate, ...]] = (
         f" / {_rate_by_service(_CALLS)}",
         "service_name",
         "1",
-        verified=False,
+        verified=True,
     ),
-    MetricTemplate("latency_p50_ms", _quantile("0.5"), "service_name", "ms", verified=False),
-    MetricTemplate("latency_p95_ms", _quantile("0.95"), "service_name", "ms", verified=False),
-    MetricTemplate("latency_p99_ms", _quantile("0.99"), "service_name", "ms", verified=False),
+    MetricTemplate("latency_p50_ms", _quantile("0.5"), "service_name", "ms", verified=True),
+    MetricTemplate("latency_p95_ms", _quantile("0.95"), "service_name", "ms", verified=True),
+    MetricTemplate("latency_p99_ms", _quantile("0.99"), "service_name", "ms", verified=True),
     MetricTemplate(
         "cpu_cores",
-        "sum by (container_name) (rate(container_cpu_usage_total_nanoseconds_total"
+        "sum by (container_name) (rate(container_cpu_usage_nanoseconds_total"
         f"[{RATE_WINDOW}])) / 1e9",
         "container_name",
         "cores",
-        verified=False,
+        verified=True,
     ),
     MetricTemplate(
         "memory_bytes",
-        "sum by (container_name) (container_memory_rss_bytes)",
+        "sum by (container_name) (container_memory_usage_total_bytes)",
         "container_name",
         "By",
-        verified=False,
+        verified=True,
     ),
 )
 

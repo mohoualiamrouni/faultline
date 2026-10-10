@@ -8,7 +8,7 @@ from datetime import UTC, datetime, timedelta
 from typing import Any
 
 from faultline.domain.errors import BackendUnavailable
-from faultline.telemetry.live.flag_watcher import FlagWatcher, describe, watch
+from faultline.telemetry.live.flag_watcher import PROPAGATION_MARGIN, FlagWatcher, describe, watch
 from faultline.telemetry.live.flagd import FlagEvent
 from faultline.telemetry.live.flagd_sync import Definitions, parse_definitions
 from faultline.telemetry.types import ChangeEvent
@@ -33,9 +33,20 @@ def at(seconds: float) -> datetime:
     return T0 + timedelta(seconds=seconds)
 
 
-def watcher() -> FlagWatcher:
+def watcher(margin: timedelta = timedelta(0)) -> FlagWatcher:
     counter = itertools.count()
-    return FlagWatcher(id_factory=lambda: f"flag-{next(counter)}")
+    return FlagWatcher(id_factory=lambda: f"flag-{next(counter)}", margin=margin)
+
+
+def test_margin_starts_the_interval_before_the_previous_message() -> None:
+    """A write at 19.5 s, a keep-alive heard at 20 s, the notification at 20.5 s: without the
+    margin the interval would start after the write."""
+    w = watcher(PROPAGATION_MARGIN)
+    w.fetched(READY, defs(a=PLAIN), at(0), at(0))
+    w.heard(KEEP_ALIVE, at(20))
+    (change,) = w.fetched(CHANGE, defs(a=PLAIN | {"defaultVariant": "on"}), at(20.6), at(20.6))
+    assert change.ts_earliest <= at(19.5) <= change.ts_latest
+    assert timedelta(seconds=1.016) <= PROPAGATION_MARGIN
 
 
 def test_targeting_only_toggle_is_recorded() -> None:

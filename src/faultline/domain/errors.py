@@ -55,6 +55,10 @@ class BackendUnavailable(FaultlineError):
     """A telemetry backend could not be queried. Becomes evidence, never a crash (SPEC 11)."""
 
 
+class ChangeFeedUnavailable(BackendUnavailable):
+    """The change feed's database refused or failed a write; the batch was not stored."""
+
+
 class TimestampError(FaultlineError):
     """A timestamp is naive, malformed or not finite (CLAUDE.md rule 13): rejected, not guessed."""
 

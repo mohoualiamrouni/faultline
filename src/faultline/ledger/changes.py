@@ -10,15 +10,18 @@ from typing import Final
 
 from sqlalchemy import insert, or_, select
 from sqlalchemy.engine import RowMapping
+from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncEngine
 
 from faultline.domain.base import TimeWindow
-from faultline.domain.errors import ToolError
+from faultline.domain.errors import ChangeFeedUnavailable, ToolError
 from faultline.ledger.repository import DEFAULT_TENANT
 from faultline.ledger.schema import change_events as table
+from faultline.observability.logging import get_logger
 from faultline.telemetry.types import ChangeEvent
 
 MAX_CHANGES: Final = 1000  # per read; a window with more is refused, never silently cut
+_log = get_logger(__name__)
 
 
 class PostgresChangeFeed:
@@ -31,8 +34,16 @@ class PostgresChangeFeed:
         if not changes:
             return
         rows = [{**change.model_dump(), "tenant_id": self._tenant} for change in changes]
-        async with self._engine.begin() as connection:
-            await connection.execute(insert(table), rows)
+        try:
+            async with self._engine.begin() as connection:
+                await connection.execute(insert(table), rows)
+        # A refused connection can surface as a bare OSError, not wrapped by SQLAlchemy.
+        except (
+            SQLAlchemyError,
+            OSError,
+        ) as error:  # the message can hold SQL and values: class only
+            _log.warning("change_feed_write_failed", error=type(error).__name__, count=len(rows))
+            raise ChangeFeedUnavailable("the change feed did not store the batch") from error
 
     async def list(self, window: TimeWindow, *, service: str | None = None) -> list[ChangeEvent]:
         statement = (

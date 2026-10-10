@@ -82,3 +82,9 @@ async def engine(database_url: str) -> AsyncIterator[AsyncEngine]:
 @pytest.fixture
 def sink(engine: AsyncEngine, tmp_path: Path) -> PostgresEvidenceSink:
     return PostgresEvidenceSink(engine, FileContentStore(tmp_path / "evidence"))
+
+
+@pytest.fixture(autouse=True)
+def cli_leaves_logging_alone(monkeypatch: pytest.MonkeyPatch) -> None:
+    """As in the unit tests: the CLI's process-wide logging setup is off in tests."""
+    monkeypatch.setattr("faultline.cli.configure_logging", lambda **_: None)

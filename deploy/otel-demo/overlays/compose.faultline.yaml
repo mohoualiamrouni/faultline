@@ -51,6 +51,13 @@ services:
   jaeger:
     ports: !override
       - "127.0.0.1:16686:16686"
+    # Upstream binds Jaeger's OTLP receiver to `${JAEGER_HOST}:4317` with JAEGER_HOST=jaeger. On
+    # two networks that name resolves to the `faultline` address only, so the collector, which
+    # dials the demo-network address, was refused and Jaeger stored no trace (found 2026-10-10,
+    # M1 slice 6 demo session). Binding all interfaces keeps 4317 inside the networks: it is
+    # not published on the host.
+    environment:
+      - JAEGER_HOST=0.0.0.0
     networks: [default, faultline]
 
   opensearch:

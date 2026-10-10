@@ -13,7 +13,7 @@ from typer.testing import CliRunner
 
 from faultline.cli import app
 from faultline.domain.base import TimeWindow
-from faultline.domain.errors import ToolError
+from faultline.domain.errors import ChangeFeedUnavailable, ToolError
 from faultline.ledger.changes import MAX_CHANGES, PostgresChangeFeed
 from faultline.ledger.schema import change_events as table
 from faultline.telemetry.types import ChangeEvent, select_changes
@@ -108,8 +108,9 @@ async def test_the_database_refuses_a_reversed_interval(engine: AsyncEngine) -> 
 
 
 async def test_a_batch_is_all_or_nothing(feed: PostgresChangeFeed) -> None:
-    with pytest.raises(IntegrityError):
+    with pytest.raises(ChangeFeedUnavailable) as raised:
         await feed.add([CHANGES[0], CHANGES[0]])  # duplicate id
+    assert isinstance(raised.value.__cause__, IntegrityError)
     assert (
         await feed.list(TimeWindow(start=T - timedelta(hours=1), end=T + timedelta(hours=1))) == []
     )

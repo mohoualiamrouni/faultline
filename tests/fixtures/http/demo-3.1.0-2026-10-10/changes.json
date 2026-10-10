@@ -1,0 +1,24 @@
+[
+ {
+  "id": "flag-01m4kg1kpd6431nb8mk48svzh0",
+  "kind": "flag",
+  "target": "productCatalogFailure",
+  "service": null,
+  "description": "flag productCatalogFailure changed: targeting {\"if\":[{\"==\":[{\"var\":\"product_id\"},\"OLJCESPC7Z\"]},\"off\",\"off\"]} -> {\"if\":[{\"==\":[{\"var\":\"product_id\"},\"OLJCESPC7Z\"]},\"on\",\"off\"]}",
+  "author": null,
+  "ts_earliest": "2026-10-10T18:08:36.991461Z",
+  "ts_latest": "2026-10-10T18:08:46.790543Z",
+  "observed_at": "2026-10-10T18:08:46.790553Z"
+ },
+ {
+  "id": "flag-01m4kgarbnvvddmpq7pp826zn7",
+  "kind": "flag",
+  "target": "productCatalogFailure",
+  "service": null,
+  "description": "flag productCatalogFailure changed: targeting {\"if\":[{\"==\":[{\"var\":\"product_id\"},\"OLJCESPC7Z\"]},\"on\",\"off\"]} -> {\"if\":[{\"==\":[{\"var\":\"product_id\"},\"OLJCESPC7Z\"]},\"off\",\"off\"]}",
+  "author": null,
+  "ts_earliest": "2026-10-10T18:13:26.550402Z",
+  "ts_latest": "2026-10-10T18:13:46.483937Z",
+  "observed_at": "2026-10-10T18:13:46.483945Z"
+ }
+]

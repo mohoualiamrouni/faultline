@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+import sys
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Annotated, Any
@@ -16,6 +17,7 @@ from faultline.config.settings import Settings
 from faultline.domain.errors import ConfigError, FaultlineError, FrozenManifestMismatch
 from faultline.evals.manifest import FROZEN_DIR, verify_frozen
 from faultline.ledger import commands
+from faultline.observability.logging import configure_logging
 
 app = typer.Typer(
     name="faultline",
@@ -38,6 +40,9 @@ app.add_typer(db_app, name="db")
 @app.callback()
 def main() -> None:
     """Faultline command-line interface."""
+    # JSON lines with UTC timestamps and secret keys redacted (CLAUDE.md rule 13), on stderr so
+    # they never mix with a command's output on stdout.
+    configure_logging(stream=sys.stderr)
 
 
 @app.command()

@@ -55,6 +55,7 @@ BACKEND: Final = "jaeger"
 SEARCH_DEPTH: Final = 100  # Jaeger's default for `query.searchDepth`
 MAX_SERVICES: Final = 200
 MAX_SPANS: Final = 50_000  # per answer, after the byte cap
+MAX_FANOUT_SPANS: Final = 100_000  # distinct spans over every service of one search
 TOPOLOGY_LOOKBACK: Final = timedelta(hours=1)
 _TRACE_ID: Final = re.compile(r"[0-9a-f]{32}")
 _HEX: Final = re.compile(r"[0-9a-fA-F]+")
@@ -75,34 +76,68 @@ def _id(value: JsonValue, size: int) -> str | None:
     return value.lower()
 
 
-def any_value_text(value: JsonValue) -> str:
-    """An OTLP `AnyValue` as text: strings as they are, numbers and booleans in JSON form, arrays
-    and key-value lists as compact JSON. Pure."""
-    if not isinstance(value, dict) or len(value) != 1:
+MAX_ANY_DEPTH: Final = 8  # nesting of arrayValue / kvlistValue kept; deeper is "[nested]"
+MAX_ANY_NODES: Final = 2000  # values kept per attribute; the rest are dropped
+MAX_VALUE_CHARS: Final = 4096  # per string, and for the whole attribute text
+
+
+class _Budget:
+    def __init__(self) -> None:
+        self.nodes = MAX_ANY_NODES
+
+
+def _any_tree(value: JsonValue, depth: int, budget: _Budget) -> JsonValue:
+    """An OTLP `AnyValue` as a JSON value: strings cut at `MAX_VALUE_CHARS`, numbers and booleans
+    as OTLP JSON writes them, arrays and key-value lists as lists and objects, at most
+    `MAX_ANY_DEPTH` deep and `MAX_ANY_NODES` values in all. Built once and serialized once by
+    the caller: re-encoding each level as text doubled the size per level (security review of
+    slice 6, finding 1). Pure."""
+    budget.nodes -= 1
+    if budget.nodes < 0 or not isinstance(value, dict) or len(value) != 1:
         return ""
     ((kind, inner),) = value.items()
-    if kind == "stringValue" and isinstance(inner, str):
-        return inner
-    if kind in ("intValue", "doubleValue", "boolValue", "bytesValue"):
-        return inner if isinstance(inner, str) else json.dumps(inner)
-    if kind == "arrayValue" and isinstance(inner, dict):
-        items = inner.get("values", [])
-        return json.dumps(
-            [any_value_text(item) for item in items] if isinstance(items, list) else []
-        )
-    if kind == "kvlistValue" and isinstance(inner, dict):
-        return json.dumps(attributes(inner.get("values", [])), sort_keys=True)
-    return ""
+    if kind in ("stringValue", "intValue", "doubleValue", "boolValue", "bytesValue"):
+        if isinstance(inner, str):
+            return inner[:MAX_VALUE_CHARS]
+        return inner if isinstance(inner, int | float | bool) else ""
+    if kind not in ("arrayValue", "kvlistValue") or not isinstance(inner, dict):
+        return ""
+    if depth >= MAX_ANY_DEPTH:
+        return "[nested]"
+    items = inner.get("values", [])
+    if not isinstance(items, list):
+        return [] if kind == "arrayValue" else {}
+    if kind == "arrayValue":
+        return [_any_tree(item, depth + 1, budget) for item in items[: max(budget.nodes, 0)]]
+    out: dict[str, JsonValue] = {}
+    for item in items[: max(budget.nodes, 0)]:
+        if isinstance(item, dict) and isinstance(item.get("key"), str):
+            out.setdefault(
+                str(item["key"])[:MAX_VALUE_CHARS], _any_tree(item.get("value"), depth + 1, budget)
+            )
+    return out
+
+
+def any_value_text(value: JsonValue) -> str:
+    """An OTLP `AnyValue` as text: strings as they are, numbers and booleans in JSON form, arrays
+    and key-value lists as compact JSON (keys sorted). At most `MAX_VALUE_CHARS`. Pure."""
+    tree = _any_tree(value, 0, _Budget())
+    text = (
+        tree if isinstance(tree, str) else json.dumps(tree, sort_keys=True, separators=(",", ":"))
+    )
+    return text[:MAX_VALUE_CHARS]
 
 
 def attributes(value: JsonValue) -> dict[str, str]:
     """OTLP `[{"key": ..., "value": AnyValue}]` as a text map (the first value of a repeated key
-    wins, as OTLP says keys are unique). Pure."""
+    wins, as OTLP says keys are unique). At most `MAX_ANY_NODES` attributes. Pure."""
     out: dict[str, str] = {}
     if isinstance(value, list):
-        for item in value:
+        for item in value[:MAX_ANY_NODES]:
             if isinstance(item, dict) and isinstance(item.get("key"), str):
-                out.setdefault(str(item["key"]), any_value_text(item.get("value")))
+                out.setdefault(
+                    str(item["key"])[:MAX_VALUE_CHARS], any_value_text(item.get("value"))
+                )
     return out
 
 
@@ -232,7 +267,7 @@ class JaegerReader:
     ) -> list[SpanRecord]:
         if window.start == window.end:
             return []
-        spans: list[SpanRecord] = []
+        unique: dict[tuple[str, str], SpanRecord] = {}
         for name in [service] if service is not None else await self.services():
             response = await request_json(
                 self._http,
@@ -247,8 +282,18 @@ class JaegerReader:
                     "query.rawTraces": "true",
                 },
             )
-            spans += _spans_or_empty(response)
-        return select(spans, window, service=service, errors_only=errors_only, limit=limit)
+            # Deduplicated per answer (a trace touching N services comes back N times), with one
+            # bound over the whole fan-out (security review of slice 6, finding 4).
+            for span in _spans_or_empty(response):
+                unique.setdefault((span.trace_id, span.span_id), span)
+            if len(unique) > MAX_FANOUT_SPANS:
+                _log.warning("jaeger_fanout_bound_reached", spans=len(unique))
+                raise BackendUnavailable(
+                    f"{BACKEND} search returned more than {MAX_FANOUT_SPANS} spans; narrow it"
+                )
+        return select(
+            list(unique.values()), window, service=service, errors_only=errors_only, limit=limit
+        )
 
     async def get_trace(self, trace_id: str) -> list[SpanRecord]:
         if not _TRACE_ID.fullmatch(trace_id):

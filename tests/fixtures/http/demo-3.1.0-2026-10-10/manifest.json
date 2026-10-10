@@ -1,0 +1,133 @@
+{
+ "demo_version": "3.1.0",
+ "recorded_at": "2026-10-10T18:18:14.497939+00:00",
+ "window": {
+  "start": "2026-10-10T18:08:45+00:00",
+  "end": "2026-10-10T18:13:45+00:00"
+ },
+ "baseline": {
+  "start": "2026-10-10T18:07:15+00:00",
+  "end": "2026-10-10T18:08:45+00:00"
+ },
+ "incident": "productCatalogFailure targeting on at 18:08:45Z (product OLJCESPC7Z)",
+ "redaction_version": "3",
+ "calls": {
+  "metrics_service_kpis": {
+   "tool": "metrics.service_kpis",
+   "service": "product-catalog",
+   "window": {
+    "start": "2026-10-10T18:08:45+00:00",
+    "end": "2026-10-10T18:13:45+00:00"
+   }
+  },
+  "metrics_compare": {
+   "tool": "metrics.compare",
+   "service": "product-catalog",
+   "metric": "error_ratio",
+   "window": {
+    "start": "2026-10-10T18:08:45+00:00",
+    "end": "2026-10-10T18:13:45+00:00"
+   },
+   "baseline": {
+    "start": "2026-10-10T18:07:15+00:00",
+    "end": "2026-10-10T18:08:45+00:00"
+   }
+  },
+  "metrics_top_anomalies": {
+   "tool": "metrics.top_anomalies",
+   "window": {
+    "start": "2026-10-10T18:08:45+00:00",
+    "end": "2026-10-10T18:13:45+00:00"
+   },
+   "k": 5
+  },
+  "changes_recent": {
+   "tool": "changes.recent",
+   "window": {
+    "start": "2026-10-10T18:08:45+00:00",
+    "end": "2026-10-10T18:13:45+00:00"
+   },
+   "service": null
+  },
+  "topology_graph": {
+   "tool": "topology.graph"
+  },
+  "topology_neighbors": {
+   "tool": "topology.neighbors",
+   "service": "checkout",
+   "depth": 2
+  },
+  "topology_blast_radius": {
+   "tool": "topology.blast_radius",
+   "service": "product-catalog",
+   "depth": 3
+  },
+  "status_upstream": {
+   "tool": "status.upstream",
+   "provider": "stripe"
+  },
+  "logs_templates": {
+   "tool": "logs.templates",
+   "service": "product-catalog",
+   "window": {
+    "start": "2026-10-10T18:08:45+00:00",
+    "end": "2026-10-10T18:13:45+00:00"
+   },
+   "min_level": "info",
+   "k": 5
+  },
+  "logs_new_templates": {
+   "tool": "logs.new_templates",
+   "window": {
+    "start": "2026-10-10T18:08:45+00:00",
+    "end": "2026-10-10T18:13:45+00:00"
+   },
+   "baseline": {
+    "start": "2026-10-10T18:07:15+00:00",
+    "end": "2026-10-10T18:08:45+00:00"
+   },
+   "k": 5
+  },
+  "logs_search": {
+   "tool": "logs.search",
+   "service": "product-catalog",
+   "text": "fail",
+   "window": {
+    "start": "2026-10-10T18:08:45+00:00",
+    "end": "2026-10-10T18:13:45+00:00"
+   },
+   "limit": 5
+  },
+  "traces_error_hotspots": {
+   "tool": "traces.error_hotspots",
+   "window": {
+    "start": "2026-10-10T18:08:45+00:00",
+    "end": "2026-10-10T18:13:45+00:00"
+   },
+   "k": 5
+  },
+  "traces_latency_breakdown": {
+   "tool": "traces.latency_breakdown",
+   "service": "frontend",
+   "operation": "GET /api/products",
+   "window": {
+    "start": "2026-10-10T18:08:45+00:00",
+    "end": "2026-10-10T18:13:45+00:00"
+   },
+   "baseline": {
+    "start": "2026-10-10T18:07:15+00:00",
+    "end": "2026-10-10T18:08:45+00:00"
+   }
+  }
+ },
+ "trace_id": "8d5dd6614aaf70ee6ac78413fb800e65",
+ "exchanges": 43,
+ "jaeger_traces_kept_per_search": 5,
+ "trimmed_for_git": {
+  "jaeger_traces_per_search": 1,
+  "opensearch_hits_per_page": 20,
+  "full_recording": "data/demo-recordings/demo-3.1.0-2026-10-10 (not committed, 13 MB)"
+ },
+ "host_attributes_scrubbed": "faultline.security.host_attributes, applied after recording (2026-10-10, security review finding 1)",
+ "changes_description_format": "written by the describe() of the recording session, which joined states with ' -> '; describe() now writes ' to '. The raw flag definitions were not kept, so changes.json is not regenerated"
+}

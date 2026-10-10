@@ -124,6 +124,17 @@ def test_flagd_sync_service_is_published_on_loopback() -> None:
     assert overlay()["services"]["flagd"]["ports"] == ["127.0.0.1:8013:8013", "127.0.0.1:8015:8015"]
 
 
+def test_jaeger_receiver_listens_on_every_network() -> None:
+    """Jaeger joins two networks; a hostname bind would reach one only (demo session, 2026-10-10:
+    the collector was refused and Jaeger stored no trace)."""
+    assert "JAEGER_HOST=0.0.0.0" in overlay()["services"]["jaeger"]["environment"]
+    # With every interface bound, only `!override` keeps 4317 off the host: upstream publishes
+    # it on all interfaces (security review of the demo session, finding 4).
+    assert overlay()["services"]["jaeger"]["ports"] == ["127.0.0.1:16686:16686"]
+    text = (OVERLAYS / "compose.faultline.yaml").read_text(encoding="utf-8")
+    assert re.search(r"^  jaeger:\n    ports: !override$", text, re.MULTILINE)
+
+
 def test_overlay_resets_every_other_upstream_publication() -> None:
     services = overlay()["services"]
     reset = {name for name, service in services.items() if service.get("ports") == []}

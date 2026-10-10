@@ -10,7 +10,7 @@
   "traces.parquet": "c91925d7862dcc9fdd7ff610b8fd88e96c58081dc2dc30f327b7cd976e704c70"
  },
  "format_version": "1",
- "metric_catalog_sha256": "602b3fc0f76466fba245a2f9d92943f36c80b52cf552ee79ebdcd7eefa29815d",
+ "metric_catalog_sha256": "85142a01616100dbfcea3912c87462c58985a6405cc59ce596214944c1fcf40c",
  "metric_step_s": 15,
  "ok_trace_sample_pct": 10,
  "recorded_at": "2026-09-27T12:15:00Z",

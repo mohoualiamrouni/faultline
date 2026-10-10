@@ -1,19 +1,25 @@
 """`faultline changes add` and `list` without a database, and the pure change selection."""
 
+import json
+import logging
+from collections.abc import Iterator
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
 import pytest
+import structlog
 from hypothesis import given
 from hypothesis import strategies as st
 from pydantic import ValidationError
 from typer.testing import CliRunner
 
+from faultline import cli
 from faultline.cli import app
 from faultline.config.settings import Settings
 from faultline.domain.base import TimeWindow
 from faultline.domain.errors import ConfigError, TimestampError
 from faultline.ledger import commands
+from faultline.observability.logging import configure_logging, get_logger
 from faultline.telemetry.types import ChangeEvent, select_changes
 
 NOW = datetime(2026, 9, 29, 12, 0, tzinfo=UTC)
@@ -174,3 +180,32 @@ def test_sync_address_must_be_host_and_port(monkeypatch: pytest.MonkeyPatch) -> 
     monkeypatch.setenv("FLAGD_SYNC_ADDRESS", "http://flagd:8015/x")
     with pytest.raises(ValidationError):
         Settings(_env_file=None)
+
+
+@pytest.fixture
+def real_cli_logging(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
+    """The CLI's own logging setup, with the process-wide state restored afterwards."""
+    root = logging.getLogger()
+    handlers, level = list(root.handlers), root.level
+    monkeypatch.setattr(cli, "configure_logging", configure_logging)
+    yield
+    structlog.reset_defaults()
+    root.handlers, root.level = handlers, level
+
+
+@pytest.mark.usefixtures("real_cli_logging")
+def test_cli_logs_are_utc_json_on_stderr(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The demo session found `changes watch` logging local time through structlog's console
+    renderer: the CLI now configures JSON logging, UTC, on stderr."""
+
+    async def logs_then_stops(settings: Settings) -> None:
+        get_logger("faultline.test").info("flag_changes_recorded", count=1)
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(commands, "watch_changes", logs_then_stops)
+    result = CliRunner().invoke(app, ["changes", "watch"])
+    assert result.exit_code == 0, result.output
+    (line,) = [json.loads(text) for text in result.stderr.splitlines() if text.startswith("{")]
+    assert line["event"] == "flag_changes_recorded"
+    assert line["timestamp"].endswith("Z")
+    assert "flag_changes_recorded" not in result.stdout
