@@ -102,6 +102,14 @@ def test_time_grows_linearly_from_100_kb_to_1_mb(version: str, unit: str) -> Non
         rules.text(text)
         return time.perf_counter() - started
 
+    # Both sizes keep their best of three: one machine stall made a single 1 MB timing take 1.5 s
+    # against a bound of 0.5 s (2026-10-11, the demo running). Super-linear time is slow on every
+    # attempt, so the best of three still catches it; a fast first attempt stops early.
     small = min(seconds(100_000) for _ in range(3))
+    bound = max(20 * small, 0.5)
     large = seconds(1_000_000)
-    assert large < max(20 * small, 0.5)
+    for _ in range(2):
+        if large < bound:
+            break
+        large = min(large, seconds(1_000_000))
+    assert large < bound
