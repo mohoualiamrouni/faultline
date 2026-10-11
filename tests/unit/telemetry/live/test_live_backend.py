@@ -3,6 +3,7 @@
 from datetime import UTC, datetime, timedelta
 
 import httpx2
+import pytest
 from sqlalchemy.ext.asyncio import create_async_engine
 
 from faultline.config.settings import Settings
@@ -61,3 +62,28 @@ def test_identity_names_the_endpoints() -> None:
     assert identity(settings) == (
         "live:http://localhost:9090|http://localhost:16686/jaeger/ui|http://localhost:9200"
     )
+
+
+async def test_a_body_that_trickles_in_hits_the_request_deadline(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Security review of slice 7, finding 2: the read timeout applies per chunk only."""
+    import asyncio
+
+    from faultline.domain.errors import BackendUnavailable
+    from faultline.telemetry.live import http as live_http
+
+    class Trickle(httpx2.AsyncByteStream):
+        async def __aiter__(self):
+            for _ in range(100):
+                await asyncio.sleep(0.01)
+                yield b" "
+
+    async def handle(request: httpx2.Request) -> httpx2.Response:
+        return httpx2.Response(200, stream=Trickle())
+
+    monkeypatch.setattr(live_http, "REQUEST_DEADLINE_SECONDS", 0.1)
+    http = live_http.client("http://slow.test", transport=httpx2.MockTransport(handle))
+    with pytest.raises(BackendUnavailable, match="timed out"):
+        await live_http.request_json(http, "slow", "GET", "/")
+    await http.aclose()

@@ -108,3 +108,24 @@ def test_halves_cover_the_window() -> None:
         T0 + timedelta(microseconds=3),
     )
     assert first.end == second.start
+
+
+async def test_the_bytes_read_are_bounded(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Security review of slice 7, finding 2: requests and spans are not enough of a bound."""
+    monkeypatch.setattr(jaeger, "MAX_SEARCH_BYTES", 2_000)
+    spans = [_root(i, T0 + timedelta(milliseconds=200 * i), error=True) for i in range(50)]
+    reader, _ = _reader(spans)
+    with pytest.raises(BackendUnavailable, match="more than 2000 bytes"):
+        await reader.find_spans(WINDOW, service="frontend", errors_only=False, limit=10)
+
+
+@pytest.mark.parametrize(
+    "data",
+    [
+        [{"parent": "a" * 257, "child": "b", "callCount": 1}],
+        [{"parent": "a", "child": "b", "callCount": 1}] * (jaeger.MAX_EDGES + 1),
+    ],
+)
+def test_dependencies_are_bounded(data: list[dict[str, object]]) -> None:
+    with pytest.raises(BackendUnavailable):
+        jaeger.parse_dependencies({"data": data})  # type: ignore[dict-item]

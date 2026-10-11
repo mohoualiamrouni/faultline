@@ -1,9 +1,10 @@
 """Write and load snapshot directories (SPEC 5.5, `format.py`).
 
 `write_snapshot` puts every row in canonical order, checks it lies in the window its file covers,
-writes the files, then writes `meta.json` with the sha256 of each. A snapshot is immutable: writing
-over an existing directory is refused, and every file is created with `O_EXCL`, so no file or
-symbolic link planted in the new directory can redirect a write.
+encodes every file and `meta.json` (the sha256 of each encoded file) in memory, checks the size
+caps, writes them into a new hidden directory through its descriptor and renames it to the
+snapshot id. A snapshot is immutable: writing over an existing one is refused, every file is
+created with `O_EXCL`, and a failed write leaves nothing behind.
 
 `load_snapshot` reads each file exactly once and keeps its bytes: the hash is computed on those
 bytes and the parsers read the same bytes, so a file swapped on disk after the check is never used
@@ -19,6 +20,8 @@ they can reach a model through the MCP server (slice 8).
 import hashlib
 import json
 import os
+import secrets
+import shutil
 import stat
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
@@ -161,15 +164,15 @@ def write_snapshot(
             sorted(contents.topology, key=lambda edge: (edge.caller, edge.callee))
         ),
     }
+    for name, data in files.items():  # the caps `load_snapshot` applies (review of slice 7, 8)
+        cap = MAX_PARQUET_BYTES if name in PARQUET_FILES else MAX_TEXT_BYTES
+        if len(data) > cap:
+            raise SnapshotError(f"snapshot {case.case_id}: {name} would be larger than {cap} bytes")
     total = sum(len(data) for data in files.values())
     if max_bytes is not None and total > max_bytes:
         raise SnapshotError(
             f"snapshot {case.case_id} would hold {total} bytes, more than the cap of {max_bytes}"
         )
-    cases_dir.mkdir(parents=True, exist_ok=True)
-    directory.mkdir(mode=0o700)
-    for name, data in files.items():
-        _write_new(directory / name, data)
     meta = SnapshotMeta(
         format_version=FORMAT_VERSION,
         snapshot_id=case.case_id,
@@ -180,9 +183,12 @@ def write_snapshot(
         redaction_version=redaction_version,
         ok_trace_sample_pct=ok_trace_sample_pct,
         tool_versions={"faultline": __version__, "pyarrow": parquet.PYARROW_VERSION},
-        files={name: file_sha256(directory / name) for name in DATA_FILES},
+        # Hashes of the bytes in memory, not of files read back (review of slice 7, finding 7).
+        files={name: hashlib.sha256(data).hexdigest() for name, data in files.items()},
     )
-    _write_new(directory / META_FILE, _json(meta.model_dump(mode="json")))
+    files[META_FILE] = _json(meta.model_dump(mode="json"))
+    cases_dir.mkdir(parents=True, exist_ok=True)
+    _write_directory(cases_dir, case.case_id, files)
     return meta
 
 
@@ -303,9 +309,36 @@ def _models(models: Sequence[Any]) -> bytes:
     return _json([model.model_dump(mode="json") for model in models])
 
 
-def _write_new(path: Path, data: bytes) -> None:
-    """Create the file (never open an existing one or follow a link), write it, flush it."""
-    descriptor = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+def _write_directory(cases_dir: Path, snapshot_id: str, files: Mapping[str, bytes]) -> None:
+    """Write every file into a new hidden directory through its descriptor, then rename it to
+    the snapshot id: a failure leaves no partial snapshot, and no path is followed after
+    `mkdir` (review of slice 7, findings 6 and 7). The rename refuses an existing snapshot."""
+    staging = cases_dir / f".{snapshot_id}.tmp-{secrets.token_hex(8)}"
+    staging.mkdir(mode=0o700)
+    try:
+        directory = os.open(staging, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+        try:
+            for name, data in files.items():
+                _write_at(directory, name, data)
+            os.fsync(directory)
+        finally:
+            os.close(directory)
+        target = snapshot_dir(cases_dir, snapshot_id)
+        if target.exists() or target.is_symlink():
+            raise SnapshotError(f"snapshot {snapshot_id} already exists; snapshots are immutable")
+        staging.rename(target)
+    except BaseException:
+        shutil.rmtree(staging, ignore_errors=True)
+        raise
+
+
+def _write_at(directory: int, name: str, data: bytes) -> None:
+    descriptor = os.open(
+        name,
+        os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC,
+        0o600,
+        dir_fd=directory,
+    )
     with os.fdopen(descriptor, "wb") as handle:
         handle.write(data)
         handle.flush()

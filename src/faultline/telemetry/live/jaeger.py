@@ -64,6 +64,9 @@ MAX_SERVICES: Final = 200
 MAX_SPANS: Final = 50_000  # per answer, after the byte cap
 MAX_FANOUT_SPANS: Final = 100_000  # distinct spans over every service of one search
 MAX_SEARCHES: Final = 2_000  # Jaeger requests per call, window splits included
+MAX_SEARCH_BYTES: Final = 256 * 1024 * 1024  # answer bytes per call (security review, slice 7)
+MAX_EDGES: Final = 10_000
+MAX_NAME_CHARS: Final = 256
 MIN_SPLIT: Final = timedelta(milliseconds=1)  # a saturated window this short is not split again
 _TRACE_ID: Final = re.compile(r"[0-9a-f]{32}")
 _HEX: Final = re.compile(r"[0-9a-fA-F]+")
@@ -220,8 +223,8 @@ def parse_services(body: JsonValue) -> list[str]:
 def parse_dependencies(body: JsonValue) -> list[TopologyEdge]:
     """Legacy `/api/dependencies`: `{"data": [{"parent", "child", "callCount"}]}`. Pure."""
     data = body.get("data") if isinstance(body, dict) else None
-    if not isinstance(data, list):
-        raise BackendUnavailable(f"{BACKEND} dependencies answer is malformed")
+    if not isinstance(data, list) or len(data) > MAX_EDGES:
+        raise BackendUnavailable(f"{BACKEND} dependencies answer is malformed or too long")
     calls: dict[tuple[str, str], int] = {}
     try:
         for link in data:
@@ -229,7 +232,9 @@ def parse_dependencies(body: JsonValue) -> list[TopologyEdge]:
                 raise ValueError("malformed link")
             key = (str(link["parent"]), str(link["child"]))
             count = link.get("callCount", 0)
-            if not key[0] or not key[1] or isinstance(count, bool) or not isinstance(count, int):
+            if not all(0 < len(name) <= MAX_NAME_CHARS for name in key):
+                raise ValueError("malformed link")
+            if isinstance(count, bool) or not isinstance(count, int):
                 raise ValueError("malformed link")
             calls[key] = calls.get(key, 0) + max(0, count)
     except (KeyError, TypeError, AttributeError, ValueError) as error:
@@ -267,6 +272,7 @@ class _Search:
 
     spans: dict[tuple[str, str], SpanRecord]
     requests: int = 0
+    bytes: int = 0
 
 
 class JaegerReader:
@@ -318,6 +324,12 @@ class JaegerReader:
                     "query.rawTraces": "true",
                 },
             )
+            state.bytes += response.size
+            if state.bytes > MAX_SEARCH_BYTES:
+                _log.warning("jaeger_search_byte_bound_reached", bytes=state.bytes)
+                raise BackendUnavailable(
+                    f"{BACKEND} search read more than {MAX_SEARCH_BYTES} bytes; narrow it"
+                )
             found = _spans_or_empty(response)
             if len({span.trace_id for span in found}) >= SEARCH_DEPTH:
                 if part.end - part.start <= MIN_SPLIT:

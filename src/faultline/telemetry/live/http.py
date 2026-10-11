@@ -8,6 +8,7 @@ is read in chunks and abandoned at the cap, so a hostile or broken backend canno
 Error messages carry the backend name and the status, never the body, which is untrusted text.
 """
 
+import asyncio
 import json
 from dataclasses import dataclass
 from typing import Final
@@ -19,12 +20,16 @@ from faultline.domain.errors import BackendUnavailable
 
 MAX_RESPONSE_BYTES: Final = 16 * 1024 * 1024
 TIMEOUT: Final = httpx2.Timeout(15.0, connect=3.0)
+# The whole request, however slowly the body trickles in: the read timeout above applies to each
+# chunk only (security review of slice 7, finding 2).
+REQUEST_DEADLINE_SECONDS: Final = 60.0
 
 
 @dataclass(frozen=True)
 class JsonResponse:
     status: int
     body: JsonValue
+    size: int = 0  # bytes of the body as received
 
 
 def client(
@@ -52,9 +57,12 @@ async def request_json(
     max_bytes: int = MAX_RESPONSE_BYTES,
 ) -> JsonResponse:
     try:
-        async with http.stream(
-            method, path, params=params, json=body if body is not None else None
-        ) as response:
+        async with (
+            asyncio.timeout(REQUEST_DEADLINE_SECONDS),
+            http.stream(
+                method, path, params=params, json=body if body is not None else None
+            ) as response,
+        ):
             if response.status_code >= 500:
                 raise BackendUnavailable(f"{backend} answered HTTP {response.status_code}")
             data = bytearray()
@@ -63,14 +71,14 @@ async def request_json(
                 if len(data) > max_bytes:
                     raise BackendUnavailable(f"{backend} answer is larger than {max_bytes} bytes")
             status = response.status_code
-    except httpx2.TimeoutException as error:
+    except (httpx2.TimeoutException, TimeoutError) as error:
         raise BackendUnavailable(f"{backend} timed out") from error
     except httpx2.HTTPError as error:
         raise BackendUnavailable(f"{backend} is unreachable ({type(error).__name__})") from error
     if not data:
         return JsonResponse(status, None)
     try:
-        return JsonResponse(status, json.loads(data))
+        return JsonResponse(status, json.loads(data), len(data))
     except (ValueError, RecursionError) as error:
         raise BackendUnavailable(
             f"{backend} answered HTTP {status} with a body that is not JSON"

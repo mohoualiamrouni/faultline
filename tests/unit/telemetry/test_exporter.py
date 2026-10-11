@@ -1,5 +1,6 @@
 """The snapshot exporter's guards and the snapshot writer's checks (M1 slice 7)."""
 
+import asyncio
 import hashlib
 import itertools
 from datetime import UTC, datetime, timedelta
@@ -200,3 +201,97 @@ def test_changes_must_overlap_the_history_window(tmp_path: Path) -> None:
     after = straddling.model_copy(update={"ts_earliest": history.end + timedelta(seconds=1)})
     with pytest.raises(SnapshotError, match="do not overlap"):
         _write(tmp_path / "b", _contents(changes=[after]))
+
+
+# Security review of slice 7 -------------------------------------------------------------------
+
+
+def test_alert_names_and_services_are_stored_redacted() -> None:
+    from faultline.domain.contracts import Alert, Severity
+    from faultline.security.redaction import redactor
+    from faultline.telemetry.snapshot.exporter import stored_alert
+
+    alert = Alert(
+        fingerprint="0123456789abcdef", name="DB password=hunter2 for ops@example.com",
+        severity=Severity.SEV4, service="checkout token=abcd1234efgh5678", labels={},
+        annotations={}, starts_at=T0, source="alertmanager",
+    )  # fmt: skip
+    stored = stored_alert(alert, redactor())
+    assert "hunter2" not in stored.name
+    assert "ops@example.com" not in stored.name
+    assert stored.service is not None
+    assert "abcd1234efgh5678" not in stored.service
+
+
+async def test_a_name_redaction_would_change_is_not_stored(tmp_path: Path) -> None:
+    control_start = T0 - timedelta(minutes=32)
+    spans = [
+        _span(i, control_start + timedelta(seconds=10 * i)).model_copy(
+            update={"service": "svc-jane.doe@example.com"}
+        )
+        for i in range(6 * 42)
+    ]
+    with pytest.raises(SnapshotError, match="1 service, target or graph name"):
+        await _record(FakeDemo.from_contents(spans=spans), tmp_path)
+    assert not await asyncio.to_thread(lambda: list(tmp_path.iterdir()))
+
+
+@pytest.mark.parametrize("value", [float("nan"), -0.1, 1.5, float("inf")])
+def test_the_coverage_option_must_be_a_share(value: float) -> None:
+    with pytest.raises(ValueError, match="from 0 to 1"):
+        ExportOptions(min_trace_coverage=value)
+
+
+async def test_reading_stops_at_the_deadline(tmp_path: Path) -> None:
+    demo = FakeDemo()
+    live = demo.live_backend()
+
+    async def slow_search(window: TimeWindow, service: str | None = None) -> list[SpanRecord]:
+        await asyncio.sleep(10)
+        return []
+
+    live.jaeger.search = slow_search  # type: ignore[method-assign]
+    try:
+        with pytest.raises(SnapshotError, match="took more than"):
+            await record_snapshot(
+                live,
+                demo.alertmanager(),
+                default_case("c1", T0, END, "3.1.0"),
+                tmp_path,
+                now=NOW,
+                options=ExportOptions(deadline=timedelta(milliseconds=50)),
+            )
+    finally:
+        await live.aclose()
+
+
+def test_a_file_over_its_load_cap_is_refused(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from faultline.telemetry.snapshot import store
+
+    monkeypatch.setattr(store, "MAX_TEXT_BYTES", 10)
+    with pytest.raises(SnapshotError, match="would be larger than 10 bytes"):
+        _write(tmp_path, synthetic.contents())
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_a_failed_write_leaves_nothing(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from faultline.telemetry.snapshot import store
+
+    written: list[str] = []
+    real = store._write_at
+
+    def fail_on_third(directory: int, name: str, data: bytes) -> None:
+        if len(written) == 2:
+            raise OSError(28, "No space left on device")
+        written.append(name)
+        real(directory, name, data)
+
+    monkeypatch.setattr(store, "_write_at", fail_on_third)
+    with pytest.raises(OSError, match="No space"):
+        _write(tmp_path, synthetic.contents())
+    assert list(tmp_path.iterdir()) == []
+    monkeypatch.setattr(store, "_write_at", real)
+    _write(tmp_path, synthetic.contents())  # the retry is not blocked
+    assert [p.name for p in tmp_path.iterdir()] == [synthetic.SNAPSHOT_ID]

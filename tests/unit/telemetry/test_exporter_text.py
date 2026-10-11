@@ -82,6 +82,10 @@ def test_any_text(text: str) -> None:
 
 @given(st.dictionaries(st.text(max_size=30), st.text(max_size=80), max_size=6))
 def test_any_attributes(attrs: dict[str, str]) -> None:
-    stored = stored_attrs(attrs, RULES)
-    if len(stored) == len(attrs):  # keys that collide after cleaning are reported, not compared
-        assert _attrs_json(stored, RULES) == _attrs_json(attrs, RULES)
+    assert _attrs_json(stored_attrs(attrs, RULES), RULES) == _attrs_json(attrs, RULES)
+
+
+def test_colliding_keys_keep_the_same_value_in_both_modes() -> None:
+    """Security review of slice 7, finding 4: "a\u200b" and "a" clean to the same key."""
+    attrs = {"a\u200b": "one", "a": "two"}
+    assert _attrs_json(stored_attrs(attrs, RULES), RULES) == _attrs_json(attrs, RULES)

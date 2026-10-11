@@ -12,6 +12,7 @@ Mapping to `Alert`: `name` is the `alertname` label; `service` is the `service` 
 `warning` to SEV3 and anything else (the demo's watchdog says `none`) to SEV4.
 """
 
+import re
 from typing import Final
 
 import httpx2
@@ -25,6 +26,9 @@ from faultline.telemetry.timeparse import from_iso8601
 
 BACKEND: Final = "alertmanager"
 MAX_ALERTS: Final = 1000
+# Alertmanager writes a fingerprint as 16 hexadecimal characters (`model.Fingerprint.String`);
+# anything else is refused, since it would be stored as is (security review of slice 7).
+_FINGERPRINT: Final = re.compile(r"[0-9a-f]{16}")
 _SEVERITY: Final = {
     "critical": Severity.SEV1,
     "error": Severity.SEV2,
@@ -50,12 +54,14 @@ def parse_alerts(body: JsonValue) -> list[Alert]:
             if not isinstance(raw, dict):
                 raise ValueError("malformed alert")
             labels = _labels(raw.get("labels"))
-            starts_at = raw["startsAt"]
+            starts_at, fingerprint = raw["startsAt"], raw["fingerprint"]
             if not isinstance(starts_at, str):
                 raise ValueError("malformed startsAt")
+            if not isinstance(fingerprint, str) or not _FINGERPRINT.fullmatch(fingerprint):
+                raise ValueError("malformed fingerprint")
             alerts.append(
                 Alert(
-                    fingerprint=str(raw["fingerprint"]),
+                    fingerprint=fingerprint,
                     name=labels.get("alertname") or "unnamed",
                     severity=_SEVERITY.get(labels.get("severity", ""), Severity.SEV4),
                     service=labels.get("service") or labels.get("service_name"),

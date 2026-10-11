@@ -166,7 +166,7 @@ def contents() -> SnapshotContents:
         logs=logs(),
         alerts=[
             Alert(
-                fingerprint="a1b2c3d4",
+                fingerprint="a1b2c3d4e5f60718",
                 name="CheckoutErrorRatioHigh",
                 severity=Severity.SEV2,
                 service="checkout",

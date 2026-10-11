@@ -24,9 +24,14 @@ Guards, each a refusal with a reason rather than a silent gap:
   demo, about 37 minutes at the 2026-10-11 load). It forgets in arrival order, so if the first
   trace chunk holds fewer than `min_trace_coverage` times the median chunk of the control window,
   the start of the window is gone and the snapshot is refused;
-- the files must fit in `max_bytes` (100 MB until real recordings say otherwise).
+- the files must fit in `max_bytes` (100 MB until real recordings say otherwise), and each file
+  the cap `load_snapshot` applies;
+- reading stops after `deadline` (30 minutes), `MAX_LOG_SEARCHES` log reads or `MAX_ROWS` rows;
+- a service, change target or graph name that redaction would change is not stored (`check_names`).
 """
 
+import asyncio
+import math
 import statistics
 from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass
@@ -46,11 +51,20 @@ from faultline.telemetry.metric_catalog import STEP, align, catalog_names
 from faultline.telemetry.sampling import OK_TRACE_SAMPLE_PCT, select_traces
 from faultline.telemetry.snapshot.format import SnapshotCase, SnapshotMeta, SnapshotWindows
 from faultline.telemetry.snapshot.store import SnapshotContents, write_snapshot
-from faultline.telemetry.types import ChangeEvent, LogRecord, Series, SpanRecord, halves
+from faultline.telemetry.types import (
+    ChangeEvent,
+    LogRecord,
+    Series,
+    SpanRecord,
+    TopologyEdge,
+    halves,
+)
 
 log = get_logger(__name__)
 
 LOG_CHUNK_LIMIT: Final = 10_000  # records per log read; a chunk that reaches it is split
+MAX_LOG_SEARCHES: Final = 5_000  # log reads per snapshot, splits included
+MAX_ROWS: Final = 2_000_000  # spans or log records per snapshot, the load side's row cap
 MIN_LOG_CHUNK: Final = timedelta(milliseconds=1)
 _NO_CAP: Final = 1 << 62
 
@@ -62,6 +76,13 @@ class ExportOptions:
     min_trace_coverage: float = 0.5
     settle: timedelta = timedelta(seconds=30)
     max_bytes: int = 100 * 1024 * 1024
+    deadline: timedelta = timedelta(minutes=30)
+
+    def __post_init__(self) -> None:
+        # NaN would pass both `<= 0` and `< minimum` tests and turn the guard off (review of
+        # slice 7, finding 9).
+        if not (math.isfinite(self.min_trace_coverage) and 0 <= self.min_trace_coverage <= 1):
+            raise ValueError("min_trace_coverage must be a number from 0 to 1")
 
 
 DEFAULT_OPTIONS: Final = ExportOptions()
@@ -93,10 +114,12 @@ def stored_text(text: str, rules: Redactor) -> str:
 
 def stored_attrs(attrs: Mapping[str, str], rules: Redactor) -> dict[str, str]:
     """An attribute map as a snapshot stores it: values redacted as the tools redact them (a
-    sensitive key masks its whole value), keys and values through `stored_text`. Pure."""
+    sensitive key masks its whole value), keys and values through `stored_text`. Two keys equal
+    after that keep the later one in key order, as `traces._attrs_json` does, so both modes show
+    the same value (security review of slice 7, finding 4). Pure."""
     out: dict[str, str] = {}
     for key, value in sorted(attrs.items()):
-        out.setdefault(stored_text(key, rules), stored_text(rules.value(key, value), rules))
+        out[stored_text(key, rules)] = stored_text(rules.value(key, value), rules)
     return out
 
 
@@ -130,6 +153,8 @@ def stored_change(change: ChangeEvent, rules: Redactor) -> ChangeEvent:
 def stored_alert(alert: Alert, rules: Redactor) -> Alert:
     return alert.model_copy(
         update={
+            "name": stored_text(alert.name, rules) or "unnamed",
+            "service": None if alert.service is None else stored_text(alert.service, rules),
             "labels": stored_attrs(alert.labels, rules),
             "annotations": stored_attrs(alert.annotations, rules),
         }
@@ -186,6 +211,8 @@ async def export_traces(
             control_counts.append(len(starting))
         for span in select_traces(found):
             kept.setdefault((span.trace_id, span.span_id), span)
+        if len(kept) > MAX_ROWS:
+            raise BackendUnavailable(f"the trace export holds more than {MAX_ROWS} spans")
     # A trace found through a chunk has a span in that chunk's closed search range; keep only
     # traces with a span inside the event window itself.
     inside = {s.trace_id for s in kept.values() if events.start <= s.start_ts <= events.end}
@@ -197,8 +224,14 @@ async def export_logs(live: LiveBackend, window: TimeWindow, chunk: timedelta) -
     the scan bound) is split in two and read again."""
     records: list[LogRecord] = []
     pending = list(reversed(chunks(window, chunk)))
+    searches = 0
     while pending:
         piece = pending.pop()
+        searches += 1
+        if searches > MAX_LOG_SEARCHES or len(records) > MAX_ROWS:
+            raise BackendUnavailable(
+                f"the log export needs more than {MAX_LOG_SEARCHES} reads or {MAX_ROWS} records"
+            )
         page = await live.search_logs(piece, limit=LOG_CHUNK_LIMIT)
         if page.complete and len(page.records) < LOG_CHUNK_LIMIT:
             records.extend(page.records)
@@ -217,6 +250,59 @@ async def export_series(live: LiveBackend, history: TimeWindow) -> list[Series]:
     for metric in catalog_names():
         series.extend(await live.query_series(metric, history))
     return series
+
+
+_Read = tuple[
+    list[Series],
+    list[SpanRecord],
+    list[LogRecord],
+    list[ChangeEvent],
+    list[TopologyEdge],
+    list[Alert],
+]
+
+
+async def _read(
+    live: LiveBackend,
+    alertmanager: AlertmanagerReader,
+    windows: SnapshotWindows,
+    options: ExportOptions,
+) -> _Read:
+    spans, control_counts = await export_traces(live.jaeger.search, windows, options.trace_chunk)
+    log.info("snapshot.record.traces", spans=len(spans), control_counts=control_counts)
+    check_trace_coverage(control_counts, options.min_trace_coverage)
+    series = await export_series(live, windows.history)
+    logs = await export_logs(live, windows.event_window, options.log_chunk)
+    changes = await live.list_changes(windows.history)
+    topology = await live.topology(windows.control)
+    alerts = await alertmanager.alerts(windows.event_window)
+    return series, spans, logs, changes, topology, alerts
+
+
+def check_names(
+    series: list[Series],
+    spans: list[SpanRecord],
+    logs: list[LogRecord],
+    changes: list[ChangeEvent],
+    topology: list[TopologyEdge],
+    rules: Redactor,
+) -> None:
+    """Refuse a snapshot that would store a name redaction would change: service names, change
+    targets and graph nodes are stored as read (they are filter keys, and parity needs them
+    unchanged), so one that holds a secret or an address must not be written (security review of
+    slice 7, finding 5). Telemetry names in the demo are plain; the count is reported, not the
+    names. Pure."""
+    names = {entry.service for entry in series}
+    names |= {span.service for span in spans} | {record.service for record in logs}
+    names |= {change.target for change in changes}
+    names |= {change.service for change in changes if change.service is not None}
+    names |= {edge.caller for edge in topology} | {edge.callee for edge in topology}
+    changed = sum(stored_text(name, rules) != name for name in names)
+    if changed:
+        raise SnapshotError(
+            f"{changed} service, target or graph name(s) hold text redaction would mask;"
+            " such a snapshot is not written"
+        )
 
 
 async def record_snapshot(
@@ -239,18 +325,18 @@ async def record_snapshot(
         raise SnapshotError("the history window must start and end on the catalog step")
     rules = redactor(REDACTION_VERSION)
     log.info("snapshot.record.start", case_id=case.case_id)
-
-    spans, control_counts = await export_traces(live.jaeger.search, windows, options.trace_chunk)
-    log.info("snapshot.record.traces", case_id=case.case_id, spans=len(spans),
-             control_counts=control_counts)  # fmt: skip
-    check_trace_coverage(control_counts, options.min_trace_coverage)
-    series = await export_series(live, windows.history)
-    logs = await export_logs(live, windows.event_window, options.log_chunk)
-    changes = await live.list_changes(windows.history)
-    topology = await live.topology(windows.control)
-    alerts = await alertmanager.alerts(windows.event_window)
-    log.info("snapshot.record.read", case_id=case.case_id, series=len(series), logs=len(logs),
-             changes=len(changes), edges=len(topology), alerts=len(alerts))  # fmt: skip
+    try:
+        async with asyncio.timeout(options.deadline.total_seconds()):
+            read = await _read(live, alertmanager, windows, options)
+    except TimeoutError as error:
+        raise SnapshotError(
+            f"reading the windows took more than {options.deadline.total_seconds():g} s"
+        ) from error
+    series, spans, logs, changes, topology, alerts = read
+    log.info("snapshot.record.read", case_id=case.case_id, series=len(series), spans=len(spans),
+             logs=len(logs), changes=len(changes), edges=len(topology),
+             alerts=len(alerts))  # fmt: skip
+    check_names(series, spans, logs, changes, topology, rules)
 
     contents = SnapshotContents(
         case=case,

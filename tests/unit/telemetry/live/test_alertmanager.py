@@ -1,5 +1,6 @@
 """Alerts from Alertmanager's API v2 (`gettableAlerts`, v0.34.1 OpenAPI)."""
 
+import hashlib
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
@@ -19,7 +20,7 @@ def _alert(name: str, starts: str, **labels: str) -> dict[str, Any]:
     return {
         "labels": {"alertname": name, **labels},
         "annotations": {"summary": f"{name} fired"},
-        "fingerprint": f"fp-{name}",
+        "fingerprint": hashlib.sha256(name.encode()).hexdigest()[:16],
         "startsAt": starts,
         "endsAt": "2026-10-11T13:00:00.000Z",
         "updatedAt": starts,
@@ -58,13 +59,21 @@ def test_severity_labels(label: str, severity: Severity) -> None:
 
 @pytest.mark.parametrize(
     "body",
-    [{"alerts": []}, [{"labels": {}}], [_alert("A", "2026-10-11T12:00:00")], ["x"],
-     [_alert("A", "2026-10-11T12:00:00Z") | {"fingerprint": ""}]],
-)  # fmt: skip
+    [
+        {"alerts": []},
+        [{"labels": {}}],
+        [_alert("A", "2026-10-11T12:00:00")],
+        ["x"],
+        [_alert("A", "2026-10-11T12:00:00Z") | {"fingerprint": ""}],
+        [_alert("A", "2026-10-11T12:00:00Z") | {"fingerprint": "jane.doe@example.com"}],
+        [_alert("A", "2026-10-11T12:00:00Z") | {"fingerprint": 1234}],
+    ],
+)
 def test_a_malformed_answer_is_refused_without_its_content(body: Any) -> None:
     with pytest.raises(BackendUnavailable) as raised:
         parse_alerts(body)
     assert "2026" not in str(raised.value)
+    assert "jane" not in str(raised.value)
 
 
 async def test_only_alerts_that_started_in_the_window_in_order() -> None:

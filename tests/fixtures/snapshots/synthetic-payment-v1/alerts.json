@@ -3,7 +3,7 @@
   "annotations": {
    "summary": "checkout error ratio above 5% for 1m"
   },
-  "fingerprint": "a1b2c3d4",
+  "fingerprint": "a1b2c3d4e5f60718",
   "labels": {
    "service_name": "checkout"
   },
