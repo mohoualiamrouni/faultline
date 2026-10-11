@@ -137,6 +137,8 @@ demo-fetch: ## Download the pinned OpenTelemetry Demo release and verify its che
 .PHONY: demo-config
 demo-config: demo-fetch ## Render the overlay files; fail if an image is not pinned (no pulls)
 	$(RUN) python deploy/otel-demo/render.py $(DEMO_DIR)
+	@# Validate first: a failure inside the process substitution below would go unnoticed.
+	$(DEMO_COMPOSE) config --quiet
 	@unpinned=$$(comm -23 <($(DEMO_COMPOSE) config --images | grep -vxF '$(FAULTLINE_IMAGE)' | sort -u) \
 		<(grep -v '^#' deploy/otel-demo/images.txt | awk 'NF {print $$1}' | sort -u)); \
 	if [[ -n "$$unpinned" ]]; then echo "images not in deploy/otel-demo/images.txt:"; \

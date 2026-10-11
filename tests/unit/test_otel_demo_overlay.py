@@ -261,7 +261,7 @@ def test_flag_watcher_is_a_supervised_hardened_service() -> None:
     assert watcher["tmpfs"] == [CONTAINER_TMP]
     assert watcher["cap_drop"] == ["ALL"]
     assert watcher["security_opt"] == ["no-new-privileges:true"]
-    assert watcher["pids_limit"] == 64
+    assert watcher["deploy"]["resources"]["limits"] == {"memory": "160M", "pids": 64}
     assert "ports" not in watcher
     assert watcher["networks"] == ["default", "faultline"]
 
