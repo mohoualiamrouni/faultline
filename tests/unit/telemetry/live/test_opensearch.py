@@ -278,7 +278,7 @@ docs_strategy = st.lists(
 )
 
 
-@settings(max_examples=150, deadline=None)
+@settings(max_examples=150)
 @given(
     docs=docs_strategy,
     start_us=st.integers(0, 5000),

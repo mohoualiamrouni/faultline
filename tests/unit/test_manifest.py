@@ -4,7 +4,7 @@ import tempfile
 from pathlib import Path
 
 import pytest
-from hypothesis import given, settings
+from hypothesis import given
 from hypothesis import strategies as st
 from typer.testing import CliRunner
 
@@ -96,12 +96,9 @@ def test_malformed_manifest_fails(text: str) -> None:
         parse_manifest(text)
 
 
-# No Hypothesis deadline on the two tests that write files. The deadline measures speed, not the
-# manifest: in 5,000 examples measured on 2026-09-25 (WSL 2, ARM64) the median was 2 ms, the 99th
-# percentile 8 ms and the maximum 30 ms, and none of the slowest examples stayed slow when replayed.
-# The rare failures were DeadlineExceeded (over 200 ms) from machine stalls, never a wrong verdict.
-# The generated domain and the number of examples are unchanged.
-@settings(deadline=None)
+# Measured on 2026-09-25 (WSL 2, ARM64), 5,000 examples: median 2 ms, 99th percentile 8 ms, maximum
+# 30 ms; the rare failures were DeadlineExceeded from machine stalls, never a wrong verdict. The
+# deadline is now off for every test (tests/conftest.py).
 @given(files=file_sets, data=st.data())
 def test_any_changed_byte_fails(files: dict[str, bytes], data: st.DataObject) -> None:
     with tempfile.TemporaryDirectory() as tmp:
@@ -120,7 +117,6 @@ def test_any_changed_byte_fails(files: dict[str, bytes], data: st.DataObject) ->
             verify_frozen(root)
 
 
-@settings(deadline=None)  # see the comment above test_any_changed_byte_fails
 @given(files=file_sets)
 def test_render_parse_roundtrip(files: dict[str, bytes]) -> None:
     with tempfile.TemporaryDirectory() as tmp:
