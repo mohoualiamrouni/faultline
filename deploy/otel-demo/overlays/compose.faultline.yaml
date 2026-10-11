@@ -66,8 +66,17 @@ services:
     # dials the demo-network address, was refused and Jaeger stored no trace (found 2026-10-10,
     # M1 slice 6 demo session). Binding all interfaces keeps 4317 inside the networks: it is
     # not published on the host.
+    # Upstream keeps 25,000 traces in memory, about 37 minutes at the demo's load (672 traces a
+    # minute, 2026-10-11): less than a snapshot's 42 minutes of traces (M1 slice 7, ADR 0006).
+    # 60,000 traces (about 90 minutes) and a memory limit raised from 1200M to match, owner's
+    # decision of 2026-10-11 for M1; the peak is measured on the acceptance run (ENVIRONMENT.md).
     environment:
       - JAEGER_HOST=0.0.0.0
+      - MEMORY_MAX_TRACES=60000
+    deploy:
+      resources:
+        limits:
+          memory: 1600M
     networks: [default, faultline]
 
   opensearch:

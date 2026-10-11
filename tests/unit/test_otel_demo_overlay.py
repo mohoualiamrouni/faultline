@@ -137,6 +137,13 @@ def test_jaeger_receiver_listens_on_every_network() -> None:
     assert re.search(r"^  jaeger:\n    ports: !override$", text, re.MULTILINE)
 
 
+def test_jaeger_holds_a_whole_snapshot_window() -> None:
+    """A default snapshot needs 42 minutes of traces; upstream keeps about 37 (M1 slice 7)."""
+    jaeger = overlay()["services"]["jaeger"]
+    assert "MEMORY_MAX_TRACES=60000" in jaeger["environment"]
+    assert jaeger["deploy"]["resources"]["limits"]["memory"] == "1600M"
+
+
 def test_overlay_resets_every_other_upstream_publication() -> None:
     services = overlay()["services"]
     reset = {name for name, service in services.items() if service.get("ports") == []}
