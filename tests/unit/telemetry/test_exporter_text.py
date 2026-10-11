@@ -9,12 +9,13 @@ on long bodies, and on generated text.
 import gzip
 import json
 from pathlib import Path
+from typing import Literal
 
 import pytest
 from hypothesis import given
 from hypothesis import strategies as st
 
-from faultline.security.redaction import redactor
+from faultline.security.redaction import REDACTION_VERSION, redactor
 from faultline.telemetry.live.jaeger import parse_spans
 from faultline.telemetry.live.opensearch import parse_page
 from faultline.telemetry.snapshot.exporter import stored_attrs, stored_text
@@ -81,9 +82,15 @@ def test_any_text(text: str) -> None:
     assert clean(stored_text(text, RULES), RULES) == clean(text, RULES)
 
 
-# Keys without unassigned code points (Cn): tag characters inside a sensitive key are the known
-# divergence of `test_a_tag_character_inside_a_sensitive_key_redacts_the_same_in_both_modes`.
-KEYS = st.text(st.characters(exclude_categories=("Cs", "Cn")), max_size=30)
+# Unassigned code points (Cn) are left out of generated keys under redaction version 3 only:
+# tag characters inside a sensitive key are its known divergence
+# (`test_a_tag_character_inside_a_sensitive_key_redacts_the_same_in_both_modes`, strict xfail).
+# Once a later version is current, the exclusion lifts by itself, so the property test checks
+# that version 4 fixed the whole class, not only the one example.
+EXCLUDED_KEY_CATEGORIES: tuple[Literal["Cs", "Cn"], ...] = (
+    ("Cs", "Cn") if REDACTION_VERSION == "3" else ("Cs",)
+)
+KEYS = st.text(st.characters(exclude_categories=EXCLUDED_KEY_CATEGORIES), max_size=30)
 
 
 @given(st.dictionaries(KEYS, st.text(max_size=80), max_size=6))
@@ -109,3 +116,12 @@ def test_a_tag_character_inside_a_sensitive_key_redacts_the_same_in_both_modes()
     replay = _attrs_json(stored_attrs(attrs, RULES), RULES)
     assert live == replay
     assert "hunter2" not in json.dumps([live, replay])
+
+
+def test_the_key_exclusion_belongs_to_version_3_only() -> None:
+    """The Cn exclusion above and the strict xfail are one decision: a later version must bring
+    unassigned code points back into the generated keys."""
+    if REDACTION_VERSION == "3":
+        assert "Cn" in EXCLUDED_KEY_CATEGORIES
+    else:
+        assert EXCLUDED_KEY_CATEGORIES == ("Cs",)
