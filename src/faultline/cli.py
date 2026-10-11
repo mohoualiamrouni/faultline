@@ -283,6 +283,9 @@ def backends_check(
     watcher_service: Annotated[
         str, typer.Option(help="Compose service that runs `changes watch`.")
     ] = "flag-watcher",
+    collector_service: Annotated[
+        str, typer.Option(help="Compose service of the demo's OpenTelemetry collector.")
+    ] = "otel-collector",
 ) -> None:
     """Fail unless every backend ingests fresh data: span metrics, traces, logs (none refused),
     flagd, and the flag watcher (`make demo-check`). Retries until `--timeout`, since a stack
@@ -296,6 +299,7 @@ def backends_check(
                     settings,
                     lambda: datetime.now(UTC),
                     lambda: health.compose_status(project, watcher_service),
+                    lambda: health.compose_started_at(project, collector_service),
                 )
             )
             failed = [check for check in checks if not check.ok]

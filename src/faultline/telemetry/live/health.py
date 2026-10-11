@@ -29,13 +29,14 @@ from pydantic import JsonValue
 
 from faultline.config.settings import Settings
 from faultline.domain.base import TimeWindow
-from faultline.domain.errors import BackendUnavailable
+from faultline.domain.errors import BackendUnavailable, TimestampError
 from faultline.security.sanitize import sanitize
 from faultline.telemetry.live.flagd import FlagdClient
 from faultline.telemetry.live.flagd_sync import FlagdSyncClient
 from faultline.telemetry.live.http import client, expect_ok, request_json
 from faultline.telemetry.live.jaeger import JaegerReader
 from faultline.telemetry.live.prometheus import Matrix, parse_matrix
+from faultline.telemetry.timeparse import from_iso8601
 
 FRESH: Final = timedelta(minutes=2)
 MAX_GAP: Final = timedelta(seconds=18)
@@ -47,9 +48,21 @@ SPAN_METRICS_QUERY: Final = (
     'traces_span_metrics_calls_total{span_kind="SPAN_KIND_SERVER"}'
     f"[{int(FRESH.total_seconds())}s]"
 )
-REFUSED_LOGS_QUERY: Final = (
-    'sum(otelcol_exporter_send_failed_log_records_total{exporter="opensearch"})'
-)
+# The collector pushes its own metrics over OTLP, so a restarted collector's last values stay
+# visible for Prometheus's 5 minute lookback (no staleness marker), under the same instance label
+# (seen on 2026-10-11: a refused count of 7 outlived `docker restart`). Only samples written after
+# the container started count.
+_UPTIME: Final = 'otelcol_process_uptime_seconds_total{job="otelcol-contrib"}'
+_REFUSED: Final = 'otelcol_exporter_send_failed_log_records_total{exporter="opensearch"}'
+
+
+def current_collector_queries(started: datetime) -> tuple[str, str]:
+    """(series the running collector has pushed since it started, log records it refused). Pure."""
+    after = f"{started.timestamp():.3f}"
+    return (
+        f"count(timestamp({_UPTIME}) > {after})",
+        f"sum({_REFUSED} and (timestamp({_REFUSED}) > {after}))",
+    )
 
 
 @dataclass(frozen=True)
@@ -112,7 +125,10 @@ def log_growth_verdict(before: int, after: int) -> Check:
     )
 
 
-def refused_logs_verdict(refused: float) -> Check:
+def refused_logs_verdict(refused: float | None) -> Check:
+    """`refused` is None while the current collector has not pushed its own metrics yet."""
+    if refused is None:
+        return Check("logs refused", False, "the collector's own metrics are not in Prometheus yet")
     return Check(
         "logs refused",
         refused == 0,
@@ -167,6 +183,34 @@ def parse_count(body: JsonValue) -> int:
 # Gathering (I/O)
 
 
+def compose_started_at(project: str, service: str) -> datetime | None:
+    """When a compose service's running container started, or None."""
+    try:
+        listed = subprocess.run(  # noqa: S603 (fixed argv; project and service are CLI options)
+            [  # noqa: S607
+                "docker", "ps", "--quiet",
+                "--filter", f"label=com.docker.compose.project={project}",
+                "--filter", f"label=com.docker.compose.service={service}",
+            ],
+            capture_output=True, text=True, timeout=DOCKER_TIMEOUT_S, check=False,
+        )  # fmt: skip
+        ids = listed.stdout.split()
+        if listed.returncode != 0 or not ids:
+            return None
+        inspected = subprocess.run(  # noqa: S603 (an id docker just printed)
+            ["docker", "inspect", "--format", "{{.State.StartedAt}}", ids[0]],  # noqa: S607
+            capture_output=True, text=True, timeout=DOCKER_TIMEOUT_S, check=False,
+        )  # fmt: skip
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    if inspected.returncode != 0:
+        return None
+    try:
+        return from_iso8601(inspected.stdout.strip())
+    except TimestampError:
+        return None
+
+
 def compose_status(project: str, service: str) -> str | None:
     """The `docker ps` status of a compose service's running container, or None."""
     try:
@@ -188,19 +232,24 @@ def compose_status(project: str, service: str) -> str | None:
     return lines[0] if lines else None
 
 
-async def _prometheus(settings: Settings, now: datetime) -> list[Check]:
+async def _prometheus(
+    settings: Settings, now: datetime, collector_started: datetime | None
+) -> list[Check]:
     async with client(str(settings.prometheus_url)) as http:
-        span = await request_json(
-            http, "prometheus", "GET", "/api/v1/query", params={"query": SPAN_METRICS_QUERY}
-        )
-        matrix, _ = parse_matrix(expect_ok(span, "prometheus"))
-        refused = await request_json(
-            http, "prometheus", "GET", "/api/v1/query", params={"query": REFUSED_LOGS_QUERY}
-        )
-        return [
-            span_metrics_verdict(matrix, now),
-            refused_logs_verdict(parse_vector_sum(expect_ok(refused, "prometheus"))),
-        ]
+
+        async def instant(query: str) -> JsonValue:
+            answer = await request_json(
+                http, "prometheus", "GET", "/api/v1/query", params={"query": query}
+            )
+            return expect_ok(answer, "prometheus")
+
+        matrix, _ = parse_matrix(await instant(SPAN_METRICS_QUERY))
+        refused: float | None = None
+        if collector_started is not None:
+            seen, refused_query = current_collector_queries(collector_started)
+            if parse_vector_sum(await instant(seen)) > 0:
+                refused = parse_vector_sum(await instant(refused_query))
+        return [span_metrics_verdict(matrix, now), refused_logs_verdict(refused)]
 
 
 async def _jaeger(settings: Settings, now: datetime) -> Check:
@@ -261,10 +310,12 @@ async def gather(
     settings: Settings,
     clock: Callable[[], datetime],
     watcher_status: Callable[[], str | None],
+    collector_started: Callable[[], datetime | None],
 ) -> list[Check]:
     now = clock()
+    started = collector_started()
     groups = await asyncio.gather(
-        _guarded("prometheus", lambda: _prometheus(settings, now)),
+        _guarded("prometheus", lambda: _prometheus(settings, now, started)),
         _guarded("traces", lambda: _jaeger(settings, now)),
         _guarded("logs indexed", lambda: _opensearch(settings)),
         _guarded("flagd", lambda: _flagd(settings)),

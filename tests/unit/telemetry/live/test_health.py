@@ -194,3 +194,21 @@ def test_a_failing_docker_is_not_reported_as_a_missing_container(
     assert not watcher_verdict(status).ok
     monkeypatch.setattr(subprocess, "run", lambda *_, **__: Completed(0, ""))
     assert health.compose_status("otel-demo", "flag-watcher") is None
+
+
+def test_only_samples_written_since_the_collector_started_count() -> None:
+    """A restarted collector keeps its instance label, and its old refused count stays visible
+    for Prometheus's lookback (a count of 7 outlived `docker restart` on 2026-10-11)."""
+    started = datetime(2026, 10, 11, 9, 38, 29, 500000, tzinfo=UTC)
+    seen, refused = health.current_collector_queries(started)
+    after = f"{started.timestamp():.3f}"
+    uptime = 'otelcol_process_uptime_seconds_total{job="otelcol-contrib"}'
+    assert seen == f"count(timestamp({uptime}) > {after})"
+    counter = 'otelcol_exporter_send_failed_log_records_total{exporter="opensearch"}'
+    assert refused == f"sum({counter} and (timestamp({counter}) > {after}))"
+
+
+def test_refused_is_unknown_until_the_collector_reports() -> None:
+    waiting = refused_logs_verdict(None)
+    assert not waiting.ok
+    assert waiting.transient  # its own metrics arrive within a push interval
