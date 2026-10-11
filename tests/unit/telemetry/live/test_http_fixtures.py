@@ -1,11 +1,13 @@
 """The HTTP fixtures recorded on the demo (M1 slice 6 demo session): no raw PII, and every
 recorded response parses.
 
-Blocking test (owner's instruction, 2026-09-27): the demo ran with `emitRawPii` on, which makes
-checkout and payment put `user.email`, `demo.payment.card_number` and `demo.payment.card_cvv` on
-their spans. The demo's collector deletes the e-mail and the CVV and keeps the card's last four
-digits; the recorder also applies redaction version 3 to free text. If either layer changes, this
-test fails before raw values are committed.
+Owner's instruction, 2026-09-27: the demo ran with `emitRawPii` on, which makes checkout and
+payment put `user.email`, `demo.payment.card_number` and `demo.payment.card_cvv` on their spans.
+The demo's collector deletes the e-mail and the CVV and keeps the card's last four digits; the
+recorder also applies redaction version 3 to free text. This test guards what is committed: if
+either layer changes, it fails before raw values enter git. It proves nothing about redaction,
+because no positive reaches the backends (owner's decision 7, 2026-10-11): that proof is
+`tests/live/test_planted_pii_demo.py`, with planted values sent through the collector.
 """
 
 import gzip

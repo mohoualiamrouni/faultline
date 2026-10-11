@@ -7,7 +7,9 @@
 #    flagd (8013 evaluation and event stream, 8015 sync service: the only API that returns flag
 #    definitions, read by `faultline changes watch`, ADR 0009) and Alertmanager (9093). Every
 #    other upstream publication, which Docker would bind on all interfaces with a random host
-#    port, is reset.
+#    port, is reset. The collector's OTLP/HTTP receiver is reachable only through the
+#    demo's own route on the proxy, `127.0.0.1:8080/otlp-http/` (any local process, Windows-side
+#    ones included, can write telemetry there; the planted-secrets test uses it).
 # 3. Joins the services Faultline queries to the shared `faultline` network.
 # 4. Replaces the collector's empty extras layer with Faultline's (span metrics every 15 s).
 # 5. Installs Faultline's index template for `otel-logs-*` before the collector starts, so no log

@@ -782,6 +782,11 @@ under evaluation. The eval runner passes case context; tests assert the exclusio
 Write `docs/THREAT_MODEL.md` in M7. Assets: the actions service, credentials, telemetry data. Adversaries:
 anyone who can make the system log text, poisoned web content in the RAG corpus, a compromised dependency.
 Entry points: tool outputs, retrieved documents, UI, webhooks, MCP.
+On the development machine, any local process can write telemetry the agents will read as evidence,
+with any `service.name`: the demo proxy routes `127.0.0.1:8080/otlp-http/` to the collector, and WSL's
+localhost forwarding makes 127.0.0.1 reachable from Windows. The planted-secrets test
+(`tests/live/test_planted_pii_demo.py`) writes there as service `faultline-planted`: never run
+`make test-demo` during a chaos campaign or a snapshot recording.
 
 Controls
 - Untrusted-data handling: telemetry and retrieved text is wrapped in data delimiters with an explicit
