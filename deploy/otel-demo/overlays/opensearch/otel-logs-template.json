@@ -1,0 +1,44 @@
+{
+  "index_patterns": ["otel-logs-*"],
+  "priority": 500,
+  "_meta": {
+    "owner": "faultline",
+    "why": "Fix the log mapping before the first record. With dynamic mapping, the first record of each daily index decided the type of every attribute, and later records whose attributes disagreed were refused (about 20 percent of the demo's logs, M1 slice 6). Attribute maps are flat_object, which accepts any keys and value types; resource keeps only service.name mapped, as the demo's dashboards and Faultline query it."
+  },
+  "template": {
+    "mappings": {
+      "dynamic": true,
+      "properties": {
+        "@timestamp": {"type": "date"},
+        "observedTimestamp": {"type": "date"},
+        "body": {"type": "text", "fields": {"keyword": {"type": "keyword", "ignore_above": 256}}},
+        "eventName": {"type": "text", "fields": {"keyword": {"type": "keyword", "ignore_above": 256}}},
+        "schemaUrl": {"type": "text", "fields": {"keyword": {"type": "keyword", "ignore_above": 256}}},
+        "traceId": {"type": "text", "fields": {"keyword": {"type": "keyword", "ignore_above": 256}}},
+        "spanId": {"type": "text", "fields": {"keyword": {"type": "keyword", "ignore_above": 256}}},
+        "severity": {
+          "properties": {
+            "text": {"type": "text", "fields": {"keyword": {"type": "keyword", "ignore_above": 256}}},
+            "number": {"type": "long"}
+          }
+        },
+        "attributes": {"type": "flat_object"},
+        "instrumentationScope": {
+          "properties": {
+            "name": {"type": "text", "fields": {"keyword": {"type": "keyword", "ignore_above": 256}}},
+            "version": {"type": "text", "fields": {"keyword": {"type": "keyword", "ignore_above": 256}}},
+            "schemaUrl": {"type": "text", "fields": {"keyword": {"type": "keyword", "ignore_above": 256}}},
+            "attributes": {"type": "flat_object"}
+          }
+        },
+        "resource": {
+          "type": "object",
+          "dynamic": false,
+          "properties": {
+            "service.name": {"type": "text", "fields": {"keyword": {"type": "keyword", "ignore_above": 256}}}
+          }
+        }
+      }
+    }
+  }
+}

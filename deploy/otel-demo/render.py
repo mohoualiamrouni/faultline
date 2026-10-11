@@ -6,6 +6,8 @@
 - otelcol-config-extras.yml: copied from overlays/, mounted over upstream's extras layer, which
   upstream ships empty for forks. Rendering fails if upstream's file gains any setting, rather
   than hiding it.
+- opensearch/: the `otel-logs-*` index template, copied from overlays/ and installed by the
+  overlay's one-shot `opensearch-template` service before the collector starts.
 - alertmanager.yml and rules/: copied from overlays/.
 
 Pure functions (`merge_prometheus_config`) are unit-tested; `main` only reads and writes files.
@@ -65,6 +67,7 @@ def main(demo_dir: Path) -> None:
     )
     check_upstream_extras_empty((demo_dir / UPSTREAM_COLLECTOR_EXTRAS).read_text(encoding="utf-8"))
     shutil.copyfile(OVERLAYS / "otelcol-config-extras.yml", out / "otelcol-config-extras.yml")
+    shutil.copytree(OVERLAYS / "opensearch", out / "opensearch")
     shutil.copyfile(OVERLAYS / "alertmanager.yml", out / "alertmanager.yml")
     for rule_file in sorted((OVERLAYS / "rules").glob("*.yml")):
         shutil.copyfile(rule_file, out / "rules" / rule_file.name)

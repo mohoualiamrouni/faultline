@@ -3,6 +3,7 @@
 import hashlib
 import importlib.util
 import io
+import json
 import os
 import re
 import stat
@@ -190,6 +191,51 @@ def test_render_refuses_upstream_extras_with_settings() -> None:
     render = load_module("render")
     with pytest.raises(render.RenderError, match="not empty"):
         render.check_upstream_extras_empty("exporters:\n  debug: {}\n")
+
+
+def log_template() -> dict[str, Any]:
+    text = (OVERLAYS / "opensearch" / "otel-logs-template.json").read_text(encoding="utf-8")
+    loaded: dict[str, Any] = json.loads(text)
+    return loaded
+
+
+def test_log_template_makes_attribute_maps_conflict_free() -> None:
+    """Attribute maps take any keys and value types; only `resource."service.name"` is mapped in
+    `resource` (slice 6 decision 2: about 20 percent of the logs were refused)."""
+    template = log_template()
+    assert template["index_patterns"] == ["otel-logs-*"]
+    properties = template["template"]["mappings"]["properties"]
+    assert properties["attributes"] == {"type": "flat_object"}
+    assert properties["instrumentationScope"]["properties"]["attributes"] == {"type": "flat_object"}
+    assert properties["resource"]["dynamic"] is False
+    assert list(properties["resource"]["properties"]) == ["service.name"]
+
+
+def test_log_template_keeps_the_fields_faultline_and_the_dashboards_query() -> None:
+    """The client filters on these (live/opensearch.py) and the demo's Grafana on the keywords."""
+    properties = log_template()["template"]["mappings"]["properties"]
+    keyword = {"keyword": {"type": "keyword", "ignore_above": 256}}
+    assert properties["@timestamp"] == {"type": "date"}
+    assert properties["severity"]["properties"]["number"] == {"type": "long"}
+    assert properties["resource"]["properties"]["service.name"]["fields"] == keyword
+    assert properties["severity"]["properties"]["text"]["fields"] == keyword
+    assert properties["eventName"]["fields"] == keyword
+
+
+def test_log_template_is_installed_before_the_collector_starts() -> None:
+    services = overlay()["services"]
+    installer = services["opensearch-template"]
+    assert installer["image"] == "${IMAGE_NAME}:${DEMO_VERSION}-opensearch"  # the demo's own image
+    assert installer["depends_on"] == {"opensearch": {"condition": "service_healthy"}}
+    assert installer["restart"] == "no"
+    assert "--fail-with-body" in installer["entrypoint"]
+    assert (
+        installer["entrypoint"][-1] == "http://opensearch:9200/_index_template/faultline-otel-logs"
+    )
+    assert installer["volumes"] == ["./faultline/opensearch:/template:ro"]
+    assert services["otel-collector"]["depends_on"] == {
+        "opensearch-template": {"condition": "service_completed_successfully"}
+    }
 
 
 def test_watchdog_rule_always_fires() -> None:
