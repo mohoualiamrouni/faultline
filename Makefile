@@ -58,8 +58,21 @@ typecheck: ## Type-check with mypy (strict on src/)
 test: ## Unit tests (no network, no paid API)
 	$(RUN) pytest tests/unit
 
+# Every `make check` keeps its full output in logs/check/<UTC time>.log (git-ignored), so an
+# intermittent failure is never lost. The log starts with the commit and the working tree state.
+CHECK_LOG_DIR := logs/check
+
 .PHONY: check
-check: fmt-check lint typecheck test ## Format check, lint, typecheck, unit tests
+check: ## Format check, lint, typecheck, unit tests; output kept in logs/check/
+	@mkdir -p $(CHECK_LOG_DIR)
+	@log="$(CHECK_LOG_DIR)/$$(date -u +%Y%m%dT%H%M%SZ)-$$$$.log"; \
+	{ echo "# make check, $$(date -u +%Y-%m-%dT%H:%M:%SZ), commit $$(git rev-parse --short HEAD 2>/dev/null || echo none)"; \
+	  git status --short 2>/dev/null | sed 's/^/# /'; } > "$$log"; \
+	echo "check log: $$log"; \
+	$(MAKE) --no-print-directory check-steps 2>&1 | tee -a "$$log"
+
+.PHONY: check-steps
+check-steps: fmt-check lint typecheck test
 
 .PHONY: test-int
 test-int: ## Integration tests (Postgres from `make up`, replay snapshots, no paid API)

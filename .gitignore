@@ -4,6 +4,7 @@
 
 # data and artifacts
 data/
+logs/
 evals/runs/
 mlruns/
 wandb/
