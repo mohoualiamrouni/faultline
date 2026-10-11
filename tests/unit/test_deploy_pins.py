@@ -49,9 +49,47 @@ def test_every_image_is_listed_with_its_digests(path: Path) -> None:
         assert image in listed, f"{image} is missing from deploy/images.txt"
 
 
+def dockerfile_bases() -> dict[str, str]:
+    """`FROM <image>:<tag>@<digest>` lines of Faultline's Dockerfile: image to digest."""
+    text = (DEPLOY / "faultline" / "Dockerfile").read_text(encoding="utf-8")
+    found = re.findall(r"^FROM (\S+)@(sha256:[0-9a-f]{64})", text, re.MULTILINE)
+    return dict(found)
+
+
 def test_every_listed_image_is_used() -> None:
     used = {image for path in COMPOSE_FILES for image in compose_images(path)}
+    used |= set(dockerfile_bases())
     assert set(pinned()) <= used, sorted(set(pinned()) - used)
+
+
+def test_every_dockerfile_base_is_pinned_to_its_listed_index_digest() -> None:
+    text = (DEPLOY / "faultline" / "Dockerfile").read_text(encoding="utf-8")
+    assert len(re.findall(r"^FROM ", text, re.MULTILINE)) == 3  # uv, build, runtime
+    lines = (DEPLOY / "images.txt").read_text(encoding="utf-8").splitlines()
+    index = {
+        line.split()[0]: line.split()[1].removeprefix("index=")
+        for line in lines
+        if line and not line.startswith("#")
+    }
+    for image, digest in dockerfile_bases().items():
+        assert index.get(image) == digest, image
+
+
+def test_the_build_context_is_an_allowlist() -> None:
+    """Only what the image needs enters the context: never .env, never data/."""
+    entries = [
+        line
+        for line in (DEPLOY.parent / ".dockerignore").read_text(encoding="utf-8").splitlines()
+        if line and not line.startswith("#")
+    ]
+    assert entries[0] == "*"
+    assert {e for e in entries if e.startswith("!")} == {
+        "!pyproject.toml",
+        "!uv.lock",
+        "!README.md",
+        "!LICENSE",
+        "!src/",
+    }
 
 
 @pytest.mark.parametrize("path", COMPOSE_FILES, ids=lambda path: path.name)

@@ -13,7 +13,11 @@
 # 5. Installs Faultline's index template for `otel-logs-*` before the collector starts, so no log
 #    record is ever indexed under a mapping decided by the first record of the day (one-shot
 #    `opensearch-template`, on the demo's own OpenSearch image: nothing to pull).
-# 6. Gives OpenSearch a longer health check start period: upstream allows about 60 s (10 s start
+# 6. Runs `faultline changes watch` as a supervised service (`flag-watcher`, image built by
+#    `make faultline-image`): it restarts with the stack, and its healthcheck fails when no flagd
+#    message has been handled for 90 s (keep-alives arrive every 20 s). The manual watcher stopped
+#    without a trace when the machine restarted on 2026-10-10.
+# 7. Gives OpenSearch a longer health check start period: upstream allows about 60 s (10 s start
 #    period plus 10 retries at 5 s), and on the ARM64 WSL VM the node took 92 s to start next to the
 #    rest of the demo (2026-09-26), so `up --wait` failed although OpenSearch came up green.
 # Relative paths resolve against the demo directory (--project-directory).
@@ -96,11 +100,50 @@ services:
     depends_on:
       opensearch:
         condition: service_healthy
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
     restart: "no"
     deploy:
       resources:
         limits:
           memory: 32M
+
+  flag-watcher:
+    image: faultline:dev
+    pull_policy: never
+    command: ["changes", "watch", "--heartbeat", "/tmp/heartbeat"]
+    environment:
+      FAULTLINE_ENV: dev
+      FLAGD_URL: http://flagd:8013
+      FLAGD_SYNC_ADDRESS: flagd:8015
+      # The application role on Faultline's Postgres (`make up`), reached on the `faultline`
+      # network. Development credentials, overridden in the shell as for deploy/compose/core.yml.
+      FAULTLINE_DATABASE_URL: postgresql://faultline_app:${FAULTLINE_APP_POSTGRES_PASSWORD:-faultline_app}@postgres:5432/faultline
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - "import os, sys, time; sys.exit(time.time() - os.path.getmtime('/tmp/heartbeat') > 90)"
+      interval: 15s
+      timeout: 5s
+      retries: 2
+      start_period: 60s
+    depends_on:
+      flagd:
+        condition: service_started
+    read_only: true
+    tmpfs: [/tmp]
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    pids_limit: 64
+    deploy:
+      resources:
+        limits:
+          memory: 160M
+    restart: unless-stopped
+    networks: [default, faultline]
 
   flagd:
     ports: !override

@@ -228,6 +228,9 @@ def test_log_template_is_installed_before_the_collector_starts() -> None:
     assert installer["image"] == "${IMAGE_NAME}:${DEMO_VERSION}-opensearch"  # the demo's own image
     assert installer["depends_on"] == {"opensearch": {"condition": "service_healthy"}}
     assert installer["restart"] == "no"
+    assert installer["read_only"] is True
+    assert installer["cap_drop"] == ["ALL"]
+    assert installer["security_opt"] == ["no-new-privileges:true"]
     assert "--fail-with-body" in installer["entrypoint"]
     assert (
         installer["entrypoint"][-1] == "http://opensearch:9200/_index_template/faultline-otel-logs"
@@ -236,6 +239,39 @@ def test_log_template_is_installed_before_the_collector_starts() -> None:
     assert services["otel-collector"]["depends_on"] == {
         "opensearch-template": {"condition": "service_completed_successfully"}
     }
+
+
+# Inside the watcher's container: a private tmpfs on a read-only root, not the host's /tmp.
+CONTAINER_TMP = "/tmp"  # noqa: S108
+HEARTBEAT = f"{CONTAINER_TMP}/heartbeat"
+
+
+def test_flag_watcher_is_a_supervised_hardened_service() -> None:
+    """Restarts with the stack; unhealthy once no flagd message was handled for 90 s."""
+    watcher = overlay()["services"]["flag-watcher"]
+    assert watcher["image"] == "faultline:dev"
+    assert watcher["pull_policy"] == "never"  # built by `make faultline-image`, never pulled
+    assert watcher["restart"] == "unless-stopped"
+    assert watcher["command"] == ["changes", "watch", "--heartbeat", HEARTBEAT]
+    assert HEARTBEAT in watcher["healthcheck"]["test"][-1]
+    assert "> 90" in watcher["healthcheck"]["test"][-1]
+    assert watcher["environment"]["FLAGD_URL"] == "http://flagd:8013"
+    assert watcher["environment"]["FLAGD_SYNC_ADDRESS"] == "flagd:8015"
+    assert watcher["read_only"] is True
+    assert watcher["tmpfs"] == [CONTAINER_TMP]
+    assert watcher["cap_drop"] == ["ALL"]
+    assert watcher["security_opt"] == ["no-new-privileges:true"]
+    assert watcher["pids_limit"] == 64
+    assert "ports" not in watcher
+    assert watcher["networks"] == ["default", "faultline"]
+
+
+def test_flag_watcher_carries_no_secret_but_the_development_default() -> None:
+    url = overlay()["services"]["flag-watcher"]["environment"]["FAULTLINE_DATABASE_URL"]
+    assert url == (
+        "postgresql://faultline_app:${FAULTLINE_APP_POSTGRES_PASSWORD:-faultline_app}"
+        "@postgres:5432/faultline"
+    )
 
 
 def test_watchdog_rule_always_fires() -> None:
@@ -486,7 +522,16 @@ def test_verify_rejects_an_archive_with_different_content(
 
 
 @pytest.mark.parametrize(
-    "target", ["demo-fetch", "demo-config", "demo-up", "demo-down", "demo-alert-test"]
+    "target",
+    [
+        "demo-fetch",
+        "demo-config",
+        "demo-up",
+        "demo-down",
+        "demo-alert-test",
+        "demo-check",
+        "faultline-image",
+    ],
 )
 def test_demo_targets_are_implemented(target: str) -> None:
     result = subprocess.run(  # noqa: S603

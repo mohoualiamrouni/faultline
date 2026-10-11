@@ -7,7 +7,7 @@ from collections.abc import AsyncGenerator, Callable
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
-from faultline.domain.errors import BackendUnavailable
+from faultline.domain.errors import BackendUnavailable, ChangeFeedUnavailable
 from faultline.telemetry.live.flag_watcher import PROPAGATION_MARGIN, FlagWatcher, describe, watch
 from faultline.telemetry.live.flagd import FlagEvent
 from faultline.telemetry.live.flagd_sync import Definitions, parse_definitions
@@ -182,3 +182,36 @@ async def test_watch_loop_retries_empty_fetches_and_records_the_toggle() -> None
     assert change.ts_earliest < change.ts_latest
     assert script.fetches == []
     assert 2.0 in script.sleeps  # the empty-fetch retry
+
+
+class FailingSink:
+    async def add(self, changes: list[ChangeEvent]) -> None:
+        raise ChangeFeedUnavailable("the change feed did not store the batch")
+
+
+async def test_heartbeat_follows_every_handled_message_keep_alives_included() -> None:
+    script = Script(
+        streams=[[READY, KEEP_ALIVE, CHANGE]],
+        fetches=[defs(productCatalogFailure=OFF), defs(productCatalogFailure=ON)],
+    )
+    beats: list[int] = []
+    sink = Sink()
+    await watch(
+        script.events(), script.fetch, sink, script.clock, watcher(), stop=script.stop,
+        sleep=script.sleep, on_handled=lambda: beats.append(len(sink.changes)),
+    )  # fmt: skip
+    assert beats == [0, 0, 1]  # the beat after the change comes once it is stored
+
+
+async def test_no_heartbeat_when_the_change_is_not_stored() -> None:
+    """A watcher that cannot write looks unhealthy to its supervisor, not alive."""
+    script = Script(
+        streams=[[READY, CHANGE]],
+        fetches=[defs(productCatalogFailure=OFF), defs(productCatalogFailure=ON)],
+    )
+    beats: list[None] = []
+    await watch(
+        script.events(), script.fetch, FailingSink(), script.clock, watcher(), stop=script.stop,
+        sleep=script.sleep, on_handled=lambda: beats.append(None),
+    )  # fmt: skip
+    assert beats == [None]  # READY only

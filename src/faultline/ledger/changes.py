@@ -8,7 +8,7 @@ inserted; the table's triggers refuse any change. Every read filters by tenant.
 
 from typing import Final
 
-from sqlalchemy import insert, or_, select
+from sqlalchemy import insert, or_, select, text
 from sqlalchemy.engine import RowMapping
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncEngine
@@ -28,6 +28,20 @@ class PostgresChangeFeed:
     def __init__(self, engine: AsyncEngine, tenant_id: str = DEFAULT_TENANT) -> None:
         self._engine = engine
         self._tenant = tenant_id
+
+    async def check_writable(self) -> None:
+        """Fail now, not at the first change, when the feed cannot be written: Postgres down, wrong
+        credentials, or a role without INSERT (security review of the decisions, finding 2). A
+        watcher that only checked flagd would look healthy and lose the change that matters."""
+        probe = text("SELECT has_table_privilege(current_user, :table, 'INSERT')")
+        try:
+            async with self._engine.connect() as connection:
+                allowed = (await connection.execute(probe, {"table": table.name})).scalar()
+        except (SQLAlchemyError, OSError) as error:  # the message can hold SQL: class only
+            _log.warning("change_feed_unreachable", error=type(error).__name__)
+            raise ChangeFeedUnavailable("the change feed's database cannot be reached") from error
+        if allowed is not True:
+            raise ChangeFeedUnavailable("the database role may not insert into the change feed")
 
     async def add(self, changes: list[ChangeEvent]) -> None:
         """Insert the changes in one transaction: all of them or none."""

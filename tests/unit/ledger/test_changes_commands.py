@@ -4,6 +4,7 @@ import json
 import logging
 from collections.abc import Iterator
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
 from typing import Any
 
 import pytest
@@ -163,7 +164,7 @@ def test_select_changes_is_the_overlap_in_canonical_order(
 def test_cli_watch_runs_the_watcher_until_interrupted(monkeypatch: pytest.MonkeyPatch) -> None:
     started: list[Settings] = []
 
-    async def interrupted(settings: Settings) -> None:
+    async def interrupted(settings: Settings, heartbeat: Path | None) -> None:
         started.append(settings)
         raise KeyboardInterrupt
 
@@ -198,7 +199,7 @@ def test_cli_logs_are_utc_json_on_stderr(monkeypatch: pytest.MonkeyPatch) -> Non
     """The demo session found `changes watch` logging local time through structlog's console
     renderer: the CLI now configures JSON logging, UTC, on stderr."""
 
-    async def logs_then_stops(settings: Settings) -> None:
+    async def logs_then_stops(settings: Settings, heartbeat: Path | None) -> None:
         get_logger("faultline.test").info("flag_changes_recorded", count=1)
         raise KeyboardInterrupt
 

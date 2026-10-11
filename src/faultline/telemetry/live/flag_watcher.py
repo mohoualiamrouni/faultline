@@ -216,8 +216,13 @@ async def watch(
     *,
     stop: asyncio.Event | None = None,
     sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
+    on_handled: Callable[[], None] | None = None,
 ) -> None:
-    """Follow the stream until `stop` is set, reconnecting after each failure."""
+    """Follow the stream until `stop` is set, reconnecting after each failure.
+
+    `on_handled` is called after each message is fully handled, keep-alives included, and any
+    change it carried is stored: a supervisor reads it as "connected and recording" (the
+    container's heartbeat, `faultline changes watch --heartbeat`)."""
     watcher = watcher or FlagWatcher()
     stop = stop or asyncio.Event()
     backoff = BACKOFF_START
@@ -240,6 +245,8 @@ async def watch(
                             _log.info("flag_changes_recorded", count=len(changes))
                         watcher.accept(definitions, fetched_at)
                     backoff = BACKOFF_START
+                    if on_handled is not None:
+                        on_handled()
         except (BackendUnavailable, TimeoutError) as error:
             _log.warning("flag_stream_disconnected", reason=type(error).__name__)
         watcher.disconnected()

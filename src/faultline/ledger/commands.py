@@ -107,18 +107,22 @@ async def list_changes(
         await engine.dispose()
 
 
-async def watch_changes(settings: Settings) -> None:
+async def watch_changes(settings: Settings, heartbeat: Path | None = None) -> None:
     """Run the flag watcher until cancelled: flagd's event stream (evaluation port), definitions
-    from the sync service, changes into the Postgres change feed."""
+    from the sync service, changes into the Postgres change feed. With `heartbeat`, the file's
+    modification time is set after each handled message (about every 20 s, flagd's keep-alive)."""
     engine = db.create_engine(settings)
     http = live_http.client(str(settings.flagd_url))
     sync = FlagdSyncClient(settings.flagd_sync_address)
+    feed = PostgresChangeFeed(engine)
     try:
+        await feed.check_writable()  # exits non-zero, so the supervisor restarts and reports it
         await flag_watcher.watch(
             FlagdClient(http).events,
             sync.fetch_all,
-            PostgresChangeFeed(engine),
+            feed,
             lambda: datetime.now(UTC),
+            on_handled=None if heartbeat is None else heartbeat.touch,
         )
     finally:
         await sync.close()

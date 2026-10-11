@@ -4,16 +4,20 @@ and `faultline changes add` / `list` against a real database."""
 import asyncio
 import json
 from datetime import UTC, datetime, timedelta
+from typing import Any
 
 import pytest
-from sqlalchemy import inspect, text
+from pydantic import SecretStr
+from sqlalchemy import event, inspect, text
 from sqlalchemy.exc import DBAPIError, IntegrityError
 from sqlalchemy.ext.asyncio import AsyncEngine
 from typer.testing import CliRunner
 
 from faultline.cli import app
+from faultline.config.settings import Settings
 from faultline.domain.base import TimeWindow
 from faultline.domain.errors import ChangeFeedUnavailable, ToolError
+from faultline.ledger import db
 from faultline.ledger.changes import MAX_CHANGES, PostgresChangeFeed
 from faultline.ledger.schema import change_events as table
 from faultline.telemetry.types import ChangeEvent, select_changes
@@ -146,3 +150,57 @@ async def test_cli_add_then_list(
     [row] = [json.loads(line) for line in listed.output.splitlines()]
     assert row["ts_earliest"] == row["ts_latest"] == "2026-09-28T11:00:00Z"
     assert row["kind"] == "deploy"
+
+
+def _engine_as(database_url: str, role: str) -> AsyncEngine:
+    """An engine whose connections act as `role` (the test admin may SET ROLE to any role)."""
+    as_role = db.create_engine(
+        Settings(_env_file=None, database_url=SecretStr(database_url),
+                 migration_database_url=SecretStr(database_url)),
+    )  # fmt: skip
+
+    @event.listens_for(as_role.sync_engine, "connect")
+    def _set_role(connection: Any, _: Any) -> None:
+        with connection.cursor() as cursor:
+            cursor.execute(f'SET ROLE "{role}"')
+
+    return as_role
+
+
+async def test_the_application_role_passes_the_write_check(
+    engine: AsyncEngine, database_url: str
+) -> None:
+    as_app = _engine_as(database_url, "faultline_app")
+    try:
+        await PostgresChangeFeed(as_app).check_writable()
+    finally:
+        await as_app.dispose()
+
+
+async def test_a_role_without_insert_fails_the_write_check_at_once(
+    engine: AsyncEngine, database_url: str
+) -> None:
+    """Security review of the owner's decisions, finding 2: the watcher must not look healthy
+    while it cannot store the change that matters."""
+    async with engine.begin() as connection:
+        await connection.execute(text(
+            "DO $$ BEGIN CREATE ROLE faultline_no_insert NOLOGIN;"
+            " EXCEPTION WHEN duplicate_object THEN NULL; END $$"))  # fmt: skip
+    reader = _engine_as(database_url, "faultline_no_insert")
+    try:
+        with pytest.raises(ChangeFeedUnavailable, match="may not insert"):
+            await PostgresChangeFeed(reader).check_writable()
+    finally:
+        await reader.dispose()
+        async with engine.begin() as connection:  # roles are cluster-wide: leave none behind
+            await connection.execute(text("DROP ROLE IF EXISTS faultline_no_insert"))
+
+
+async def test_an_unreachable_database_fails_the_write_check() -> None:
+    url = "postgresql://faultline_app:x@127.0.0.1:1/faultline"
+    dead = db.create_engine(Settings(_env_file=None, database_url=SecretStr(url)))
+    try:
+        with pytest.raises(ChangeFeedUnavailable, match="cannot be reached"):
+            await PostgresChangeFeed(dead).check_writable()
+    finally:
+        await dead.dispose()

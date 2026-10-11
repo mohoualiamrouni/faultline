@@ -18,6 +18,9 @@ DEMO_MIN_FREE_GB ?= 20
 # DEMO_LITE=1 drops compose.full.yaml (Kafka, accounting, fraud-detection) to save about 1 GB of RAM.
 DEMO_FILES := -f $(DEMO_DIR)/compose.yaml $(if $(DEMO_LITE),,-f $(DEMO_DIR)/compose.full.yaml) \
 	-f $(DEMO_DIR)/compose.observability.yaml -f deploy/otel-demo/overlays/compose.faultline.yaml
+# Built here by `make faultline-image`, not pulled: its bases are pinned by digest in the Dockerfile
+# and in deploy/images.txt, its Python packages by uv.lock.
+FAULTLINE_IMAGE := faultline:dev
 DEMO_COMPOSE := docker compose -p otel-demo --project-directory $(DEMO_DIR) \
 	--env-file $(DEMO_DIR)/.env --env-file $(DEMO_DIR)/.env.override \
 	--env-file deploy/otel-demo/demo.env $(DEMO_FILES)
@@ -134,7 +137,7 @@ demo-fetch: ## Download the pinned OpenTelemetry Demo release and verify its che
 .PHONY: demo-config
 demo-config: demo-fetch ## Render the overlay files; fail if an image is not pinned (no pulls)
 	$(RUN) python deploy/otel-demo/render.py $(DEMO_DIR)
-	@unpinned=$$(comm -23 <($(DEMO_COMPOSE) config --images | sort -u) \
+	@unpinned=$$(comm -23 <($(DEMO_COMPOSE) config --images | grep -vxF '$(FAULTLINE_IMAGE)' | sort -u) \
 		<(grep -v '^#' deploy/otel-demo/images.txt | awk 'NF {print $$1}' | sort -u)); \
 	if [[ -n "$$unpinned" ]]; then echo "images not in deploy/otel-demo/images.txt:"; \
 		echo "$$unpinned"; exit 1; fi; echo "every demo image is pinned"
@@ -144,8 +147,21 @@ demo-up: ## Start the OpenTelemetry Demo with the Faultline overlay and wait unt
 	deploy/disk_guard.sh $(DEMO_MIN_FREE_GB)
 	@docker network inspect faultline >/dev/null 2>&1 || docker network create faultline
 	$(MAKE) demo-config
+	$(MAKE) faultline-image
 	$(DEMO_COMPOSE) up -d --wait --wait-timeout 900
 	$(DEMO_COMPOSE) ps --format 'table {{.Service}}\t{{.Status}}\t{{.Ports}}'
+	$(MAKE) demo-check
+
+.PHONY: demo-check
+demo-check: ## Fail unless the demo's backends ingest fresh data, flagd answers and the flag watcher is healthy
+	$(RUN) faultline backends check
+
+.PHONY: faultline-image
+faultline-image: ## Build Faultline's runtime image (faultline:dev), used by the demo's flag watcher
+	@untracked=$$(git status --porcelain --untracked-files=all -- src | grep '^??' || true); \
+	if [[ -n "$$untracked" ]]; then echo "untracked files under src/ would enter the image:"; \
+		echo "$$untracked"; exit 1; fi
+	docker build --quiet -f deploy/faultline/Dockerfile -t $(FAULTLINE_IMAGE) .
 
 .PHONY: demo-down
 demo-down: ## Stop the OpenTelemetry Demo (volumes are kept)

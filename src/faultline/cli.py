@@ -3,6 +3,7 @@
 import asyncio
 import json
 import sys
+import time
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Annotated, Any
@@ -18,6 +19,7 @@ from faultline.domain.errors import ConfigError, FaultlineError, FrozenManifestM
 from faultline.evals.manifest import FROZEN_DIR, verify_frozen
 from faultline.ledger import commands
 from faultline.observability.logging import configure_logging
+from faultline.telemetry.live import health
 
 app = typer.Typer(
     name="faultline",
@@ -35,6 +37,8 @@ changes_app = typer.Typer(help="Record and list changes in the change feed.", no
 app.add_typer(changes_app, name="changes")
 db_app = typer.Typer(help="Manage the evidence ledger database.", no_args_is_help=True)
 app.add_typer(db_app, name="db")
+backends_app = typer.Typer(help="Check the live telemetry backends.", no_args_is_help=True)
+app.add_typer(backends_app, name="backends")
 
 
 @app.callback()
@@ -98,6 +102,7 @@ _CALL_ERRORS = (
     ValidationError, FaultlineError, ValueError, RecursionError, OSError, SQLAlchemyError,
 )  # fmt: skip
 MAX_PARAMS_BYTES = 64 * 1024
+RETRY_SECONDS = 10.0  # between rounds of `backends check`
 
 
 def _fail(prefix: str, error: Exception) -> typer.Exit:
@@ -247,7 +252,12 @@ def changes_list(
 
 
 @changes_app.command("watch")
-def changes_watch() -> None:
+def changes_watch(
+    heartbeat: Annotated[
+        Path | None,
+        typer.Option(help="File touched after each handled stream message, for a healthcheck."),
+    ] = None,
+) -> None:
     """Record flag changes as they happen: follow flagd's event stream (FLAGD_URL), read the flag
     definitions from its sync service (FLAGD_SYNC_ADDRESS) and write each change with its time
     interval. Runs until interrupted (Ctrl-C)."""
@@ -257,11 +267,47 @@ def changes_watch() -> None:
         " Ctrl-C to stop"
     )
     try:
-        asyncio.run(commands.watch_changes(settings))
+        asyncio.run(commands.watch_changes(settings, heartbeat))
     except KeyboardInterrupt:
         typer.echo("changes watch: stopped")
     except _CALL_ERRORS as error:
         raise _fail("changes watch", error) from error
+
+
+@backends_app.command("check")
+def backends_check(
+    timeout: Annotated[
+        float, typer.Option(help="Seconds to keep retrying until every check passes.")
+    ] = 180.0,
+    project: Annotated[str, typer.Option(help="Compose project of the demo.")] = "otel-demo",
+    watcher_service: Annotated[
+        str, typer.Option(help="Compose service that runs `changes watch`.")
+    ] = "flag-watcher",
+) -> None:
+    """Fail unless every backend ingests fresh data: span metrics, traces, logs (none refused),
+    flagd, and the flag watcher (`make demo-check`). Retries until `--timeout`, since a stack
+    that just started has no data yet."""
+    deadline = time.monotonic() + timeout
+    try:
+        settings = Settings()
+        while True:
+            checks = asyncio.run(
+                health.gather(
+                    settings,
+                    lambda: datetime.now(UTC),
+                    lambda: health.compose_status(project, watcher_service),
+                )
+            )
+            failed = [check for check in checks if not check.ok]
+            if not failed or time.monotonic() > deadline or not all(c.transient for c in failed):
+                break
+            time.sleep(RETRY_SECONDS)
+    except _CALL_ERRORS as error:
+        raise _fail("backends check", error) from error
+    for check in checks:
+        typer.echo(health.line(check))
+    if not all(check.ok for check in checks):
+        raise typer.Exit(code=1)
 
 
 @db_app.command("upgrade")
