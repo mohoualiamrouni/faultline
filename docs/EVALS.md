@@ -126,9 +126,14 @@ check).
 ## 4. Statistical protocol
 
 - Repetitions: k = 3 runs per case for dev and test suites, k = 1 for smoke.
-- Confidence intervals: cluster bootstrap at three levels (resample scenarios, then cases within a
-  scenario, then runs within a case), 10,000 resamples, 95% percentile intervals. Cases of one scenario
-  (same family, target and parameters, other seeds or intensities) are not independent.
+- Hierarchy: family, then scenario, then case, then run. Cases of one scenario (same family, target and
+  parameters, other seeds or intensities) are not independent.
+- Confidence intervals: stratified cluster bootstrap. The retained families are fixed strata, chosen and
+  not sampled: within each family, resample its scenarios, then cases within a scenario, then runs within
+  a case; 10,000 resamples, 95% percentile intervals. An interval therefore holds for scenarios drawn
+  from the retained families, not for faults in general, and reports say so. `test_ood_family` has too
+  few families for an interval to speak for unseen ones: it is reported per family, descriptively, with
+  no pooled claim and no p-value.
 - Power and sample size: exact McNemar power (`faultline.evals.stats.mcnemar_power`) at the effective
   number of cases, deflated by the design effect `1 + (m - 1) x ICC` for `m` cases per scenario
   (`clustered_mcnemar_power`, `scenarios_for_power`). Every sample-size target states both a number of
