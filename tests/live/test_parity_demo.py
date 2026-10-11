@@ -1,5 +1,6 @@
 """M1 acceptance criterion 1 on the running demo: every v1 tool gives the same digest and
-`full_result_sha256` live and on the replay of the snapshot recorded from it.
+`full_result_sha256` live and on the replay of the snapshot recorded from it, and the injected
+fault is visible in a digest (`test_the_injected_fault_is_visible`).
 
 Run right after `faultline snapshot record` (M1 plan, "Acceptance criteria"), with the demo still
 up: `FAULTLINE_PARITY_SNAPSHOT=<id> make test-demo` (default id `m1-parity-001`). Jaeger's memory
@@ -11,6 +12,7 @@ the incident window at the demo's load: the calls get a 300 s timeout here, and 
 prints each side's time.
 """
 
+import json
 import os
 from collections.abc import AsyncIterator
 
@@ -26,7 +28,10 @@ from faultline.ledger import db
 from faultline.telemetry.live.backend import LiveBackend, open_live_backend
 from faultline.telemetry.replay.backend import ReplayBackend
 from faultline.tools import parity
-from faultline.tools.catalog import TELEMETRY_TOOLS
+from faultline.tools.catalog import TELEMETRY_TOOLS, default_registry
+from faultline.tools.evidence import InMemoryEvidenceSink
+from faultline.tools.registry import ToolContext
+from faultline.tools.signal import error_ratio_signals, fault_visible
 
 pytestmark = [pytest.mark.live, pytest.mark.demo]
 
@@ -118,3 +123,35 @@ async def test_every_v1_tool_identical_live_and_replay(
     print(f"\nparity of {SNAPSHOT}:\n{report}")
     assert all(result.left.outcome == "ok" for result in results), report
     assert all(result.identical for result in results), report
+
+
+SIGNAL_SERVICES = ("payment", "checkout")
+
+
+async def test_the_injected_fault_is_visible(replay: ReplayBackend) -> None:
+    """Parity proves nothing if the fault does not show: `paymentFailure` at 50% must pass the
+    rule fixed before the run (`faultline.tools.signal`) on the recorded snapshot. The digests
+    are identical live (the parity test above), so the replay side is enough."""
+    windows = replay.snapshot.case.windows
+    results = {}
+    for service in SIGNAL_SERVICES:
+        sink = InMemoryEvidenceSink()
+        context = ToolContext(
+            investigation_id=f"signal-{service}", agent="cli", backend=replay, sink=sink,
+            bounds=windows.history, topology_window=windows.control,
+            clock=lambda: replay.snapshot.meta.recorded_at,
+        )  # fmt: skip
+        result = await default_registry().call(
+            context,
+            CALLS.validate_python(
+                {"tool": "metrics.compare", "service": service, "metric": "error_ratio",
+                 "window": _window(windows.incident), "baseline": _window(windows.control)}
+            ),
+        )  # fmt: skip
+        print(f"\n{result.digest}")
+        row = next(row for row in sink.rows if row.id == result.evidence_id)
+        results[service] = json.loads(await sink.full_result(row.full_result_ref))
+    signals = error_ratio_signals(results)
+    print("\n".join(f"{s.service}: delta {s.delta} z {s.robust_z} visible {s.visible}"
+                    for s in signals))  # fmt: skip
+    assert fault_visible(signals), signals
