@@ -10,6 +10,7 @@ import gzip
 import json
 from pathlib import Path
 
+import pytest
 from hypothesis import given
 from hypothesis import strategies as st
 
@@ -80,7 +81,12 @@ def test_any_text(text: str) -> None:
     assert clean(stored_text(text, RULES), RULES) == clean(text, RULES)
 
 
-@given(st.dictionaries(st.text(max_size=30), st.text(max_size=80), max_size=6))
+# Keys without unassigned code points (Cn): tag characters inside a sensitive key are the known
+# divergence of `test_a_tag_character_inside_a_sensitive_key_redacts_the_same_in_both_modes`.
+KEYS = st.text(st.characters(exclude_categories=("Cs", "Cn")), max_size=30)
+
+
+@given(st.dictionaries(KEYS, st.text(max_size=80), max_size=6))
 def test_any_attributes(attrs: dict[str, str]) -> None:
     assert _attrs_json(stored_attrs(attrs, RULES), RULES) == _attrs_json(attrs, RULES)
 
@@ -89,3 +95,17 @@ def test_colliding_keys_keep_the_same_value_in_both_modes() -> None:
     """Security review of slice 7, finding 4: "a\u200b" and "a" clean to the same key."""
     attrs = {"a\u200b": "one", "a": "two"}
     assert _attrs_json(stored_attrs(attrs, RULES), RULES) == _attrs_json(attrs, RULES)
+
+
+@pytest.mark.xfail(
+    strict=True,
+    reason="security review of slice 7, finding 3: `normalize_key` keeps unassigned tag code"
+    " points that `sanitize` removes, so the sensitive-key rule sees another key live than on"
+    " replay; redaction version 4 normalizes the key first, the same way in both modes",
+)
+def test_a_tag_character_inside_a_sensitive_key_redacts_the_same_in_both_modes() -> None:
+    attrs = {"pass\U000e0002word": "hunter2"}
+    live = _attrs_json(attrs, RULES)
+    replay = _attrs_json(stored_attrs(attrs, RULES), RULES)
+    assert live == replay
+    assert "hunter2" not in json.dumps([live, replay])
