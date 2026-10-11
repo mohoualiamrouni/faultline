@@ -113,7 +113,11 @@ def write_snapshot(
     recorded_at: datetime,
     redaction_version: str,
     ok_trace_sample_pct: int,
+    max_bytes: int | None = None,
 ) -> SnapshotMeta:
+    """Write a new snapshot. Spans are whole traces: a span may start outside the event window
+    when another span of its trace starts inside it (M1 slice 7, ADR 0006). With `max_bytes`, a
+    snapshot whose files would exceed it in total is refused before anything is written."""
     case = contents.case
     redactor(redaction_version)  # UnknownRedactionVersion: a snapshot names a released version
     directory = snapshot_dir(cases_dir, case.case_id)
@@ -131,30 +135,41 @@ def write_snapshot(
     if any((point.ts - EPOCH).total_seconds() % step for entry in series for point in entry.points):
         raise SnapshotError("series points must lie on the catalog grid")
     events = case.windows.event_window
-    _check_inside("span", [span.start_ts for span in spans], events)
+    _check_traces_inside(spans, events)
     _check_inside("log", [record.ts for record in logs], events)
     _check_inside("alert", [alert.starts_at for alert in contents.alerts], events)
-    _check_inside("change", [change.ts_latest for change in contents.changes], case.windows.history)
+    history = case.windows.history
+    outside = [
+        c for c in contents.changes if c.ts_earliest >= history.end or c.ts_latest < history.start
+    ]
+    if outside:
+        raise SnapshotError(f"{len(outside)} change(s) do not overlap the history window")
 
+    files = {
+        CASE_FILE: _yaml(case.model_dump(mode="json")),
+        METRICS_FILE: parquet.metrics_bytes(series),
+        TRACES_FILE: parquet.traces_bytes(spans),
+        LOGS_FILE: parquet.logs_bytes(logs),
+        ALERTS_FILE: _models(
+            sorted(contents.alerts, key=lambda alert: (alert.starts_at, alert.fingerprint))
+        ),
+        CHANGES_FILE: _models(
+            sorted(contents.changes, key=lambda change: (change.ts_latest, change.id))
+        ),
+        STATUS_FILE: _models(sorted(contents.status, key=lambda s: s.provider)),
+        TOPOLOGY_FILE: _models(
+            sorted(contents.topology, key=lambda edge: (edge.caller, edge.callee))
+        ),
+    }
+    total = sum(len(data) for data in files.values())
+    if max_bytes is not None and total > max_bytes:
+        raise SnapshotError(
+            f"snapshot {case.case_id} would hold {total} bytes, more than the cap of {max_bytes}"
+        )
     cases_dir.mkdir(parents=True, exist_ok=True)
     directory.mkdir(mode=0o700)
-    _write_new(directory / CASE_FILE, _yaml(case.model_dump(mode="json")))
-    _write_new(directory / METRICS_FILE, parquet.metrics_bytes(series))
-    _write_new(directory / TRACES_FILE, parquet.traces_bytes(spans))
-    _write_new(directory / LOGS_FILE, parquet.logs_bytes(logs))
-    _write_new(
-        directory / ALERTS_FILE,
-        _models(sorted(contents.alerts, key=lambda alert: (alert.starts_at, alert.fingerprint))),
-    )
-    _write_new(
-        directory / CHANGES_FILE,
-        _models(sorted(contents.changes, key=lambda change: (change.ts_latest, change.id))),
-    )
-    _write_new(directory / STATUS_FILE, _models(sorted(contents.status, key=lambda s: s.provider)))
-    _write_new(
-        directory / TOPOLOGY_FILE,
-        _models(sorted(contents.topology, key=lambda edge: (edge.caller, edge.callee))),
-    )
+    for name, data in files.items():
+        _write_new(directory / name, data)
     meta = SnapshotMeta(
         format_version=FORMAT_VERSION,
         snapshot_id=case.case_id,
@@ -261,6 +276,13 @@ def _read_file(directory: int, name: str, cap: int, snapshot_id: str) -> bytes:
         return b"".join(chunks)
     finally:
         os.close(descriptor)
+
+
+def _check_traces_inside(spans: Sequence[SpanRecord], window: TimeWindow) -> None:
+    inside = {span.trace_id for span in spans if window.start <= span.start_ts <= window.end}
+    outside = {span.trace_id for span in spans} - inside
+    if outside:
+        raise SnapshotError(f"{len(outside)} trace(s) with no span inside the event window")
 
 
 def _check_inside(what: str, times: list[datetime], window: TimeWindow) -> None:

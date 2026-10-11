@@ -262,7 +262,13 @@ class ReplayBackend:
         _require_inside(window, self._snapshot.case.windows.history, "history")
         return select_changes(self._snapshot.changes, window, service)
 
-    async def topology(self) -> list[TopologyEdge]:
+    async def topology(self, window: TimeWindow) -> list[TopologyEdge]:
+        control = self._snapshot.case.windows.control
+        if window != control:
+            raise WindowOutsideSnapshot(
+                "the snapshot records the service graph of its control window only"
+                f" ({control.start.isoformat()} to {control.end.isoformat()})"
+            )
         return list(self._snapshot.topology)
 
     async def upstream_status(self, provider: str, status_url: str) -> UpstreamStatus:

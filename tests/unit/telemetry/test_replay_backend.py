@@ -122,7 +122,7 @@ async def test_changes_overlap_and_service(backend: ReplayBackend) -> None:
 
 
 async def test_topology_and_status(backend: ReplayBackend) -> None:
-    edges = await backend.topology()
+    edges = await backend.topology(fixture.WINDOWS.control)
     assert [(e.caller, e.callee) for e in edges] == sorted((c, d) for c, d, _ in fixture.EDGES)
     status = await backend.upstream_status(
         "stripe", "https://status.example.com/api/v2/summary.json"
@@ -148,3 +148,9 @@ def test_a_tampered_snapshot_is_refused(tmp_path: Path) -> None:
 async def test_only_the_fixed_statements_run(backend: ReplayBackend) -> None:
     with pytest.raises(ValueError, match="fixed statements"):
         await backend._query("SELECT * FROM read_csv('/etc/hostname')", {})
+
+
+async def test_topology_of_another_window_is_refused(backend: ReplayBackend) -> None:
+    """A snapshot records the service graph of its control window only (M1 slice 7)."""
+    with pytest.raises(WindowOutsideSnapshot, match="control window only"):
+        await backend.topology(fixture.WINDOWS.incident)

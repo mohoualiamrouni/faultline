@@ -24,9 +24,14 @@ from faultline.ledger.repository import PostgresEvidenceSink
 from faultline.ledger.store import FileContentStore
 from faultline.telemetry.live import flag_watcher
 from faultline.telemetry.live import http as live_http
+from faultline.telemetry.live.alertmanager import AlertmanagerReader
+from faultline.telemetry.live.backend import open_live_backend
 from faultline.telemetry.live.flagd import FlagdClient
 from faultline.telemetry.live.flagd_sync import FlagdSyncClient
 from faultline.telemetry.replay.backend import ReplayBackend
+from faultline.telemetry.snapshot import exporter, parquet
+from faultline.telemetry.snapshot.format import SnapshotCase, SnapshotMeta
+from faultline.telemetry.snapshot.store import PARQUET_FILES, load_snapshot
 from faultline.telemetry.timeparse import from_iso8601
 from faultline.telemetry.types import ChangeEvent
 from faultline.tools.catalog import default_registry
@@ -233,3 +238,88 @@ def tool_names() -> list[str]:
 
 def cases_dir_exists(settings: Settings) -> bool:
     return Path(settings.cases_dir).is_dir()
+
+
+# In a checkout of the repository; an installed package without it needs --demo-version.
+DEMO_ENV = Path(__file__).resolve().parents[3] / "deploy" / "otel-demo" / "demo.env"
+
+
+def demo_version(path: Path = DEMO_ENV) -> str:
+    """The pinned demo release (`DEMO_VERSION` in the overlay's env file)."""
+    try:
+        lines = path.read_text().splitlines()
+    except OSError as error:
+        raise ConfigError(f"cannot read {path}; pass --demo-version") from error
+    for line in lines:
+        key, _, value = line.partition("=")
+        if key.strip() == "DEMO_VERSION" and value.strip():
+            return value.strip()
+    raise ConfigError(f"{path} sets no DEMO_VERSION; pass --demo-version")
+
+
+def parse_scenario(items: list[str]) -> dict[str, str]:
+    """`key=value` pairs. Pure."""
+    scenario: dict[str, str] = {}
+    for item in items:
+        key, sep, value = item.partition("=")
+        if not sep or not key.strip():
+            raise ConfigError("--scenario takes key=value")
+        scenario[key.strip()] = value.strip()
+    return scenario
+
+
+def snapshot_case(
+    case_id: str, t0: str, incident_end: str, version: str, scenario: dict[str, str]
+) -> SnapshotCase:
+    """The case `snapshot record` writes, with the default windows. Naive times are refused."""
+    return exporter.default_case(
+        case_id, from_iso8601(t0), from_iso8601(incident_end), version, scenario
+    )
+
+
+async def record_snapshot(
+    settings: Settings, case: SnapshotCase, options: exporter.ExportOptions
+) -> SnapshotMeta:
+    engine = db.create_engine(settings)
+    live = open_live_backend(settings, engine)
+    alerts_http = live_http.client(str(settings.alertmanager_url))
+    try:
+        return await exporter.record_snapshot(
+            live,
+            AlertmanagerReader(alerts_http),
+            case,
+            settings.cases_dir,
+            now=datetime.now(UTC),
+            options=options,
+        )
+    finally:
+        await alerts_http.aclose()
+        await live.aclose()
+        await engine.dispose()
+
+
+@dataclass(frozen=True)
+class SnapshotSummary:
+    meta: SnapshotMeta
+    case: SnapshotCase
+    rows: dict[str, int]
+    bytes: dict[str, int]
+
+
+def verify_snapshot(settings: Settings, snapshot_id: str) -> SnapshotSummary:
+    """Load a snapshot as replay does (manifest, hashes, catalog, schemas) and count its rows."""
+    loaded = load_snapshot(settings.cases_dir, snapshot_id)
+    ReplayBackend(loaded).close()  # the catalog check, the schemas and the DuckDB load
+    kinds = dict(zip(PARQUET_FILES, ("metrics", "traces", "logs"), strict=True))
+    rows = {
+        name: int(parquet.read_checked(data, kinds[name], name).num_rows)
+        for name, data in loaded.parquet.items()
+    }
+    rows |= {
+        "alerts.json": len(loaded.alerts),
+        "changes.json": len(loaded.changes),
+        "status.json": len(loaded.status),
+        "topology.json": len(loaded.topology),
+    }
+    sizes = {name: len(data) for name, data in loaded.parquet.items()}
+    return SnapshotSummary(meta=loaded.meta, case=loaded.case, rows=rows, bytes=sizes)

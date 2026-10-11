@@ -78,7 +78,7 @@ class Graph(_FromControlWindow):
         backend: TelemetryBackend,
         rules: Redactor,
     ) -> JsonObject:
-        edges = cleaned(await backend.topology(), rules)
+        edges = cleaned(await backend.topology(window), rules)
         return {
             "nodes": _nodes(edges),
             "edges": [edge.model_dump(mode="json") for edge in edges],
@@ -106,7 +106,7 @@ class Neighbors(_FromControlWindow):
         backend: TelemetryBackend,
         rules: Redactor,
     ) -> JsonObject:
-        edges = cleaned(await backend.topology(), rules)
+        edges = cleaned(await backend.topology(window), rules)
         return {
             "service": call.service,
             "known": call.service in _nodes(edges),
@@ -131,7 +131,7 @@ class BlastRadius(_FromControlWindow):
         backend: TelemetryBackend,
         rules: Redactor,
     ) -> JsonObject:
-        edges = cleaned(await backend.topology(), rules)
+        edges = cleaned(await backend.topology(window), rules)
         return {
             "service": call.service,
             "known": call.service in _nodes(edges),

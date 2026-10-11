@@ -86,7 +86,7 @@ class FakeBackend:
         found = self.series.get(metric, [])
         return [entry for entry in found if service is None or entry.service == service]
 
-    async def topology(self) -> list[TopologyEdge]:
+    async def topology(self, window: TimeWindow) -> list[TopologyEdge]:
         return self.edges
 
     async def list_changes(self, window: TimeWindow, *, service: str | None = None):

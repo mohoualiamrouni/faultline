@@ -71,6 +71,10 @@ class Settings(BaseSettings):
     flagd_url: AnyHttpUrl = Field(
         default=AnyHttpUrl("http://localhost:8013"), validation_alias="FLAGD_URL"
     )
+    # Read by `faultline snapshot record` for `alerts.json` (API v2, Alertmanager v0.34.1).
+    alertmanager_url: AnyHttpUrl = Field(
+        default=AnyHttpUrl("http://localhost:9093"), validation_alias="ALERTMANAGER_URL"
+    )
     # flagd's sync service (native gRPC, plaintext), the only API that returns flag definitions.
     flagd_sync_address: str = Field(
         default="localhost:8015",

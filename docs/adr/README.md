@@ -9,4 +9,5 @@ New ADRs start from `0000-template.md`. Never edit an accepted ADR to reverse it
 | 0003 | [Typed tools over raw query languages](0003-typed-tools-over-raw-queries.md) | Accepted | 2026-09-24 |
 | 0004 | [Prompt-injection design patterns per stage](0004-prompt-injection-patterns-per-stage.md) | Accepted | 2026-09-25 |
 | 0005 | [Evaluation code lives in the package, datasets stay outside](0005-evaluation-code-in-the-package.md) | Accepted | 2026-09-24 |
+| 0006 | [Parity between live and replay: derived series, deterministic trace selection, complete reads](0006-parity-between-live-and-replay.md) | Proposed | 2026-10-11 |
 | 0009 | [Read flag definitions from flagd's gRPC sync service](0009-flag-definitions-from-flagd-sync-service.md) | Accepted | 2026-10-10 |

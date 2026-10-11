@@ -4,6 +4,7 @@ import asyncio
 import json
 import sys
 import time
+from dataclasses import replace
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Annotated, Any
@@ -20,6 +21,7 @@ from faultline.evals.manifest import FROZEN_DIR, verify_frozen
 from faultline.ledger import commands
 from faultline.observability.logging import configure_logging
 from faultline.telemetry.live import health
+from faultline.telemetry.snapshot import exporter
 
 app = typer.Typer(
     name="faultline",
@@ -39,6 +41,8 @@ db_app = typer.Typer(help="Manage the evidence ledger database.", no_args_is_hel
 app.add_typer(db_app, name="db")
 backends_app = typer.Typer(help="Check the live telemetry backends.", no_args_is_help=True)
 app.add_typer(backends_app, name="backends")
+snapshot_app = typer.Typer(help="Record and verify incident snapshots.", no_args_is_help=True)
+app.add_typer(snapshot_app, name="snapshot")
 
 
 @app.callback()
@@ -312,6 +316,65 @@ def backends_check(
         typer.echo(health.line(check))
     if not all(check.ok for check in checks):
         raise typer.Exit(code=1)
+
+
+@snapshot_app.command("record")
+def snapshot_record(
+    case_id: Annotated[str, typer.Option(help="Snapshot id: lowercase letters, digits, - and _.")],
+    t0: Annotated[str, typer.Option(help="Injection time, ISO 8601 with an offset (Z or +02:00).")],
+    incident_end: Annotated[str, typer.Option(help="End of the incident window, with an offset.")],
+    scenario: Annotated[
+        list[str] | None, typer.Option(help="Scenario parameter key=value; repeat for more.")
+    ] = None,
+    demo_version: Annotated[
+        str | None, typer.Option(help="Demo release. Default: DEMO_VERSION in demo.env.")
+    ] = None,
+    min_trace_coverage: Annotated[
+        float,
+        typer.Option(
+            help="Refuse when the first trace minute is below this share of the"
+            " control window's median (Jaeger forgot it); 0 turns it off."
+        ),
+    ] = exporter.DEFAULT_OPTIONS.min_trace_coverage,
+) -> None:
+    """Record a snapshot of the live demo under FAULTLINE_CASES_DIR: catalog series from 2 h
+    before T0, traces, logs and changes from the control window (T0-32m to T0-12m) to the
+    incident end, with the default windows (SPEC 5.5)."""
+    try:
+        case = commands.snapshot_case(
+            case_id,
+            t0,
+            incident_end,
+            demo_version or commands.demo_version(),
+            commands.parse_scenario(scenario or []),
+        )
+        options = replace(exporter.DEFAULT_OPTIONS, min_trace_coverage=min_trace_coverage)
+        meta = asyncio.run(commands.record_snapshot(Settings(), case, options))
+    except _CALL_ERRORS as error:
+        raise _fail("snapshot record", error) from error
+    typer.echo(
+        f"snapshot record: OK: {meta.snapshot_id}, recorded at {meta.recorded_at.isoformat()}"
+    )
+    for name, digest in sorted(meta.files.items()):
+        typer.echo(f"  {name} sha256 {digest}")
+
+
+@snapshot_app.command("verify")
+def snapshot_verify(snapshot_id: str) -> None:
+    """Check a snapshot as replay loads it (manifest, file hashes, metric catalog, Parquet
+    schemas) and print its windows and row counts."""
+    try:
+        summary = commands.verify_snapshot(Settings(), snapshot_id)
+    except _CALL_ERRORS as error:
+        raise _fail("snapshot verify", error) from error
+    windows = summary.case.windows
+    typer.echo(f"snapshot verify: OK: {snapshot_id}, T0 {summary.case.t0.isoformat()}")
+    for name in ("history", "control", "incident"):
+        window = getattr(windows, name)
+        typer.echo(f"  {name}: {window.start.isoformat()} to {window.end.isoformat()}")
+    for name, count in sorted(summary.rows.items()):
+        size = summary.bytes.get(name)
+        typer.echo(f"  {name}: {count} rows" + (f", {size} bytes" if size is not None else ""))
 
 
 @db_app.command("upgrade")

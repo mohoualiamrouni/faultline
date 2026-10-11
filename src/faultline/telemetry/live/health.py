@@ -254,7 +254,7 @@ async def _prometheus(
 
 async def _jaeger(settings: Settings, now: datetime) -> Check:
     async with client(str(settings.jaeger_url)) as http:
-        spans = await JaegerReader(http, lambda: now).find_spans(
+        spans = await JaegerReader(http).find_spans(
             TimeWindow(start=now - FRESH, end=now),
             service=TRACE_SERVICE,
             errors_only=False,

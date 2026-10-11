@@ -29,15 +29,22 @@ epoch: it is skipped and counted in a log line. Then the snapshot's trace select
 An empty window is answered with no spans and no call (Jaeger refuses `min == max`; replay has
 no span in an empty half-open window).
 
-Limit, recorded for the parity check of slice 7: a search returns at most `SEARCH_DEPTH` traces per
-service, and which ones Jaeger picks when there are more is Jaeger's choice; a snapshot holds every
-kept trace of its window.
+Completeness (M1 slice 7, ADR 0006): a search returns at most `SEARCH_DEPTH` traces per service,
+and which ones Jaeger picks when there are more is its own choice. The memory store finds a trace
+when one span of the service starts inside `[startTimeMin, startTimeMax]` (both ends included) and
+stops at `searchDepth` traces. So an answer with `SEARCH_DEPTH` traces is never used: its window
+is cut in two halves, each searched again, until every answer holds fewer. The result is every
+trace of the window, which is what a snapshot holds, at the price of more requests (at most
+`MAX_SEARCHES` per call). A window that cannot be split further raises `BackendUnavailable`.
+
+`get_trace` applies the snapshot's trace selection too: a trace the snapshot would not keep is
+answered as unknown, in both modes.
 """
 
 import json
 import re
-from collections.abc import Callable
-from datetime import datetime, timedelta
+from dataclasses import dataclass
+from datetime import timedelta
 from typing import Final, Literal
 
 import httpx2
@@ -49,14 +56,15 @@ from faultline.observability.logging import get_logger
 from faultline.telemetry.live.http import JsonResponse, expect_ok, request_json
 from faultline.telemetry.sampling import select_traces
 from faultline.telemetry.timeparse import from_unix_nanos, to_rfc3339, to_unix_nanos
-from faultline.telemetry.types import SpanRecord, TopologyEdge
+from faultline.telemetry.types import SpanRecord, TopologyEdge, halves
 
 BACKEND: Final = "jaeger"
 SEARCH_DEPTH: Final = 100  # Jaeger's default for `query.searchDepth`
 MAX_SERVICES: Final = 200
 MAX_SPANS: Final = 50_000  # per answer, after the byte cap
 MAX_FANOUT_SPANS: Final = 100_000  # distinct spans over every service of one search
-TOPOLOGY_LOOKBACK: Final = timedelta(hours=1)
+MAX_SEARCHES: Final = 2_000  # Jaeger requests per call, window splits included
+MIN_SPLIT: Final = timedelta(milliseconds=1)  # a saturated window this short is not split again
 _TRACE_ID: Final = re.compile(r"[0-9a-f]{32}")
 _HEX: Final = re.compile(r"[0-9a-fA-F]+")
 _log = get_logger(__name__)
@@ -253,10 +261,17 @@ def select(
     return chosen[:limit]
 
 
+@dataclass
+class _Search:
+    """What one call has gathered: distinct spans and the number of requests made."""
+
+    spans: dict[tuple[str, str], SpanRecord]
+    requests: int = 0
+
+
 class JaegerReader:
-    def __init__(self, http: httpx2.AsyncClient, clock: Callable[[], datetime]) -> None:
+    def __init__(self, http: httpx2.AsyncClient) -> None:
         self._http = http
-        self._clock = clock
 
     async def services(self) -> list[str]:
         response = await request_json(self._http, BACKEND, "GET", "/api/v3/services")
@@ -267,8 +282,29 @@ class JaegerReader:
     ) -> list[SpanRecord]:
         if window.start == window.end:
             return []
-        unique: dict[tuple[str, str], SpanRecord] = {}
+        spans = await self.search(window, service)
+        return select(spans, window, service=service, errors_only=errors_only, limit=limit)
+
+    async def search(self, window: TimeWindow, service: str | None = None) -> list[SpanRecord]:
+        """Every span of every trace with a span of `service` (of any service when None) starting
+        in the window, whole traces, before trace selection. Complete (module docstring)."""
+        if window.start == window.end:
+            return []
+        state = _Search(spans={})
         for name in [service] if service is not None else await self.services():
+            await self._search_service(name, window, state)
+        return list(state.spans.values())
+
+    async def _search_service(self, name: str, window: TimeWindow, state: _Search) -> None:
+        pending = [window]
+        while pending:
+            part = pending.pop()
+            state.requests += 1
+            if state.requests > MAX_SEARCHES:
+                _log.warning("jaeger_search_bound_reached", requests=MAX_SEARCHES)
+                raise BackendUnavailable(
+                    f"{BACKEND} search needs more than {MAX_SEARCHES} requests; narrow it"
+                )
             response = await request_json(
                 self._http,
                 BACKEND,
@@ -276,24 +312,30 @@ class JaegerReader:
                 "/api/v3/traces",
                 params={
                     "query.serviceName": name,
-                    "query.startTimeMin": to_rfc3339(window.start),
-                    "query.startTimeMax": to_rfc3339(window.end),
+                    "query.startTimeMin": to_rfc3339(part.start),
+                    "query.startTimeMax": to_rfc3339(part.end),
                     "query.searchDepth": str(SEARCH_DEPTH),
                     "query.rawTraces": "true",
                 },
             )
+            found = _spans_or_empty(response)
+            if len({span.trace_id for span in found}) >= SEARCH_DEPTH:
+                if part.end - part.start <= MIN_SPLIT:
+                    raise BackendUnavailable(
+                        f"{BACKEND} holds {SEARCH_DEPTH} or more traces of one service within"
+                        f" {MIN_SPLIT.total_seconds() * 1000:g} ms; they cannot all be read"
+                    )
+                pending.extend(reversed(halves(part)))  # earlier half first
+                continue
             # Deduplicated per answer (a trace touching N services comes back N times), with one
             # bound over the whole fan-out (security review of slice 6, finding 4).
-            for span in _spans_or_empty(response):
-                unique.setdefault((span.trace_id, span.span_id), span)
-            if len(unique) > MAX_FANOUT_SPANS:
-                _log.warning("jaeger_fanout_bound_reached", spans=len(unique))
+            for span in found:
+                state.spans.setdefault((span.trace_id, span.span_id), span)
+            if len(state.spans) > MAX_FANOUT_SPANS:
+                _log.warning("jaeger_fanout_bound_reached", spans=len(state.spans))
                 raise BackendUnavailable(
                     f"{BACKEND} search returned more than {MAX_FANOUT_SPANS} spans; narrow it"
                 )
-        return select(
-            list(unique.values()), window, service=service, errors_only=errors_only, limit=limit
-        )
 
     async def get_trace(self, trace_id: str) -> list[SpanRecord]:
         if not _TRACE_ID.fullmatch(trace_id):
@@ -305,20 +347,25 @@ class JaegerReader:
             f"/api/v3/traces/{trace_id}",
             params={"rawTraces": "true"},
         )
-        spans = [span for span in _spans_or_empty(response) if span.trace_id == trace_id]
-        return sorted(spans, key=lambda span: (span.start_ts, span.span_id))
+        unique = {
+            span.span_id: span for span in _spans_or_empty(response) if span.trace_id == trace_id
+        }
+        kept = select_traces(unique.values())
+        return sorted(kept, key=lambda span: (span.start_ts, span.span_id))
 
-    async def topology(self) -> list[TopologyEdge]:
-        end = self._clock()
+    async def topology(self, window: TimeWindow) -> list[TopologyEdge]:
+        """The call graph of the traces inside the window (the memory store keeps a trace whose
+        spans all lie in `[endTs - lookback, endTs]`), at Jaeger's millisecond resolution."""
+        end_ms = to_unix_nanos(window.end) // 1_000_000
+        lookback_ms = end_ms - to_unix_nanos(window.start) // 1_000_000
+        if lookback_ms <= 0:
+            return []
         response = await request_json(
             self._http,
             BACKEND,
             "GET",
             "/api/dependencies",
-            params={
-                "endTs": str(to_unix_nanos(end) // 1_000_000),
-                "lookback": str(int(TOPOLOGY_LOOKBACK / timedelta(milliseconds=1))),
-            },
+            params={"endTs": str(end_ms), "lookback": str(lookback_ms)},
         )
         return parse_dependencies(expect_ok(response, BACKEND))
 

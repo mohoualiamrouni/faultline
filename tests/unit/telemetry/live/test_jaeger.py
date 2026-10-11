@@ -57,7 +57,7 @@ def _reader(
         return httpx2.Response(200, json=answer)
 
     http = client(base_url, transport=httpx2.MockTransport(handle))
-    return JaegerReader(http, clock=lambda: T0), seen
+    return JaegerReader(http), seen
 
 
 def test_default_url_carries_the_demo_base_path() -> None:
@@ -69,7 +69,7 @@ async def test_every_call_goes_under_the_base_path() -> None:
     window = TimeWindow(start=T0, end=T0 + timedelta(minutes=5))
     await reader.find_spans(window, service=None, errors_only=False, limit=10)
     await reader.get_trace(TRACE)
-    await reader.topology()
+    await reader.topology(window)
     assert len(seen) == 4
     assert all(r.url.path.startswith("/jaeger/ui/api/") for r in seen)
     assert [r.url.path for r in seen][:2] == [

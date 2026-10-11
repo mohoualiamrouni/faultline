@@ -1,0 +1,87 @@
+"""Text a snapshot stores gives the tools the same result as the raw text (M1 slice 7).
+
+The exporter stores `stored_text` (sanitized, redacted, never cut); the tools clean what they read
+(`digests.clean`, `traces._attrs_json`). Parity needs cleaning the stored text to equal cleaning
+the raw text, on the redaction corpus, on the log lines and span attributes recorded on the demo,
+on long bodies, and on generated text.
+"""
+
+import gzip
+import json
+from pathlib import Path
+
+from hypothesis import given
+from hypothesis import strategies as st
+
+from faultline.security.redaction import redactor
+from faultline.telemetry.live.jaeger import parse_spans
+from faultline.telemetry.live.opensearch import parse_page
+from faultline.telemetry.snapshot.exporter import stored_attrs, stored_text
+from faultline.tools.catalog.traces import _attrs_json
+from faultline.tools.digests import clean
+from tests.fixtures.redaction_corpus import negatives, positives
+
+RULES = redactor()
+RECORDING = Path(__file__).resolve().parents[2] / "fixtures" / "http" / "demo-3.1.0-2026-10-10"
+
+
+def _recorded() -> tuple[list[str], list[dict[str, str]]]:
+    exchanges = json.loads(gzip.decompress((RECORDING / "exchanges.json.gz").read_bytes()))
+    texts: list[str] = []
+    attrs: list[dict[str, str]] = []
+    for exchange in exchanges:
+        if exchange["status"] != 200:
+            continue
+        if exchange["path"] == "/_search":
+            for record, _ in parse_page(exchange["response"])[0]:
+                texts.append(record.body)
+                attrs.append(record.attrs)
+        elif "/api/v3/traces" in exchange["path"]:
+            for span in parse_spans(exchange["response"]):
+                texts.append(span.operation)
+                attrs.append(span.attrs)
+    return texts, attrs
+
+
+CORPUS = positives() + negatives()
+TEXTS = [case.text for case in CORPUS if case.text]
+ATTRS = [dict(case.attrs) for case in CORPUS if case.attrs]
+RECORDED_TEXTS, RECORDED_ATTRS = _recorded()
+
+
+def test_cleaning_stored_text_equals_cleaning_raw_text() -> None:
+    texts = TEXTS + RECORDED_TEXTS
+    texts += [text * 40 for text in texts[:200]]  # longer than the cleaning's first cut
+    assert len(texts) > 5000
+    different = [
+        text for text in texts if clean(stored_text(text, RULES), RULES) != clean(text, RULES)
+    ]
+    assert not different
+
+
+def test_stored_attributes_render_as_raw_ones() -> None:
+    maps = ATTRS + RECORDED_ATTRS
+    assert len(maps) > 500
+    different = [
+        a for a in maps if _attrs_json(stored_attrs(a, RULES), RULES) != _attrs_json(a, RULES)
+    ]
+    assert not different
+
+
+def test_stored_text_is_redacted_and_not_cut() -> None:
+    secret_line = next(case.text for case in positives() if case.text and case.category != "pem")
+    assert stored_text(secret_line, RULES) != secret_line
+    long = "x " * 20_000
+    assert stored_text(long, RULES) == long
+
+
+@given(st.text(max_size=300))
+def test_any_text(text: str) -> None:
+    assert clean(stored_text(text, RULES), RULES) == clean(text, RULES)
+
+
+@given(st.dictionaries(st.text(max_size=30), st.text(max_size=80), max_size=6))
+def test_any_attributes(attrs: dict[str, str]) -> None:
+    stored = stored_attrs(attrs, RULES)
+    if len(stored) == len(attrs):  # keys that collide after cleaning are reported, not compared
+        assert _attrs_json(stored, RULES) == _attrs_json(attrs, RULES)

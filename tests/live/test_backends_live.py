@@ -62,7 +62,7 @@ async def test_jaeger_under_its_base_path(backend: LiveBackend) -> None:
     assert spans
     trace = await backend.get_trace(spans[0].trace_id)
     assert any(span.span_id == spans[0].span_id for span in trace)
-    assert await backend.topology()
+    assert await backend.topology(_recent(30))
 
 
 async def test_opensearch_finds_product_catalog_logs(backend: LiveBackend) -> None:

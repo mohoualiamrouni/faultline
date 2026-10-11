@@ -236,16 +236,24 @@ Campaigns run unattended and resume after interruption. Expect several hours per
 `data/cases/<case_id>/` (gitignored; the repo tracks labels and manifests only):
 - `case.yaml`: label and metadata (demo version, injector version, scenario parameters, T0, windows, split).
 - `alerts.json`
-- `metrics.parquet`: long format (`ts`, `metric`, `service`, `labels_json`, `value`) for all demo series
-  in the window.
+- `metrics.parquet`: long format (`ts`, `metric`, `service`, `labels_json`, `value`). `metric` is the
+  name of a metric catalog template (`telemetry/metric_catalog.py`), not a raw series: Prometheus
+  evaluates each template at 15 s on an epoch-aligned grid over the history window (at least 2 h
+  before T0), and live tools read the same templates (ADR 0006).
 - `traces.parquet`: spans (`trace_id`, `span_id`, `parent_span_id`, `service`, `operation`, `start_ts`,
-  `duration_ms`, `status_code`, `attrs_json`). Keep 100% of error traces and a recorded sample of OK
-  traces (default 10%).
-- `logs.parquet`: (`ts`, `service`, `severity`, `body`, `attrs_json`, `trace_id`).
-- `changes.json`: the change feed exactly as the agent would see it.
+  `duration_ms`, `status_code`, `attrs_json`). Keep 100% of error traces and the OK traces where
+  `int(trace_id[-8:], 16) % 100 < 10` (10%); live mode applies the same selection. Whole traces: a
+  trace is kept when one of its spans starts in the event window (control start to incident end).
+- `logs.parquet`: (`ts`, `service`, `severity`, `body`, `attrs_json`, `trace_id`), event window.
+- `alerts.json`: alerts that started in the event window.
+- `changes.json`: the change feed exactly as the agent would see it, for the history window.
 - `status.json`: upstream provider status responses captured during the window.
-- `topology.json`: service graph derived from traces in the baseline window.
-- `meta.json`: tool versions, sampling rates, content hashes.
+- `topology.json`: service graph of the traces inside the control window.
+- `meta.json`: tool versions, sampling rates, content hashes, metric catalog hash, redaction version.
+
+Text (bodies, operations, attribute keys and values, change descriptions) is stored sanitized and
+redacted with the recorded redaction version, never cut. `faultline snapshot record` writes a
+snapshot from the live demo; `faultline snapshot verify` checks one.
 
 A curated subset is published as a Hugging Face dataset with a dataset card in M9.
 

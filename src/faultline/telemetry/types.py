@@ -131,6 +131,13 @@ class UpstreamStatus(Contract):
     incidents: tuple[str, ...]
 
 
+def halves(window: TimeWindow) -> tuple[TimeWindow, TimeWindow]:
+    """The window cut at its middle, rounded down to the microsecond. Live readers split a
+    window this way when one answer may be incomplete. Pure."""
+    middle = window.start + (window.end - window.start) // 2
+    return TimeWindow(start=window.start, end=middle), TimeWindow(start=middle, end=window.end)
+
+
 def severity_from_number(number: int) -> LogLevel:
     """OpenTelemetry `SeverityNumber` (1 to 24) to a level. 0 (unspecified) counts as info. Pure."""
     if number <= 0:

@@ -211,7 +211,7 @@ async def test_an_unavailable_result_is_retried() -> None:
     class Flaky(FakeBackend):
         failures = 1
 
-        async def topology(self) -> list[TopologyEdge]:
+        async def topology(self, window: TimeWindow) -> list[TopologyEdge]:
             if self.failures:
                 self.failures -= 1
                 raise BackendUnavailable("down")

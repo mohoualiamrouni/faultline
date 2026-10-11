@@ -1,0 +1,120 @@
+"""M1 acceptance criterion 1 on the running demo: every v1 tool gives the same digest and
+`full_result_sha256` live and on the replay of the snapshot recorded from it.
+
+Run right after `faultline snapshot record` (M1 plan, "Acceptance criteria"), with the demo still
+up: `FAULTLINE_PARITY_SNAPSHOT=<id> make test-demo` (default id `m1-parity-001`). Jaeger's memory
+store forgets its oldest traces, so the live side must still hold the control window: run it
+within minutes of the recording. Skipped when the demo or the snapshot is missing. No paid API.
+
+Live trace tools read every trace of their window (ADR 0006), which takes tens of seconds over
+the incident window at the demo's load: the calls get a 300 s timeout here, and the report
+prints each side's time.
+"""
+
+import os
+from collections.abc import AsyncIterator
+
+import httpx2
+import pytest
+from pydantic import TypeAdapter
+
+from faultline.config.settings import Settings
+from faultline.domain.base import TimeWindow
+from faultline.domain.calls import AnyToolCall, ToolCall
+from faultline.domain.errors import SnapshotError
+from faultline.ledger import db
+from faultline.telemetry.live.backend import LiveBackend, open_live_backend
+from faultline.telemetry.replay.backend import ReplayBackend
+from faultline.tools import parity
+from faultline.tools.catalog import TELEMETRY_TOOLS
+
+pytestmark = [pytest.mark.live, pytest.mark.demo]
+
+SNAPSHOT = os.environ.get("FAULTLINE_PARITY_SNAPSHOT", "m1-parity-001")
+SERVICE = os.environ.get("FAULTLINE_PARITY_SERVICE", "payment")  # paymentFailure at T0
+CALLS: TypeAdapter[AnyToolCall] = TypeAdapter(ToolCall)
+TIMEOUT_SECONDS = 300.0
+
+
+def _window(window: TimeWindow) -> dict[str, str]:
+    return {"start": window.start.isoformat(), "end": window.end.isoformat()}
+
+
+@pytest.fixture
+async def live() -> AsyncIterator[LiveBackend]:
+    settings = Settings()
+    try:
+        async with httpx2.AsyncClient(timeout=3.0, trust_env=False) as probe:
+            await probe.get(f"{str(settings.jaeger_url).rstrip('/')}/api/v3/services")
+    except httpx2.HTTPError:
+        pytest.skip("the demo is not running (`make demo-up`)")
+    engine = db.create_engine(settings)
+    backend = open_live_backend(settings, engine)
+    try:
+        yield backend
+    finally:
+        await backend.aclose()
+        await engine.dispose()
+
+
+@pytest.fixture
+def replay() -> ReplayBackend:
+    try:
+        return ReplayBackend.open(Settings().cases_dir, SNAPSHOT)
+    except SnapshotError as error:
+        pytest.skip(f"no snapshot {SNAPSHOT} to compare with ({error})")
+
+
+async def _calls(replay: ReplayBackend) -> dict[str, AnyToolCall]:
+    windows = replay.snapshot.case.windows
+    incident, control = _window(windows.incident), _window(windows.control)
+    errors = await replay.find_spans(windows.incident, errors_only=True, limit=1000)
+    roots = [span for span in errors if span.parent_span_id is None]
+    assert roots, "the snapshot holds an error trace in the incident window"
+    root = roots[len(roots) // 2]  # from the middle: no span of it arrives after recording
+    payloads = {
+        "metrics_service_kpis": {"tool": "metrics.service_kpis", "service": SERVICE,
+                                 "window": incident},
+        "metrics_compare": {"tool": "metrics.compare", "service": SERVICE, "metric": "error_ratio",
+                            "window": incident, "baseline": control},
+        "metrics_top_anomalies": {"tool": "metrics.top_anomalies", "window": incident, "k": 10},
+        "changes_recent": {"tool": "changes.recent", "window": incident, "service": None},
+        "topology_graph": {"tool": "topology.graph"},
+        "topology_neighbors": {"tool": "topology.neighbors", "service": SERVICE, "depth": 2},
+        "topology_blast_radius": {"tool": "topology.blast_radius", "service": SERVICE,
+                                  "depth": 3},
+        "status_upstream": {"tool": "status.upstream", "provider": "stripe"},
+        "logs_templates": {"tool": "logs.templates", "service": SERVICE, "window": incident,
+                           "min_level": "info", "k": 10},
+        "logs_new_templates": {"tool": "logs.new_templates", "window": incident,
+                               "baseline": control, "k": 10},
+        "logs_search": {"tool": "logs.search", "service": SERVICE, "text": "error",
+                        "window": incident, "limit": 20},
+        "traces_error_hotspots": {"tool": "traces.error_hotspots", "window": incident, "k": 10},
+        "traces_latency_breakdown": {"tool": "traces.latency_breakdown", "service": root.service,
+                                     "operation": root.operation, "window": incident,
+                                     "baseline": control},
+        "traces_get": {"tool": "traces.get", "trace_id": root.trace_id},
+    }  # fmt: skip
+    return {name: CALLS.validate_python(payload) for name, payload in payloads.items()}
+
+
+async def test_every_v1_tool_identical_live_and_replay(
+    live: LiveBackend, replay: ReplayBackend
+) -> None:
+    windows = replay.snapshot.case.windows
+    calls = await _calls(replay)
+    assert {call.tool for call in calls.values()} == set(TELEMETRY_TOOLS)
+    results = await parity.compare(
+        calls,
+        live,
+        replay,
+        bounds=windows.history,
+        topology_window=windows.control,
+        clock=lambda: replay.snapshot.meta.recorded_at,
+        timeout_seconds=TIMEOUT_SECONDS,
+    )
+    report = parity.report(results)
+    print(f"\nparity of {SNAPSHOT}:\n{report}")
+    assert all(result.left.outcome == "ok" for result in results), report
+    assert all(result.identical for result in results), report

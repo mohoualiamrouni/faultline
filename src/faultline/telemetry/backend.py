@@ -86,8 +86,10 @@ class TelemetryBackend(Protocol):
         (latest time, id)."""
         ...
 
-    async def topology(self) -> list[TopologyEdge]:
-        """The service graph of the control window. Ordered by (caller, callee)."""
+    async def topology(self, window: TimeWindow) -> list[TopologyEdge]:
+        """The service graph of the traces inside `window` (the tools pass the control window).
+        Ordered by (caller, callee). A snapshot records the graph of its control window only, and
+        replay refuses any other window with `WindowOutsideSnapshot`."""
         ...
 
     async def upstream_status(self, provider: str, status_url: str) -> UpstreamStatus:

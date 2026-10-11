@@ -7,10 +7,9 @@ Jaeger by `searchDepth` per service, OpenSearch by `MAX_PAGES` pages. `status.up
 stub in M1 (the milestone allows it): it answers `unknown` without a network call.
 """
 
-from collections.abc import Callable, Sequence
+from collections.abc import Sequence
 from dataclasses import dataclass
-from datetime import UTC, datetime
-from typing import Literal
+from typing import Literal, Protocol
 
 import httpx2
 from sqlalchemy.ext.asyncio import AsyncEngine
@@ -36,12 +35,21 @@ from faultline.telemetry.types import (
 _log = get_logger(__name__)
 
 
+class ChangeFeed(Protocol):
+    """What the live backend reads changes from: `PostgresChangeFeed` (the flag watcher's store),
+    or a list in tests. Returns exactly `types.select_changes` on its rows."""
+
+    async def list(
+        self, window: TimeWindow, *, service: str | None = None
+    ) -> list[ChangeEvent]: ...
+
+
 @dataclass
 class LiveBackend:
     prometheus: PrometheusReader
     jaeger: JaegerReader
     opensearch: OpenSearchReader
-    changes: PostgresChangeFeed
+    changes: ChangeFeed
     identity: str
     clients: Sequence[httpx2.AsyncClient] = ()
 
@@ -95,8 +103,8 @@ class LiveBackend:
     ) -> list[ChangeEvent]:
         return await self.changes.list(window, service=service)
 
-    async def topology(self) -> list[TopologyEdge]:
-        return await self.jaeger.topology()
+    async def topology(self, window: TimeWindow) -> list[TopologyEdge]:
+        return await self.jaeger.topology(window)
 
     async def upstream_status(self, provider: str, status_url: str) -> UpstreamStatus:
         _log.info("upstream_status_stub", provider=provider)
@@ -120,7 +128,6 @@ def identity(settings: Settings) -> str:
 def open_live_backend(
     settings: Settings,
     engine: AsyncEngine,
-    clock: Callable[[], datetime] = lambda: datetime.now(UTC),
     transport: httpx2.AsyncBaseTransport | None = None,
 ) -> LiveBackend:
     """A live backend over the configured endpoints; close it with `aclose`."""
@@ -129,7 +136,7 @@ def open_live_backend(
     opensearch = http.client(str(settings.opensearch_url), transport=transport)
     return LiveBackend(
         prometheus=PrometheusReader(prometheus),
-        jaeger=JaegerReader(jaeger, clock),
+        jaeger=JaegerReader(jaeger),
         opensearch=OpenSearchReader(opensearch),
         changes=PostgresChangeFeed(engine),
         identity=identity(settings),
