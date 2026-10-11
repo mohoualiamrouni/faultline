@@ -126,8 +126,14 @@ check).
 ## 4. Statistical protocol
 
 - Repetitions: k = 3 runs per case for dev and test suites, k = 1 for smoke.
-- Confidence intervals: cluster bootstrap (resample cases, then runs within a case), 10,000 resamples, 95%
-  percentile intervals.
+- Confidence intervals: cluster bootstrap at three levels (resample scenarios, then cases within a
+  scenario, then runs within a case), 10,000 resamples, 95% percentile intervals. Cases of one scenario
+  (same family, target and parameters, other seeds or intensities) are not independent.
+- Power and sample size: exact McNemar power (`faultline.evals.stats.mcnemar_power`) at the effective
+  number of cases, deflated by the design effect `1 + (m - 1) x ICC` for `m` cases per scenario
+  (`clustered_mcnemar_power`, `scenarios_for_power`). Every sample-size target states both a number of
+  cases and a number of distinct scenarios. ICC and the discordant-pair rate are assumptions (0.3 and
+  0.35) until M3 measures them on dev; targets are recomputed then.
 - Deterministic component measurements with one binary outcome per case and no repetition (for
   example redaction leak and over-masking rates) report the 95% Wilson score interval
   (`faultline.evals.stats.wilson_interval`); a percentile bootstrap degenerates at 0 or n

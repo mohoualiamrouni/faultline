@@ -1,9 +1,12 @@
-"""Wilson score interval: known values and properties."""
+"""Wilson score interval: known values and properties; power of the exact McNemar test."""
+
+import random
 
 import pytest
 from hypothesis import given
 from hypothesis import strategies as st
 
+from faultline.evals import stats
 from faultline.evals.stats import wilson_interval
 
 
@@ -82,3 +85,98 @@ def test_holm_with_ties_and_invalid_values() -> None:
     assert holm({"a": 0.02, "b": 0.02}) == pytest.approx({"a": 0.04, "b": 0.04})
     with pytest.raises(ValueError, match="between 0 and 1"):
         holm({"a": 1.5})
+
+
+# Power of the exact McNemar test (M2 sizing, owner's figures of 2026-10-11) -----------------
+
+
+@pytest.mark.parametrize(("cases", "expected"), [(40, 0.271), (120, 0.769), (150, 0.864)])
+def test_power_matches_the_owners_figures(cases: int, expected: float) -> None:
+    """Alpha 0.05, 35% discordant pairs, +15 points: 27%, 77% and 86%, the owner's figures of
+    2026-10-11 (their source tool is not recorded; the simulation below is the independent
+    check)."""
+    assert stats.mcnemar_power(cases, 0.35, 0.15) == pytest.approx(expected, abs=0.0015)
+
+
+@pytest.mark.parametrize(("cases", "runs"), [(40, 4000), (120, 3000)])
+def test_power_matches_a_simulation(cases: int, runs: int) -> None:
+    """An independent check: a raw random generator and `mcnemar_exact`, sharing neither the
+    critical values nor the binomial code of `mcnemar_power`."""
+    rng = random.Random(20261011 + cases)  # noqa: S311 (a seeded simulation, not a secret)
+    rate, difference = 0.35, 0.15
+    favour = (rate + difference) / (2 * rate)
+    rejected = 0
+    for _ in range(runs):
+        better = worse = 0
+        for _ in range(cases):
+            if rng.random() < rate:
+                if rng.random() < favour:
+                    better += 1
+                else:
+                    worse += 1
+        rejected += stats.mcnemar_exact(worse, better) <= 0.05
+    simulated = rejected / runs
+    error = (simulated * (1 - simulated) / runs) ** 0.5
+    assert abs(simulated - stats.mcnemar_power(cases, rate, difference)) < 4 * error
+
+
+@pytest.mark.parametrize("cases", [0, 5, 10, 40, 120])
+def test_without_a_difference_power_is_at_most_alpha(cases: int) -> None:
+    """The exact test is conservative: its size never exceeds alpha."""
+    assert stats.mcnemar_power(cases, 0.35, 0.0) <= 0.05
+
+
+def test_power_grows_with_the_difference() -> None:
+    powers = [stats.mcnemar_power(80, 0.35, d) for d in (0.0, 0.05, 0.10, 0.15, 0.25, 0.35)]
+    assert powers == sorted(powers)
+    assert powers[-1] > 0.99
+
+
+def test_cases_for_power_is_where_power_stays_above_the_target() -> None:
+    cases = stats.cases_for_power(0.5, 0.35, 0.25, limit=120)
+    assert stats.mcnemar_power(cases, 0.35, 0.25) >= 0.5
+    assert stats.mcnemar_power(cases - 1, 0.35, 0.25) < 0.5
+    assert all(stats.mcnemar_power(n, 0.35, 0.25) >= 0.5 for n in range(cases, 121))
+
+
+@pytest.mark.parametrize(
+    "arguments",
+    [(-1, 0.35, 0.1), (10, 0.0, 0.0), (10, 1.5, 0.1), (10, 0.35, 0.4), (10, 0.35, -0.1),
+     (10, 0.35, 0.1, 0.0)],
+)  # fmt: skip
+def test_power_refuses_impossible_arguments(arguments: tuple[float, ...]) -> None:
+    with pytest.raises(ValueError, match="must"):
+        stats.mcnemar_power(*arguments)  # type: ignore[arg-type]
+
+
+def test_cases_for_power_refuses_an_unreachable_target() -> None:
+    with pytest.raises(ValueError, match=r"below 0\.9"):
+        stats.cases_for_power(0.9, 0.35, 0.15, limit=50)
+
+
+# Clustering by scenario (owner, 2026-10-11): design effect 1 + (m - 1) x ICC -------------------
+
+
+def test_design_effect() -> None:
+    assert stats.design_effect(1, 0.3) == 1.0
+    assert stats.design_effect(3, 0.3) == pytest.approx(1.6)
+    assert stats.design_effect(5, 0.0) == 1.0
+    assert stats.effective_cases(207, 3, 0.3) == 129
+    with pytest.raises(ValueError, match="at least 1"):
+        stats.design_effect(0.5, 0.3)
+    with pytest.raises(ValueError, match="between 0 and 1"):
+        stats.design_effect(3, 1.2)
+
+
+def test_clustering_costs_power() -> None:
+    independent = stats.mcnemar_power(150, 0.35, 0.15)
+    clustered = stats.clustered_mcnemar_power(150, 3, 0.3, 0.35, 0.15)
+    assert clustered < independent
+    assert clustered == stats.mcnemar_power(93, 0.35, 0.15)  # 150 / 1.6, rounded down
+
+
+@pytest.mark.parametrize(("m", "scenarios", "cases"), [(1, 129, 129), (2, 84, 168), (3, 69, 207)])
+def test_scenarios_for_power(m: int, scenarios: int, cases: int) -> None:
+    """Alpha 0.05, 35% discordant pairs, +15 points, ICC 0.3, 80% power (M1 plan, M2 sizing)."""
+    assert stats.scenarios_for_power(0.8, m, 0.3, 0.35, 0.15) == (scenarios, cases)
+    assert stats.effective_cases(cases, m, 0.3) >= stats.cases_for_power(0.8, 0.35, 0.15)
