@@ -16,6 +16,7 @@
  "recorded_at": "2026-09-27T12:15:00Z",
  "redaction_version": "3",
  "snapshot_id": "synthetic-payment-v1",
+ "span_metrics_flush_interval_s": 15,
  "tool_versions": {
   "faultline": "0.1.0.dev0",
   "pyarrow": "25.0.1"

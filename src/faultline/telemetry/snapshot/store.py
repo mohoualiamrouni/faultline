@@ -35,7 +35,7 @@ from faultline.domain.contracts import Alert, SafeId
 from faultline.domain.errors import SnapshotError
 from faultline.observability.logging import get_logger
 from faultline.security.redaction import redactor
-from faultline.telemetry.metric_catalog import STEP, catalog_sha256
+from faultline.telemetry.metric_catalog import SPAN_METRICS_FLUSH_INTERVAL, STEP, catalog_sha256
 from faultline.telemetry.snapshot import parquet
 from faultline.telemetry.snapshot.format import (
     ALERTS_FILE,
@@ -161,6 +161,7 @@ def write_snapshot(
         recorded_at=recorded_at,
         metric_catalog_sha256=catalog_sha256(),
         metric_step_s=int(STEP.total_seconds()),
+        span_metrics_flush_interval_s=int(SPAN_METRICS_FLUSH_INTERVAL.total_seconds()),
         redaction_version=redaction_version,
         ok_trace_sample_pct=ok_trace_sample_pct,
         tool_versions={"faultline": __version__, "pyarrow": parquet.PYARROW_VERSION},

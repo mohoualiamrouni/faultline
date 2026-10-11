@@ -16,6 +16,7 @@ from typing import Any
 import pytest
 import yaml
 
+from faultline.telemetry.metric_catalog import SPAN_METRICS_FLUSH_INTERVAL
 from tests.unit.conftest import REPO_ROOT
 
 DEMO = REPO_ROOT / "deploy" / "otel-demo"
@@ -170,6 +171,25 @@ def test_prometheus_mounts_what_the_additions_reference() -> None:
     assert any(":/etc/prometheus/prometheus-config.yaml:" in mount for mount in mounts)
     targets = additions["alerting"]["alertmanagers"][0]["static_configs"][0]["targets"]
     assert targets == ["alertmanager:9093"]
+
+
+def test_collector_flushes_span_metrics_at_the_interval_snapshots_record() -> None:
+    """The overlay's interval and the one written into meta.json are the same number."""
+    extras = yaml.safe_load((OVERLAYS / "otelcol-config-extras.yml").read_text(encoding="utf-8"))
+    interval = extras["connectors"]["span_metrics"]["metrics_flush_interval"]
+    assert interval == f"{int(SPAN_METRICS_FLUSH_INTERVAL.total_seconds())}s"
+    mounts = overlay()["services"]["otel-collector"]["volumes"]
+    assert mounts == ["./faultline/otelcol-config-extras.yml:/etc/otelcol-config-extras.yml:ro"]
+
+
+def test_render_accepts_upstream_extras_with_comments_only() -> None:
+    load_module("render").check_upstream_extras_empty("# empty for forks\n#  connectors: {}\n")
+
+
+def test_render_refuses_upstream_extras_with_settings() -> None:
+    render = load_module("render")
+    with pytest.raises(render.RenderError, match="not empty"):
+        render.check_upstream_extras_empty("exporters:\n  debug: {}\n")
 
 
 def test_watchdog_rule_always_fires() -> None:

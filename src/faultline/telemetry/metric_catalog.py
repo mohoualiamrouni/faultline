@@ -17,8 +17,11 @@ Sources, checked 2026-09-27 against the pinned demo (3.1.0):
   (values such as `STATUS_CODE_ERROR`), as the demo's own Grafana dashboards query them
   (`src/grafana/provisioning/dashboards/demo/`);
 - the demo's Prometheus scrapes nothing: every series is pushed over OTLP by the collector, whose
-  span metrics connector and `docker_stats` receiver set the resolution. `RATE_WINDOW` is 4
-  minutes, four samples at the measured 60 s;
+  span metrics connector and `docker_stats` receiver set the resolution. The overlay sets the
+  connector's flush interval to `SPAN_METRICS_FLUSH_INTERVAL` (owner's decision, M1 slice 6:
+  15.0 s measured, against 60 s by default), and every snapshot records it in `meta.json`.
+  `RATE_WINDOW` (4 minutes) was chosen as four samples at 60 s and is unchanged: changing it
+  changes the catalog;
 - checked on the running demo on 2026-10-10 (M1 plan, slice 6 demo session): `span_kind` has the
   value `SPAN_KIND_SERVER`; raw samples arrive every 60 s for span metrics (median of 341 gaps,
   58.8 to 61.2 s) and every 10 s for container metrics (median of 1,881 gaps, at most 32.5 s).
@@ -40,6 +43,8 @@ from faultline.telemetry.timeparse import EPOCH
 
 STEP: Final = timedelta(seconds=15)
 RATE_WINDOW: Final = "4m"
+# Must equal `metrics_flush_interval` in deploy/otel-demo/overlays/otelcol-config-extras.yml.
+SPAN_METRICS_FLUSH_INTERVAL: Final = timedelta(seconds=15)
 
 
 @dataclass(frozen=True)

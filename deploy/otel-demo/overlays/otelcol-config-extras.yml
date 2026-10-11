@@ -1,0 +1,12 @@
+# Faultline's layer for the demo collector, mounted in place of upstream's empty
+# src/otel-collector/otelcol-config-extras.yml (loaded last, after every upstream layer).
+# Rendered into <demo dir>/faultline/ by deploy/otel-demo/render.py, which fails if upstream's
+# extras file stops being empty.
+#
+# Span metrics every 15 s instead of the connector's 60 s default (owner's decision, M1 slice 6:
+# measured 15.0 s between samples, 1.57 times the samples, +2 MiB/h of TSDB). Faultline records
+# this interval in every snapshot's meta.json (`span_metrics_flush_interval_s`); it must equal
+# `faultline.telemetry.metric_catalog.SPAN_METRICS_FLUSH_INTERVAL` (unit test).
+connectors:
+  span_metrics:
+    metrics_flush_interval: 15s

@@ -3,6 +3,9 @@
 - prometheus-config.yaml: the demo's own src/prometheus/prometheus-config.yaml plus
   overlays/prometheus-additions.yaml. A key the additions set must be absent upstream (or, for
   `global`, a sub-key): rendering fails instead of silently overwriting the demo's configuration.
+- otelcol-config-extras.yml: copied from overlays/, mounted over upstream's extras layer, which
+  upstream ships empty for forks. Rendering fails if upstream's file gains any setting, rather
+  than hiding it.
 - alertmanager.yml and rules/: copied from overlays/.
 
 Pure functions (`merge_prometheus_config`) are unit-tested; `main` only reads and writes files.
@@ -18,6 +21,7 @@ import yaml
 HERE = Path(__file__).resolve().parent
 OVERLAYS = HERE / "overlays"
 UPSTREAM_PROMETHEUS = Path("src/prometheus/prometheus-config.yaml")
+UPSTREAM_COLLECTOR_EXTRAS = Path("src/otel-collector/otelcol-config-extras.yml")
 MERGED_SECTIONS = ("global",)
 
 
@@ -41,6 +45,12 @@ def merge_prometheus_config(upstream: dict[str, Any], additions: dict[str, Any])
     return merged
 
 
+def check_upstream_extras_empty(text: str) -> None:
+    """Upstream's collector extras layer must hold only comments: ours replaces it. Pure."""
+    if yaml.safe_load(text) is not None:
+        raise RenderError(f"upstream {UPSTREAM_COLLECTOR_EXTRAS} is not empty; merge it by hand")
+
+
 def main(demo_dir: Path) -> None:
     upstream = yaml.safe_load((demo_dir / UPSTREAM_PROMETHEUS).read_text(encoding="utf-8"))
     additions = yaml.safe_load((OVERLAYS / "prometheus-additions.yaml").read_text(encoding="utf-8"))
@@ -53,6 +63,8 @@ def main(demo_dir: Path) -> None:
         + yaml.safe_dump(merge_prometheus_config(upstream, additions), sort_keys=False),
         encoding="utf-8",
     )
+    check_upstream_extras_empty((demo_dir / UPSTREAM_COLLECTOR_EXTRAS).read_text(encoding="utf-8"))
+    shutil.copyfile(OVERLAYS / "otelcol-config-extras.yml", out / "otelcol-config-extras.yml")
     shutil.copyfile(OVERLAYS / "alertmanager.yml", out / "alertmanager.yml")
     for rule_file in sorted((OVERLAYS / "rules").glob("*.yml")):
         shutil.copyfile(rule_file, out / "rules" / rule_file.name)

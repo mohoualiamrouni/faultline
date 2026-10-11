@@ -115,6 +115,8 @@ class SnapshotMeta(Contract):
     recorded_at: UtcDatetime
     metric_catalog_sha256: Sha256
     metric_step_s: Annotated[int, Field(gt=0)]
+    # The resolution the collector gave span metrics when recorded (M1 slice 6, owner's decision).
+    span_metrics_flush_interval_s: Annotated[int, Field(gt=0)]
     redaction_version: Annotated[str, Field(pattern=r"^[1-9][0-9]*$")]
     ok_trace_sample_pct: Annotated[int, Field(ge=0, le=100)]
     tool_versions: dict[str, str]
