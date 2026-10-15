@@ -1,0 +1,277 @@
+#!/usr/bin/env bash
+# M1 acceptance run on the demo (docs/plans/M1.md, "Acceptance criteria", criterion 1), unattended.
+#
+# Sequence: make up, make demo-down, make demo-up (recreates Jaeger with the overlay's 60,000
+# traces), make demo-check, wait until T0 (2 h 05 min after the demo is ready, for the 2 h
+# history), paymentFailure to 50% at T0, 10 min incident, paymentFailure back to off,
+# make demo-check, wait 2 min, faultline snapshot record and verify, the parity test, the signal
+# test, memory peaks of the VM and of Jaeger, make demo-down.
+#
+# Start it detached, so it outlives the shell and the Claude Code session:
+#   setsid nohup deploy/otel-demo/m1_acceptance.sh </dev/null >/dev/null 2>&1 &
+# Everything goes to logs/acceptance/m1-<UTC start>.log, one UTC timestamp per line.
+#
+# Rules: any failed step stops the run (flag back to off, make demo-down, the log names the
+# step and the exit code). No retry, no threshold changed. A battery guard reads Win32_Battery
+# every minute and stops the run below 20%, whatever the charging state says (a slow charger
+# shows "plugged in" while the level falls). Five failed battery reads in a row also stop it.
+# The stop takes effect when the running command returns (bash runs traps between commands).
+# The WSL VM must stay up: keep a Windows terminal on the distro open until the end.
+set -Eeuo pipefail
+
+cd "$(dirname "$0")/../.."
+REPO=$PWD
+CASE_ID=${CASE_ID:-m1-parity-001}
+HISTORY_WAIT_SECONDS=${HISTORY_WAIT_SECONDS:-7500}  # 2 h history + 5 min margin
+INCIDENT_SECONDS=600
+SETTLE_SECONDS=120  # windows end at least 2 min before recording (plan, risk 1)
+BATTERY_MIN=20
+FLAG=paymentFailure
+FLAG_FILE=$REPO/data/otel-demo/$(sed -n 's/^DEMO_VERSION=//p' deploy/otel-demo/demo.env)/src/flagd/demo.flagd.json
+
+STAMP=$(date -u +%Y%m%dT%H%M%SZ)
+RUN_DIR=$REPO/logs/acceptance
+mkdir -p "$RUN_DIR"
+LOG=$RUN_DIR/m1-$STAMP.log
+MEMORY_CSV=$RUN_DIR/m1-$STAMP-memory.csv
+BATTERY_CSV=$RUN_DIR/m1-$STAMP-battery.csv
+STOP_REASON=$RUN_DIR/m1-$STAMP-stop-reason
+exec >>"$LOG" 2>&1
+
+STEP=preflight
+DEMO_STARTED=0
+FLAG_SET=0
+CHILDREN=()
+
+now() { date -u +%Y-%m-%dT%H:%M:%SZ; }
+log() { printf '%s [%s] %s\n' "$(now)" "$STEP" "$*"; }
+stamp() { while IFS= read -r line; do printf '%s [%s] | %s\n' "$(now)" "$STEP" "$line"; done; }
+
+# Run one command, its output timestamped. A non-zero exit stops the run through the ERR trap.
+run() {
+  log "run: $*"
+  "$@" 2>&1 | stamp
+}
+
+sleep_until() {  # $1: epoch seconds
+  local left
+  while left=$(( $1 - $(date -u +%s) )); (( left > 0 )); do
+    sleep $(( left < 30 ? left : 30 ))
+  done
+}
+
+set_flag() {  # $1: variant. Written as the flag UI writes it: a temporary file, then a rename.
+  python3 - "$FLAG_FILE" "$FLAG" "$1" <<'EOF'
+import json, os, sys
+path, flag, variant = sys.argv[1:]
+with open(path) as f:
+    doc = json.load(f)
+if variant not in doc["flags"][flag]["variants"]:
+    sys.exit(f"{flag} has no variant {variant}")
+doc["flags"][flag]["defaultVariant"] = variant
+tmp = path + ".tmp"
+with open(tmp, "w") as f:
+    json.dump(doc, f, indent=2)
+    f.write("\n")
+os.replace(tmp, path)
+EOF
+}
+
+flag_variant() {  # what flagd evaluates now, empty context
+  curl -sS -m 5 -X POST http://127.0.0.1:8013/flagd.evaluation.v1.Service/ResolveFloat \
+    -H 'Content-Type: application/json' -d "{\"flagKey\":\"$FLAG\",\"context\":{}}" \
+    | python3 -c 'import json,sys; print(json.load(sys.stdin)["variant"])'
+}
+
+expect_variant() {  # $1: variant; flagd's file watch takes about 1 s (plan, slice 6c)
+  local seen=""
+  for _ in 1 2 3 4 5 6 7 8 9 10; do
+    seen=$(flag_variant) || seen="(no answer)"
+    [[ $seen == "$1" ]] && { log "flagd evaluates $FLAG as $seen"; return 0; }
+    sleep 1
+  done
+  log "flagd evaluates $FLAG as $seen, expected $1"
+  return 1
+}
+
+battery_read() {  # prints "<percent> <BatteryStatus>"
+  timeout 30 powershell.exe -NoProfile -NonInteractive -Command \
+    '$b = Get-CimInstance Win32_Battery; "$($b.EstimatedChargeRemaining) $($b.BatteryStatus)"' \
+    | tr -d '\r' | head -1
+}
+
+battery_guard() {  # background: one reading a minute; below BATTERY_MIN, stop the whole run
+  trap - ERR TERM INT; set +e
+  local STEP=battery failures=0 reading percent status
+  echo "utc,percent,battery_status" >"$BATTERY_CSV"
+  while true; do
+    if reading=$(battery_read) && [[ $reading =~ ^([0-9]+)\ ([0-9]+)$ ]]; then
+      failures=0
+      percent=${BASH_REMATCH[1]} status=${BASH_REMATCH[2]}
+      echo "$(now),$percent,$status" >>"$BATTERY_CSV"
+      log "battery ${percent}% (Win32_Battery.BatteryStatus ${status})"
+      if (( percent < BATTERY_MIN )); then
+        echo "battery at ${percent}% at $(now), under ${BATTERY_MIN}%" >"$STOP_REASON"
+        kill -TERM "$MAIN_PID"
+        return
+      fi
+    else
+      failures=$(( failures + 1 ))
+      log "battery read failed (${failures} in a row): ${reading:-no output}"
+      if (( failures >= 5 )); then
+        echo "battery unreadable 5 times in a row at $(now)" >"$STOP_REASON"
+        kill -TERM "$MAIN_PID"
+        return
+      fi
+    fi
+    sleep 60
+  done
+}
+
+memory_sampler() {  # background: VM and Jaeger memory every 15 s
+  trap - ERR TERM INT; set +e
+  local total avail id jaeger
+  echo "utc,vm_used_mib,jaeger_mib" >"$MEMORY_CSV"
+  while true; do
+    total=$(awk '/^MemTotal:/ {print $2}' /proc/meminfo)
+    avail=$(awk '/^MemAvailable:/ {print $2}' /proc/meminfo)
+    jaeger=""
+    if id=$(docker inspect -f '{{.Id}}' jaeger 2>/dev/null) \
+        && [[ -r /sys/fs/cgroup/system.slice/docker-$id.scope/memory.current ]]; then
+      jaeger=$(( $(cat "/sys/fs/cgroup/system.slice/docker-$id.scope/memory.current") / 1048576 ))
+    fi
+    echo "$(now),$(( (total - avail) / 1024 )),$jaeger" >>"$MEMORY_CSV"
+    sleep 15
+  done
+}
+
+memory_report() {
+  local id peak
+  log "VM memory: $(awk '/^MemTotal:/ {printf "%.0f MiB total", $2/1024}' /proc/meminfo)"
+  awk -F, 'NR > 1 {n++; if ($2 > vm) {vm = $2; vt = $1}; if ($3 != "" && $3 > j) {j = $3; jt = $1}}
+    END {printf "sampled peaks over %d samples: VM used %d MiB at %s, Jaeger %d MiB at %s\n", n, vm, vt, j, jt}' \
+    "$MEMORY_CSV" | stamp
+  if id=$(docker inspect -f '{{.Id}}' jaeger 2>/dev/null) \
+      && [[ -r /sys/fs/cgroup/system.slice/docker-$id.scope/memory.peak ]]; then
+    peak=$(cat "/sys/fs/cgroup/system.slice/docker-$id.scope/memory.peak")
+    log "Jaeger cgroup memory.peak since its start: $(( peak / 1048576 )) MiB"
+  fi
+}
+
+battery_report() {
+  [[ -s $BATTERY_CSV ]] || return 0
+  awk -F, 'NR == 2 {first = $2; ft = $1} NR > 1 {n++; last = $2; lt = $1; if (min == "" || $2 < min) min = $2}
+    END {if (n) printf "battery: %d readings, %s%% at %s, %s%% at %s, minimum %s%%\n", n, first, ft, last, lt, min}' \
+    "$BATTERY_CSV" | stamp
+}
+
+finish() {  # $1: exit code
+  local code=$1
+  trap - ERR TERM INT
+  set +e
+  STEP=cleanup
+  for pid in "${CHILDREN[@]}"; do kill "$pid" 2>/dev/null; done
+  if (( FLAG_SET )); then
+    log "setting $FLAG back to off"
+    set_flag off && expect_variant off
+  fi
+  if (( DEMO_STARTED )); then
+    memory_report
+    run make demo-down
+  fi
+  battery_report
+  if (( code == 0 )); then
+    log "RESULT: PASS (log $LOG)"
+  else
+    log "RESULT: FAIL at step '$FAILED_STEP': ${FAILED_WHY}"
+  fi
+  exit "$code"
+}
+
+FAILED_STEP="" FAILED_WHY=""
+on_error() {
+  FAILED_STEP=$STEP FAILED_WHY="command exited with $1 (line $2): $3"
+  finish 1
+}
+on_term() {
+  FAILED_STEP=$STEP
+  if [[ -s $STOP_REASON ]]; then FAILED_WHY="stopped by the guard: $(cat "$STOP_REASON")"
+  else FAILED_WHY="stopped by a signal from outside"; fi
+  finish 1
+}
+trap 'on_error $? $LINENO "$BASH_COMMAND"' ERR
+trap on_term TERM INT
+trap '' HUP
+
+MAIN_PID=$$
+log "M1 acceptance run, case $CASE_ID, commit $(git rev-parse --short HEAD), log $LOG"
+
+# Preflight: nothing is started when one of these fails.
+STEP=preflight
+first=$(battery_read)
+log "battery at start: $first (percent, Win32_Battery.BatteryStatus)"
+(( ${first%% *} >= BATTERY_MIN )) || { echo "battery at ${first%% *}% at start" >"$STOP_REASON"; false; }
+[[ $(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["flags"][sys.argv[2]]["defaultVariant"])' \
+  "$FLAG_FILE" "$FLAG") == off ]]
+cases_dir=$(uv run python -c 'from faultline.config.settings import Settings; print(Settings().cases_dir)')
+log "cases dir $cases_dir"
+[[ ! -e $cases_dir/$CASE_ID && -z $(git status --porcelain) ]]
+battery_guard & CHILDREN+=($!)
+memory_sampler & CHILDREN+=($!)
+
+STEP=make-up
+run make up
+run uv run faultline db upgrade
+
+STEP=demo-restart
+DEMO_STARTED=1
+run make demo-down
+run make demo-up
+max_traces=$(docker inspect -f '{{range .Config.Env}}{{println .}}{{end}}' jaeger | sed -n 's/^MEMORY_MAX_TRACES=//p')
+log "Jaeger MEMORY_MAX_TRACES=$max_traces"
+[[ $max_traces == 60000 ]]
+
+STEP=demo-check-before
+run make demo-check
+expect_variant off
+
+ready=$(date -u +%s)
+t0_epoch=$(( (ready + HISTORY_WAIT_SECONDS + 59) / 60 * 60 ))
+STEP=wait-history
+log "demo ready; T0 planned at $(date -u -d @"$t0_epoch" +%FT%TZ), incident end $(date -u -d @$(( t0_epoch + INCIDENT_SECONDS )) +%FT%TZ)"
+sleep_until "$t0_epoch"
+
+STEP=inject
+T0=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+FLAG_SET=1
+set_flag 50%
+log "T0 $T0: $FLAG set to 50%"
+expect_variant 50%
+
+STEP=incident
+end_epoch=$(( $(date -u -d "$T0" +%s) + INCIDENT_SECONDS ))
+INCIDENT_END=$(date -u -d @"$end_epoch" +%Y-%m-%dT%H:%M:%SZ)
+sleep_until "$end_epoch"
+set_flag off
+FLAG_SET=0
+log "incident end $INCIDENT_END: $FLAG back to off"
+expect_variant off
+
+STEP=demo-check-after
+run make demo-check
+
+STEP=record
+sleep_until $(( end_epoch + SETTLE_SECONDS ))
+run uv run faultline snapshot record --case-id "$CASE_ID" --t0 "$T0" --incident-end "$INCIDENT_END" \
+  --scenario "flag=$FLAG" --scenario variant=50%
+run uv run faultline snapshot verify "$CASE_ID"
+
+STEP=parity
+run env FAULTLINE_PARITY_SNAPSHOT="$CASE_ID" uv run pytest tests/live/test_parity_demo.py -m demo -v -s \
+  -k test_every_v1_tool_identical_live_and_replay
+
+STEP=signal
+run env FAULTLINE_PARITY_SNAPSHOT="$CASE_ID" uv run pytest tests/live/test_parity_demo.py -m demo -v -s \
+  -k test_the_injected_fault_is_visible
+
+finish 0
