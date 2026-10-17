@@ -2,7 +2,8 @@
 
 `ToolRegistry.call` runs the same steps for every tool, in this order:
 1. the agent's allowlist (`ToolPermissionDenied` otherwise: a policy violation, never evidence);
-2. windows clamped to the investigation's range (`windows.clamp_call`);
+2. windows clamped to the range the handler declares: the events' range for traces and logs,
+   the investigation's range otherwise (`windows.clamp_call`);
 3. one tool call charged to the investigation budget, repeated calls included;
 4. a repeated identical query in the same investigation returns the latest earlier evidence id with
    a note and writes nothing (SPEC 6.4 rule 5), unless that row was `unavailable`: a transient
@@ -64,6 +65,7 @@ LIVE_CACHE_TTL: Final = timedelta(seconds=30)
 CACHE_MAX_ENTRIES: Final = 256
 CACHE_MAX_BYTES: Final = 64 * 1024 * 1024
 INTERNAL_ERROR: Final = "the tool failed with an internal error"
+Bounds = Literal["events", "investigation"]
 REFUSED_TEXT: Final = (
     "the call's text contains something redaction masks (a secret, an address, a card number);"
     " search without it"
@@ -77,11 +79,19 @@ class ToolContext:
     backend: TelemetryBackend
     sink: EvidenceSink
     bounds: TimeWindow  # the investigation's range; every call window is cut to it
-    topology_window: TimeWindow  # the window the service graph comes from (the control window)
+    topology_window: TimeWindow  # the window the service graph comes from (the reference window)
     budget: BudgetTracker | None = None
     clock: Callable[[], datetime] = utc_now
     token_budget: int = token_budget.DEFAULT_BUDGET
     timeout_seconds: float = DEFAULT_TIMEOUT_SECONDS
+    # The range trace and log windows are cut to, when narrower than `bounds` (ADR 0010: the
+    # alert's events, the same live and on replay, so replay never has to refuse a window).
+    event_bounds: TimeWindow | None = None
+
+    @property
+    def event_window(self) -> TimeWindow:
+        """The range traces and logs may be read in."""
+        return self.event_bounds if self.event_bounds is not None else self.bounds
 
 
 class ToolStats(Contract):
@@ -104,6 +114,12 @@ class ToolResult(Contract):
 
 
 class ToolHandler(Protocol):
+    # The range the handler's windows are cut to: "events" for a handler that reads traces or
+    # logs, "investigation" otherwise. Declared by each handler, never inferred from the tool's
+    # name (security review, 2026-10-17).
+    @property
+    def bounds(self) -> Bounds: ...
+
     def query_window(self, call: Any, context: ToolContext) -> TimeWindow:
         """The range the query reads (it must cover the call's own windows)."""
         ...
@@ -152,7 +168,8 @@ class ToolRegistry:
             refusal: JsonObject = {"outcome": "error", "reason": REFUSED_TEXT}
             return await self._record(context, spec, handler, refusal, started, rules)
         try:
-            clamped = clamp_call(call, context.bounds, context.clock())
+            bounds, named = _bounds_for(handler, context)
+            clamped = clamp_call(call, bounds, context.clock(), named)
             spec = self._spec(clamped, handler.query_window(clamped, context), context)
         except ToolError as error:
             spec = self._spec(call, _call_cover(call, context), context)
@@ -310,6 +327,13 @@ def _outcome(result: JsonObject) -> Outcome:
 
 def _failure(error: ToolError) -> JsonObject:
     return {"outcome": "error", "reason": fmt.clean(str(error))}
+
+
+def _bounds_for(handler: ToolHandler, context: ToolContext) -> tuple[TimeWindow, str]:
+    """The range the handler's windows are cut to, and its name for a refusal."""
+    if handler.bounds == "events":
+        return context.event_window, "the events' range"
+    return context.bounds, "the investigation range"
 
 
 def _call_cover(call: AnyToolCall, context: ToolContext) -> TimeWindow:

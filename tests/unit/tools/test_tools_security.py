@@ -21,7 +21,7 @@ from faultline.tools import digests as fmt
 from faultline.tools import registry as registry_module
 from faultline.tools.catalog import DEFAULT_ALLOWLISTS, HANDLERS, default_registry, status
 from faultline.tools.evidence import InMemoryEvidenceSink
-from faultline.tools.registry import ToolContext, ToolRegistry
+from faultline.tools.registry import Bounds, ToolContext, ToolRegistry
 from faultline.tools.stats import change_point
 from tests.fixtures import synthetic_snapshot as fixture
 from tests.unit.tools.conftest import MIN, T0, TOOL_CALLS, call, make_context, window
@@ -92,6 +92,8 @@ async def test_extreme_values_do_not_crash_the_metric_tools(value: float) -> Non
 
 async def test_an_unexpected_handler_exception_becomes_an_error_row() -> None:
     class Broken:
+        bounds: Bounds = "investigation"
+
         def query_window(self, call: Any, context: ToolContext) -> TimeWindow:
             return context.bounds
 
@@ -124,14 +126,14 @@ def test_change_point_cost_is_bounded() -> None:
 
 async def test_a_full_day_of_top_anomalies_finishes_within_its_timeout() -> None:
     day = [float(i % 7) for i in range(int(timedelta(hours=24) / STEP))]
-    start = fixture.INCIDENT_END - timedelta(hours=24)  # "now" on replay: the end of the data
+    start = fixture.REPLAY_NOW - timedelta(hours=24)  # "now" on replay: the end of the data
     services = [f"svc-{i}" for i in range(10)]
     backend = FakeBackend(series={m: [grid_series(m, s, day, start) for s in services] for m in
                                   ("rps", "error_ratio", "latency_p50_ms", "latency_p95_ms",
                                    "latency_p99_ms", "cpu_cores", "memory_bytes")})  # fmt: skip
-    bounds = TimeWindow(start=start - timedelta(hours=1), end=fixture.INCIDENT_END)
+    bounds = TimeWindow(start=start - timedelta(hours=1), end=fixture.REPLAY_NOW)
     context = make_context(backend, InMemoryEvidenceSink(), bounds=bounds, timeout_seconds=5.0)
-    whole = {"start": start.isoformat(), "end": fixture.INCIDENT_END.isoformat()}
+    whole = {"start": start.isoformat(), "end": fixture.REPLAY_NOW.isoformat()}
     result = await default_registry().call(
         context, call({"tool": "metrics.top_anomalies", "window": whole, "k": 5})
     )

@@ -78,7 +78,8 @@ def test_verify_prints_windows_and_rows(monkeypatch: pytest.MonkeyPatch, tmp_pat
     assert result.exit_code == 0, result.output
     assert "snapshot verify: OK" in result.output
     assert "by commit unknown (no commit recorded)" in result.output  # a generated fixture
-    assert "traces.parquet: 174 rows" in result.output
+    assert "traces.parquet: 159 rows" in result.output
+    assert "alert a1b2c3d4e5f60718 from 2026-09-27T12:02:00+00:00" in result.output
     (tmp_path / synthetic.SNAPSHOT_ID / "logs.parquet").write_bytes(b"tampered")
     result = CliRunner().invoke(app, ["snapshot", "verify", synthetic.SNAPSHOT_ID])
     assert result.exit_code == 1
@@ -103,6 +104,7 @@ def checkout(tmp_path: Path) -> Path:
     git(tmp_path, "init", "-q")
     (tmp_path / "src").mkdir()
     (tmp_path / "src" / "module.py").write_text("x = 1\n")
+    (tmp_path / ".gitignore").write_text("__pycache__/\n*.py[cod]\n")
     git(tmp_path, "add", ".")
     git(tmp_path, "commit", "-q", "-m", "first")
     return tmp_path
@@ -113,10 +115,16 @@ def test_a_snapshot_names_the_commit_of_a_clean_checkout(checkout: Path) -> None
     assert commands.recording_commit(checkout) == head
     (checkout / "data").mkdir()
     (checkout / "data" / "out.parquet").write_text("x")  # untracked outside src/: allowed
+    (checkout / "src" / "__pycache__").mkdir()
+    (checkout / "src" / "__pycache__" / "module.cpython-312.pyc").write_bytes(b"\0")  # allowed
     assert commands.recording_commit(checkout) == head
 
 
-@pytest.mark.parametrize("change", ["tracked", "staged", "untracked under src"])
+@pytest.mark.parametrize(
+    "change",
+    ["tracked", "staged", "untracked under src", "ignored under src", "skip-worktree",
+     "assume-unchanged"],
+)  # fmt: skip
 def test_recording_refuses_a_checkout_that_differs_from_its_commit(
     checkout: Path, change: str
 ) -> None:
@@ -125,8 +133,13 @@ def test_recording_refuses_a_checkout_that_differs_from_its_commit(
     elif change == "staged":
         (checkout / "new.txt").write_text("y")
         git(checkout, "add", "new.txt")
-    else:
+    elif change == "untracked under src":
         (checkout / "src" / "new.py").write_text("y = 1\n")
+    elif change == "ignored under src":
+        (checkout / "src" / "module.pyc").write_bytes(b"\0")  # a sourceless .pyc imports
+    else:
+        git(checkout, "update-index", f"--{change}", "src/module.py")
+        (checkout / "src" / "module.py").write_text("x = 3\n")  # now invisible to `status`
     with pytest.raises(ConfigError, match="clean checkout"):
         commands.recording_commit(checkout)
 

@@ -27,7 +27,7 @@ async def _compare(
 
 async def test_payment_failure_is_visible(backend: object) -> None:
     results = {
-        service: await _compare(backend, service, window(0, 10), window(-32, -12))
+        service: await _compare(backend, service, window(0, 7), window(-32, -12))
         for service in ("payment", "checkout")
     }
     signals = error_ratio_signals(results)  # type: ignore[arg-type]

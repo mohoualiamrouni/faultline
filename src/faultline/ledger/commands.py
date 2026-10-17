@@ -7,6 +7,7 @@ snapshot's only alert that can start an investigation) by the rule both modes sh
 sees the world as it was recorded. It never reads `case.yaml`.
 """
 
+import hashlib
 import subprocess
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -39,7 +40,7 @@ from faultline.telemetry.timeparse import from_iso8601
 from faultline.telemetry.types import ChangeEvent
 from faultline.tools.catalog import default_registry
 from faultline.tools.evidence import EvidenceSink, InMemoryEvidenceSink, sha256_hex
-from faultline.tools.investigation import alert_context, choose_alert, replay_now
+from faultline.tools.investigation import alert_context, choose_alert, replay_alerts, replay_now
 from faultline.tools.registry import ToolResult
 
 _CALLS: TypeAdapter[AnyToolCall] = TypeAdapter(ToolCall)
@@ -160,7 +161,7 @@ async def call_tool(
     backend = ReplayBackend.open(settings.cases_dir, snapshot_id)
     engine = None
     try:
-        chosen = choose_alert(backend.snapshot.alerts, alert)
+        chosen = choose_alert(replay_alerts(backend.snapshot), alert, replay_now(backend.snapshot))
         engine = db.create_engine(settings) if ledger == "postgres" else None
         sink: EvidenceSink = (
             PostgresEvidenceSink(
@@ -252,14 +253,18 @@ def cases_dir_exists(settings: Settings) -> bool:
 # In a checkout of the repository; an installed package without it needs --demo-version.
 REPO_ROOT = Path(__file__).resolve().parents[3]
 DEMO_ENV = REPO_ROOT / "deploy" / "otel-demo" / "demo.env"
+# The rules that choose a case's alert (ADR 0010); their hash goes into meta.json.
+ALERT_RULES = REPO_ROOT / "deploy" / "otel-demo" / "overlays" / "rules" / "faultline.rules.yml"
 GIT_TIMEOUT_S = 10.0
 
 
 def recording_commit(repo: Path = REPO_ROOT) -> str:
     """The commit of the code that records a snapshot, for its `meta.json` (owner, 2026-10-17).
 
-    Refused when the checkout is not exactly that commit: a tracked file differs from HEAD, or an
-    untracked file sits under `src/` (it could be imported)."""
+    Refused when the checkout is not exactly that commit: a tracked file differs from HEAD; a file
+    under `src/` is untracked or ignored, outside `__pycache__` (it could be imported: a package
+    directory shadows a module, a sourceless `.pyc` loads); or git was told to stop checking a
+    tracked file (`skip-worktree`, `assume-unchanged`) (security review, 2026-10-17)."""
 
     def git(*args: str) -> str:
         return subprocess.run(  # noqa: S603 (fixed argv; only this function's own arguments)
@@ -270,13 +275,19 @@ def recording_commit(repo: Path = REPO_ROOT) -> str:
     try:
         head = git("rev-parse", "HEAD").strip()
         changed = git("status", "--porcelain", "--untracked-files=no")
-        untracked = git("status", "--porcelain", "--untracked-files=all", "--", "src")
+        under_src = git(
+            "status", "--porcelain", "--untracked-files=all", "--ignored=matching", "--", "src"
+        )
+        flags = git("ls-files", "-v")
     except (OSError, subprocess.SubprocessError) as error:
         raise ConfigError("cannot read the git commit of the recording code") from error
-    if changed or untracked:
+    extra = [line for line in under_src.splitlines() if "/__pycache__/" not in line]
+    unchecked = [line for line in flags.splitlines() if line[:1] == "S" or line[:1].islower()]
+    if changed or extra or unchecked:
         raise ConfigError(
-            "record from a clean checkout: tracked files differ from HEAD or src/ holds"
-            " untracked files, so meta.json could not name the code that recorded"
+            "record from a clean checkout: tracked files differ from HEAD, src/ holds untracked or"
+            " ignored files, or git skips checking some files; meta.json could not name the code"
+            " that recorded"
         )
     return head
 
@@ -318,6 +329,10 @@ async def record_snapshot(
     settings: Settings, case: SnapshotCase, options: exporter.ExportOptions
 ) -> SnapshotMeta:
     commit = recording_commit()  # before any read: a dirty checkout records nothing
+    try:
+        rules_sha256 = hashlib.sha256(ALERT_RULES.read_bytes()).hexdigest()
+    except OSError as error:
+        raise ConfigError("cannot read the demo's alert rules") from error
     engine = db.create_engine(settings)
     live = open_live_backend(settings, engine)
     alerts_http = live_http.client(str(settings.alertmanager_url))
@@ -330,6 +345,7 @@ async def record_snapshot(
             now=datetime.now(UTC),
             options=options,
             faultline_commit=commit,
+            alert_rules_sha256=rules_sha256,
         )
     finally:
         await alerts_http.aclose()
@@ -348,17 +364,18 @@ class SnapshotSummary:
 def verify_snapshot(settings: Settings, snapshot_id: str) -> SnapshotSummary:
     """Load a snapshot as replay does (manifest, hashes, catalog, schemas) and count its rows."""
     loaded = load_snapshot(settings.cases_dir, snapshot_id)
-    ReplayBackend(loaded).close()  # the catalog check, the schemas and the DuckDB load
+    data = loaded.data
+    ReplayBackend(data).close()  # the catalog check, the schemas and the DuckDB load
     kinds = dict(zip(PARQUET_FILES, ("metrics", "traces", "logs"), strict=True))
     rows = {
-        name: int(parquet.read_checked(data, kinds[name], name).num_rows)
-        for name, data in loaded.parquet.items()
+        name: int(parquet.read_checked(content, kinds[name], name).num_rows)
+        for name, content in data.parquet.items()
     }
     rows |= {
-        "alerts.json": len(loaded.alerts),
-        "changes.json": len(loaded.changes),
-        "status.json": len(loaded.status),
-        "topology.json": len(loaded.topology),
+        "alerts.json": len(data.alerts),
+        "changes.json": len(data.changes),
+        "status.json": len(data.status),
+        "topology.json": len(data.topology),
     }
-    sizes = {name: len(data) for name, data in loaded.parquet.items()}
+    sizes = {name: len(content) for name, content in data.parquet.items()}
     return SnapshotSummary(meta=loaded.meta, case=loaded.case, rows=rows, bytes=sizes)

@@ -22,11 +22,12 @@ they can reach a model through the MCP server (slice 8).
 import hashlib
 import json
 import os
+import re
 import secrets
 import shutil
 import stat
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass, field, fields
+from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Final
@@ -41,7 +42,12 @@ from faultline.domain.errors import SnapshotError
 from faultline.observability.logging import get_logger
 from faultline.security.redaction import redactor
 from faultline.telemetry.metric_catalog import SPAN_METRICS_FLUSH_INTERVAL, STEP, catalog_sha256
-from faultline.telemetry.reference import investigable, reference_window
+from faultline.telemetry.reference import (
+    INCIDENT_ALERTS,
+    data_windows,
+    investigable,
+    reference_window,
+)
 from faultline.telemetry.snapshot import parquet
 from faultline.telemetry.snapshot.format import (
     ALERTS_FILE,
@@ -53,9 +59,11 @@ from faultline.telemetry.snapshot.format import (
     MANIFEST_FILES,
     META_FILE,
     METRICS_FILE,
+    MIN_HISTORY,
     STATUS_FILE,
     TOPOLOGY_FILE,
     TRACES_FILE,
+    DataMeta,
     SnapshotCase,
     SnapshotExtents,
     SnapshotMeta,
@@ -73,6 +81,7 @@ from faultline.telemetry.types import (
 log = get_logger(__name__)
 
 _SNAPSHOT_ID: Final[TypeAdapter[str]] = TypeAdapter(SafeId)
+_FINGERPRINT: Final = re.compile(r"[0-9a-f]{16}")
 PARQUET_FILES: Final = (METRICS_FILE, TRACES_FILE, LOGS_FILE)
 # Size caps, checked with fstat before reading and again while reading. The first real recording
 # (slice 7) measures actual sizes; these leave a wide margin over the 2 h 30 min estimate.
@@ -96,12 +105,16 @@ class SnapshotContents:
     topology: Sequence[TopologyEdge] = ()
 
 
-@dataclass(frozen=True, kw_only=True)
+@dataclass(frozen=True)
 class SnapshotData:
-    """What the agent side may see of a verified snapshot: the manifest, the parsed small data
-    files and the verified bytes of the Parquet files. No case (ADR 0010)."""
+    """What the agent side may see of a verified snapshot: the data part of the manifest, the
+    parsed small data files and the verified bytes of the Parquet files. No case, no recording
+    time and no hash of the case (ADR 0010; security and evaluation reviews, 2026-10-17)."""
 
-    meta: SnapshotMeta
+    meta: DataMeta
+    # The sha256 of `meta` and of the data files' hashes: the replay cache's identity, which
+    # changes with anything the backend reads and with nothing else.
+    identity: str
     parquet: Mapping[str, bytes] = field(repr=False)
     alerts: tuple[Alert, ...] = ()
     changes: tuple[ChangeEvent, ...] = ()
@@ -109,37 +122,69 @@ class SnapshotData:
     topology: tuple[TopologyEdge, ...] = ()
 
 
-@dataclass(frozen=True, kw_only=True)
-class LoadedSnapshot(SnapshotData):
-    """A verified snapshot with its case, for the evaluation side."""
+@dataclass(frozen=True)
+class LoadedSnapshot:
+    """A verified snapshot, its case and its whole manifest, for the evaluation side. The data is
+    a separate object, so nothing that carries the case can stand in for it (security review,
+    2026-10-17)."""
 
     case: SnapshotCase
+    meta: SnapshotMeta
+    data: SnapshotData
+
+
+def alert_extents(alert_start: datetime) -> SnapshotExtents:
+    """The extents of a snapshot anchored at an alert: every limit from the alert alone, by the
+    agent side's own rule (`telemetry.reference`, ADR 0010)."""
+    metrics, events = data_windows(alert_start)
+    return SnapshotExtents(metrics=metrics, events=events, topology=reference_window(alert_start))
 
 
 def case_extents(case: SnapshotCase, alerts: Sequence[Alert]) -> SnapshotExtents:
-    """The extents of a snapshot of `case`. The service graph's window is the reference window
-    of the case's alert, by the agent side's own rule (ADR 0010). Refused: no alert named, an
-    alert that cannot start an investigation, or a reference window that reaches the injection
-    or a decoy, or lies outside the recorded events."""
-    if case.trigger_alert is None:
+    """The extents of a snapshot of `case`, from its alert. Refused, so the case is counted as
+    not recorded rather than recorded with a hint: no alert named; one that is not among the
+    alerts or not one of Faultline's incident rules; an alert that started before T0, or not
+    more than 5 minutes before the incident's end (the data would show the recovery); a
+    reference window that reaches the injection (an alert more than 12 minutes after T0); case
+    windows that do not fit the alert's extents; a history that does not start 2 h before T0.
+    With the default control window, the reference window's limit is the one that binds: the
+    15 minutes of margin are never short."""
+    named = case.trigger_alert
+    if named is None:
         raise SnapshotError(f"snapshot {case.case_id}: the case names no alert to investigate")
-    found = [alert for alert in investigable(alerts) if alert.fingerprint == case.trigger_alert]
+    found = [
+        alert
+        for alert in alerts
+        if (alert.fingerprint, alert.starts_at) == (named.fingerprint, named.starts_at)
+        and alert.name in INCIDENT_ALERTS
+    ]
     if not found:
-        raise SnapshotError(f"snapshot {case.case_id}: the case's alert is not among its alerts")
-    reference = reference_window(found[0].starts_at)
-    if reference.end > min((case.t0, *case.decoy_times)):
         raise SnapshotError(
-            f"snapshot {case.case_id}: the alert's reference window reaches the injection or a"
-            " decoy, so it is not a fault-free baseline"
+            f"snapshot {case.case_id}: the case's alert is not one of its incident alerts"
         )
-    try:
-        return SnapshotExtents(
-            metrics=case.windows.history, events=case.windows.event_window, topology=reference
-        )
-    except ValidationError as error:
-        raise SnapshotError(
-            f"snapshot {case.case_id}: the alert's reference window lies outside the events"
-        ) from error
+    start = found[0].starts_at
+    extents = alert_extents(start)
+    windows = case.windows
+    problems = [
+        (start < case.t0, "the case's alert started before T0"),
+        (
+            extents.events.end >= windows.incident.end,
+            "the case's alert did not start more than 5 minutes before the incident's end, so the"
+            " data would show the recovery",
+        ),
+        (extents.topology.end > case.t0, "the alert's reference window reaches the injection"),
+        (
+            windows.control.start < extents.events.start,
+            "the control window starts before the alert's events (the alert came more than 15"
+            " minutes after T0)",
+        ),
+        (windows.history != extents.metrics, "the case's history is not the alert's series"),
+        (extents.metrics.start > case.t0 - MIN_HISTORY, "less than 2 h of history before T0"),
+    ]
+    for failed, reason in problems:
+        if failed:
+            raise SnapshotError(f"snapshot {case.case_id}: {reason}")
+    return extents
 
 
 def snapshot_dir(cases_dir: Path, snapshot_id: str) -> Path:
@@ -156,6 +201,7 @@ def write_snapshot(
     ok_trace_sample_pct: int,
     max_bytes: int | None = None,
     faultline_commit: str | None = None,
+    alert_rules_sha256: str | None = None,
 ) -> SnapshotMeta:
     """Write a new snapshot. Spans are whole traces: a span may start outside the event window
     when another span of its trace starts inside it (M1 slice 7, ADR 0006). With `max_bytes`, a
@@ -177,17 +223,22 @@ def write_snapshot(
     step = STEP.total_seconds()
     if any((point.ts - EPOCH).total_seconds() % step for entry in series for point in entry.points):
         raise SnapshotError("series points must lie on the catalog grid")
-    events = case.windows.event_window
+    extents = case_extents(case, contents.alerts)
+    events = extents.events
     _check_traces_inside(spans, events)
     _check_inside("log", [record.ts for record in logs], events)
     _check_inside("alert", [alert.starts_at for alert in contents.alerts], events)
-    history = case.windows.history
+    history = extents.metrics
     outside = [
-        c for c in contents.changes if c.ts_earliest >= history.end or c.ts_latest < history.start
+        c
+        for c in contents.changes
+        if not history.start <= c.ts_latest <= history.end or c.observed_at > history.end
     ]
-    if outside:
-        raise SnapshotError(f"{len(outside)} change(s) do not overlap the history window")
-    extents = case_extents(case, contents.alerts)
+    if outside:  # an agent at "now" has not seen a change that ends, or is observed, later
+        raise SnapshotError(
+            f"{len(outside)} change(s) do not end inside the history window or were observed"
+            " after it"
+        )
 
     files = {
         CASE_FILE: _yaml(case.model_dump(mode="json")),
@@ -225,6 +276,7 @@ def write_snapshot(
         ok_trace_sample_pct=ok_trace_sample_pct,
         tool_versions={"faultline": __version__, "pyarrow": parquet.PYARROW_VERSION},
         faultline_commit=faultline_commit,
+        alert_rules_sha256=alert_rules_sha256,
         extents=extents,
         # Hashes of the bytes in memory, not of files read back (review of slice 7, finding 7).
         files={name: hashlib.sha256(data).hexdigest() for name, data in files.items()},
@@ -240,7 +292,7 @@ def load_snapshot_data(cases_dir: Path, snapshot_id: str) -> SnapshotData:
     opens `case.yaml` (ADR 0010). Each file is read once; the checks and the parsers see the same
     bytes."""
     checked = _checked_id(snapshot_id)
-    return _parse_data(checked, _read_snapshot_files(cases_dir, checked, DATA_FILES))
+    return _parse_data(checked, _read_snapshot_files(cases_dir, checked, DATA_FILES))[1]
 
 
 def load_snapshot(cases_dir: Path, snapshot_id: str) -> LoadedSnapshot:
@@ -248,32 +300,56 @@ def load_snapshot(cases_dir: Path, snapshot_id: str) -> LoadedSnapshot:
     this snapshot and give the extents `meta.json` records."""
     checked = _checked_id(snapshot_id)
     files = _read_snapshot_files(cases_dir, checked, MANIFEST_FILES)
-    data = _parse_data(checked, files)
-    if hashlib.sha256(files[CASE_FILE]).hexdigest() != data.meta.files[CASE_FILE]:
+    meta, data = _parse_data(checked, files)
+    if hashlib.sha256(files[CASE_FILE]).hexdigest() != meta.files[CASE_FILE]:
         raise SnapshotError(f"snapshot {checked}: {CASE_FILE} does not match its manifest")
     case = _parse(SnapshotCase, _load_yaml(files[CASE_FILE], CASE_FILE), checked, CASE_FILE)
     if case.case_id != checked:
         raise SnapshotError(f"snapshot {checked}: {CASE_FILE} names another case")
-    if case_extents(case, data.alerts) != data.meta.extents:
+    if case_extents(case, data.alerts) != meta.extents:
         raise SnapshotError(f"snapshot {checked}: the extents in {META_FILE} differ from the case")
-    return LoadedSnapshot(case=case, **{f.name: getattr(data, f.name) for f in fields(data)})
+    return LoadedSnapshot(case=case, meta=meta, data=data)
 
 
-def _parse_data(checked: str, files: Mapping[str, bytes]) -> SnapshotData:
+def _parse_data(checked: str, files: Mapping[str, bytes]) -> tuple[SnapshotMeta, SnapshotData]:
+    """The whole manifest, for the evaluation side, and the agent side's data."""
     meta = _parse(SnapshotMeta, _load_json(files[META_FILE], META_FILE), checked, META_FILE)
     if meta.snapshot_id != checked:
         raise SnapshotError(f"snapshot {checked}: {META_FILE} names another snapshot")
     for name in DATA_FILES:
         if hashlib.sha256(files[name]).hexdigest() != meta.files[name]:
             raise SnapshotError(f"snapshot {checked}: {name} does not match its manifest")
-    return SnapshotData(
-        meta=meta,
+    alerts = _parse_list(Alert, files, checked, ALERTS_FILE)
+    _check_alerts_and_extents(checked, meta.extents, alerts)
+    view = meta.data_meta()
+    identity = {
+        "meta": view.model_dump(mode="json"),
+        "files": {n: meta.files[n] for n in DATA_FILES},
+    }
+    return meta, SnapshotData(
+        meta=view,
+        identity=hashlib.sha256(_json(identity)).hexdigest(),
         parquet={name: files[name] for name in PARQUET_FILES},
-        alerts=_parse_list(Alert, files, checked, ALERTS_FILE),
+        alerts=alerts,
         changes=_parse_list(ChangeEvent, files, checked, CHANGES_FILE),
         status=_parse_list(UpstreamStatus, files, checked, STATUS_FILE),
         topology=_parse_list(TopologyEdge, files, checked, TOPOLOGY_FILE),
     )
+
+
+def _check_alerts_and_extents(
+    checked: str, extents: SnapshotExtents, alerts: tuple[Alert, ...]
+) -> None:
+    """The agent side's own check, without the case (security review, 2026-10-17): every
+    fingerprint is one Alertmanager could write, every alert started inside the events, and the
+    extents are those of one of the snapshot's alerts, so a widened extent cannot turn a refusal
+    into an empty answer that reads as evidence of absence."""
+    if any(_FINGERPRINT.fullmatch(alert.fingerprint) is None for alert in alerts):
+        raise SnapshotError(f"snapshot {checked}: {ALERTS_FILE} holds an invalid fingerprint")
+    if any(not extents.events.start <= a.starts_at <= extents.events.end for a in alerts):
+        raise SnapshotError(f"snapshot {checked}: {ALERTS_FILE} holds an alert outside the events")
+    if extents not in [alert_extents(alert.starts_at) for alert in investigable(alerts)]:
+        raise SnapshotError(f"snapshot {checked}: the extents follow none of its alerts")
 
 
 def file_sha256(path: Path) -> str:

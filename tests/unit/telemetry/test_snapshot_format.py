@@ -2,6 +2,7 @@
 
 import json
 import shutil
+from datetime import timedelta
 from pathlib import Path
 
 import duckdb
@@ -11,8 +12,13 @@ from pydantic import ValidationError
 from faultline.domain.errors import SnapshotError
 from faultline.security.redaction import REDACTION_VERSION
 from faultline.telemetry.metric_catalog import catalog_sha256
-from faultline.telemetry.snapshot.format import DATA_FILES, META_FILE, SnapshotMeta
-from faultline.telemetry.snapshot.store import file_sha256, load_snapshot, write_snapshot
+from faultline.telemetry.snapshot.format import DATA_FILES, META_FILE, DataMeta, SnapshotMeta
+from faultline.telemetry.snapshot.store import (
+    file_sha256,
+    load_snapshot,
+    load_snapshot_data,
+    write_snapshot,
+)
 from tests.fixtures import synthetic_snapshot as fixture
 
 COMMITTED = fixture.SNAPSHOTS_DIR
@@ -71,6 +77,21 @@ def test_manifest_records_catalog_step_redaction_and_sampling() -> None:
     assert set(meta.tool_versions) == {"faultline", "pyarrow"}
 
 
+def test_the_agent_side_sees_neither_the_recording_time_nor_the_manifest() -> None:
+    """`recorded_at` follows T0 by minutes, and the manifest's hash of `case.yaml` can be
+    reversed with a dictionary of plausible cases (security and evaluation reviews,
+    2026-10-17)."""
+    loaded = load_snapshot(COMMITTED, fixture.SNAPSHOT_ID)
+    data = load_snapshot_data(COMMITTED, fixture.SNAPSHOT_ID)
+    assert data == loaded.data
+    assert set(DataMeta.model_fields) == {
+        "snapshot_id", "metric_catalog_sha256", "metric_step_s", "span_metrics_flush_interval_s",
+        "redaction_version", "ok_trace_sample_pct", "extents",
+    }  # fmt: skip
+    assert data.meta == loaded.meta.data_meta()
+    assert loaded.meta.recorded_at.isoformat() not in repr(data)
+
+
 @pytest.mark.parametrize("name", DATA_FILES)
 def test_any_changed_file_fails_the_manifest(written: Path, name: str) -> None:
     path = written / fixture.SNAPSHOT_ID / name
@@ -106,6 +127,19 @@ def test_meta_naming_another_snapshot_is_refused(tmp_path: Path) -> None:
     shutil.copytree(COMMITTED / fixture.SNAPSHOT_ID, tmp_path / "other-id")
     with pytest.raises(SnapshotError, match="another snapshot"):
         load_snapshot(tmp_path, "other-id")
+
+
+def test_a_change_observed_after_the_data_ends_is_refused(tmp_path: Path) -> None:
+    """An agent at the replay's "now" has not seen it yet (evaluation review, 2026-10-17)."""
+    contents = fixture.contents()
+    first = contents.changes[0]
+    late = first.model_copy(update={"observed_at": fixture.REPLAY_NOW + timedelta(seconds=1)})
+    bad = type(contents)(**{**contents.__dict__, "changes": [late, *contents.changes[1:]]})
+    with pytest.raises(SnapshotError, match="observed after it"):
+        write_snapshot(
+            tmp_path, bad, recorded_at=fixture.RECORDED_AT, redaction_version="1",
+            ok_trace_sample_pct=10,
+        )  # fmt: skip
 
 
 def test_rows_outside_their_window_are_refused(tmp_path: Path) -> None:

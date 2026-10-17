@@ -13,7 +13,7 @@ first-chunk ratio means nothing here. `test_exporter.py` tests the guard.
 """
 
 import functools
-from datetime import datetime, timedelta
+from datetime import datetime
 from pathlib import Path
 
 import pytest
@@ -23,8 +23,7 @@ from faultline.domain.base import TimeWindow
 from faultline.domain.calls import AnyToolCall, ToolCall
 from faultline.domain.contracts import Alert, Severity
 from faultline.telemetry.live import jaeger
-from faultline.telemetry.metric_catalog import STEP, align
-from faultline.telemetry.reference import reference_window
+from faultline.telemetry.reference import data_windows, reference_window
 from faultline.telemetry.replay.backend import ReplayBackend
 from faultline.telemetry.snapshot import exporter
 from faultline.telemetry.snapshot.exporter import ExportOptions, record_snapshot
@@ -58,7 +57,9 @@ def _window(start: str, end: str) -> dict[str, str]:
 # from 18:07:15 to 18:13:45, flag changes at 18:08:46 and 18:13:46. `productCatalogFailure` was
 # turned on at 18:08:45. The case below is cut to fit the data, not to label anything: its alert,
 # at 18:26, puts the reference window (17:54 to 18:14, ADR 0010) over the recorded traces, so the
-# service graph is not empty, and its event window covers every call.
+# service graph is not empty, and the events' range (17:39 to 18:31) covers every call. The
+# recorder takes the data up to 5 minutes after the alert and refuses a case whose incident does
+# not outlast it, so the incident runs to 18:32; the history is the catalog series' extent.
 REC_T0 = _at("18:14:00")
 REC_ALERT = Alert(
     fingerprint="0123456789abcdef", name="FaultlineErrorRatioHigh", severity=Severity.SEV3,
@@ -66,11 +67,11 @@ REC_ALERT = Alert(
     starts_at=_at("18:26:00"), source="alertmanager",
 )  # fmt: skip
 REC_WINDOWS = SnapshotWindows(
-    history=align(TimeWindow(start=REC_T0 - timedelta(hours=2), end=_at("18:30:00")), STEP),
+    history=data_windows(REC_ALERT.starts_at)[0],
     control=TimeWindow(start=_at("17:50:00"), end=_at("18:12:40")),
-    incident=TimeWindow(start=_at("18:12:40"), end=_at("18:30:00")),
+    incident=TimeWindow(start=_at("18:12:40"), end=_at("18:32:00")),
 )
-REC_NOW = _at("18:31:00")
+REC_NOW = _at("18:32:00")  # 30 s of settling after the data's end
 
 
 def _recorded_calls(trace_id: str, entry: tuple[str, str]) -> dict[str, AnyToolCall]:
@@ -125,7 +126,7 @@ async def test_every_v1_tool_identical_on_the_recorded_demo(tmp_path: Path) -> N
             live, demo.alertmanager(), case, tmp_path, now=REC_NOW, options=NO_GUARD
         )
         replay = ReplayBackend.open(tmp_path, case.case_id)
-        spans = await replay.find_spans(REC_WINDOWS.event_window, limit=1000)
+        spans = await replay.find_spans(replay.snapshot.meta.extents.events, limit=1000)
         assert spans, "the recording's kept traces reached the snapshot"
         root = next(span for span in spans if span.parent_span_id is None)
         calls = _recorded_calls(root.trace_id, (root.service, root.operation))
@@ -162,7 +163,7 @@ async def test_synthetic_round_trip_is_identical_and_loses_nothing(
         exported = ReplayBackend.open(tmp_path, synthetic.SNAPSHOT_ID)
         calls = {name: CALLS.validate_python(payload) for name, payload in TOOL_CALLS.items()}
         compare = functools.partial(
-            parity.compare, alert_start=synthetic.ALERT_STARTS_AT, now=synthetic.INCIDENT_END
+            parity.compare, alert_start=synthetic.ALERT_STARTS_AT, now=synthetic.REPLAY_NOW
         )
         live_vs_exported = await compare(calls, live, exported)
         reference = ReplayBackend.open(synthetic.SNAPSHOTS_DIR, synthetic.SNAPSHOT_ID)
@@ -180,6 +181,7 @@ async def test_synthetic_round_trip_is_identical_and_loses_nothing(
     split = [r for r in demo.requests if r.url.path.endswith("/api/v3/traces")]
     assert len(split) > len({r.url.params["query.serviceName"] for r in split}) * 42
     loaded = load_snapshot(tmp_path, synthetic.SNAPSHOT_ID)
-    assert loaded.meta.redaction_version == "3"
-    assert len(loaded.changes) == len(original.changes)
-    assert [a.fingerprint for a in loaded.alerts] == [a.fingerprint for a in original.alerts]
+    assert loaded.case == original.case
+    assert loaded.data.meta.redaction_version == "3"
+    assert len(loaded.data.changes) == len(original.changes)
+    assert [a.fingerprint for a in loaded.data.alerts] == [a.fingerprint for a in original.alerts]

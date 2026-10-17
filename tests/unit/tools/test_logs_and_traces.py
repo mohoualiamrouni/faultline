@@ -16,6 +16,7 @@ from faultline.tools.budget import estimate_tokens, fit_to_budget
 from faultline.tools.catalog import default_registry
 from faultline.tools.catalog.traces import TREE_SPANS, origins, tree_selection
 from faultline.tools.evidence import InMemoryEvidenceSink
+from tests.fixtures import synthetic_snapshot as fixture
 from tests.unit.tools.conftest import T0, TOOL_CALLS, call, make_context, window
 from tests.unit.tools.fakes import FakeBackend
 
@@ -110,6 +111,25 @@ async def test_templates_do_not_depend_on_backend_order() -> None:
     first = await run(forward, payload)
     assert await run(backward, payload) == first
     assert await run(Unsorted(logs=records), payload) == first
+
+
+async def test_traces_get_keeps_the_spans_that_start_in_the_events_range() -> None:
+    """A replayed trace is whole and may hold spans after "now", and live Jaeger may hold spans
+    the snapshot never recorded: both modes keep the same ones (security review, 2026-10-17)."""
+    root = span(7, 0, None)
+    after_now = fixture.REPLAY_NOW + timedelta(seconds=5)
+    late = span(7, 2, 0).model_copy(update={"start_ts": after_now})
+    early = span(7, 3, 0).model_copy(update={"start_ts": T0 - timedelta(hours=1)})
+    backend = FakeBackend(spans=[root, span(7, 1, 0), late, early])
+    digest, full = await run(backend, {"tool": "traces.get", "trace_id": root.trace_id})
+    assert digest.splitlines()[0].endswith(
+        ": 2 span(s); 2 span(s) start outside 2026-09-27T11:15:00Z..2026-09-27T12:07:00Z"
+    )
+    assert json.loads(full)["outside_window"] == 2
+    only_late = FakeBackend(spans=[late])
+    digest, _ = await run(only_late, {"tool": "traces.get", "trace_id": root.trace_id})
+    outside = "start outside 2026-09-27T11:15:00Z..2026-09-27T12:07:00Z"
+    assert digest.splitlines()[0].endswith(f": not found; 1 span(s) {outside}")
 
 
 def test_origins_are_errors_without_error_children() -> None:

@@ -14,7 +14,7 @@ from faultline.telemetry.types import ChangeEvent
 from faultline.tools import digests as fmt
 from faultline.tools import untrusted
 from faultline.tools.digests import Digest
-from faultline.tools.registry import JsonObject, ToolContext
+from faultline.tools.registry import Bounds, JsonObject, ToolContext
 
 
 def _change_json(change: ChangeEvent, rules: Redactor) -> JsonObject:
@@ -35,6 +35,8 @@ def when(earliest: str, latest: str) -> str:
 
 
 class Recent:
+    bounds: Bounds = "investigation"
+
     def query_window(self, call: ChangesRecent, context: ToolContext) -> TimeWindow:
         return call.window
 

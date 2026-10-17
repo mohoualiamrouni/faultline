@@ -11,15 +11,17 @@ A snapshot is a directory `<cases_dir>/<case_id>/` with these files:
 - the data the agent side reads: `metrics.parquet`, `traces.parquet`, `logs.parquet` (SPEC 5.5
   columns, `parquet.py`), `alerts.json`, `changes.json`, `status.json`, `topology.json`.
 
-Windows of the case (REFERENCES 15 and 21):
-- `history`: the catalog series only; starts at least `MIN_HISTORY` (2 h) before T0, so a
-  forecasting model has a real context window (M6).
+Windows of the case (REFERENCES 15 and 21), all on the evaluation side:
+- `history`: the catalog series' extent, from 2 h 15 min before the case's alert; it starts at
+  least `MIN_HISTORY` (2 h) before T0, so a forecasting model has a real context window (M6).
 - `control`: a fault-free window, disjoint from the incident and ending before the injection and
   every decoy change; localization compares it with the incident (Nezha).
-- `incident`: contains T0.
-Traces, logs, changes and alerts cover `control.start` to `incident.end` (`event_window`). The
-service graph covers the reference window of the case's alert (`telemetry.reference`), which the
-agent side derives from the alert alone.
+- `incident`: contains T0, and may end after the recorded data, which stops 5 minutes after the
+  case's alert while the fault is still on: evaluation code cuts it at `extents.events.end`.
+The data's extents come from the case's alert, never from these windows (ADR 0010,
+`telemetry.reference`): traces, logs and alerts from 47 minutes before it, everything up to
+5 minutes after it, and the service graph over its reference window. The agent side reads
+`DataMeta`, the part of `meta.json` that says nothing of the case or of when it was recorded.
 """
 
 from datetime import datetime, timedelta
@@ -61,6 +63,14 @@ Sha256 = Annotated[str, Field(pattern=r"^[0-9a-f]{64}$")]
 Fingerprint = Annotated[str, Field(pattern=r"^[0-9a-f]{16}$")]  # as Alertmanager writes it
 
 
+class TriggerAlert(Contract):
+    """The alert a case's investigation starts from. One label set can fire twice, so the start
+    is part of its identity (evaluation review, 2026-10-17)."""
+
+    fingerprint: Fingerprint
+    starts_at: UtcDatetime
+
+
 class SnapshotWindows(Contract):
     history: TimeWindow
     control: TimeWindow
@@ -89,9 +99,9 @@ class SnapshotCase(Contract):
     windows: SnapshotWindows
     decoy_times: tuple[UtcDatetime, ...] = ()
     scenario: dict[str, str] = Field(default_factory=dict)
-    # The alert whose start sets the investigation's windows (ADR 0010): the first one that
-    # started after T0, chosen when recording. None until then.
-    trigger_alert: Fingerprint | None = None
+    # The alert whose start sets the investigation's windows and the data's extents (ADR 0010):
+    # the first incident alert that started from T0, chosen when recording. None until then.
+    trigger_alert: TriggerAlert | None = None
     label: CaseLabel | None = None
 
     @model_validator(mode="after")
@@ -103,9 +113,12 @@ class SnapshotCase(Contract):
         )
         if history.start > self.t0 - MIN_HISTORY:
             raise ValueError("history must start at least 2 h before T0")
-        for name, window in (("control", control), ("incident", incident)):
-            if window.start < history.start or window.end > history.end:
-                raise ValueError(f"the {name} window must lie inside the history window")
+        if control.start < history.start or control.end > history.end:
+            raise ValueError("the control window must lie inside the history window")
+        # The recorded data may end while the fault is still on (ADR 0010: 5 minutes after the
+        # case's alert), so only the incident's start and T0 must lie inside the history.
+        if incident.start < history.start or self.t0 > history.end:
+            raise ValueError("the incident's start and T0 must lie inside the history window")
         if control.end > incident.start:
             raise ValueError("the control window must end before the incident window starts")
         if control.end > min((self.t0, *self.decoy_times)):
@@ -120,11 +133,12 @@ class SnapshotCase(Contract):
 
 
 class SnapshotExtents(Contract):
-    """What the snapshot's data covers: the limits of the replay backend, which needs no case."""
+    """What the snapshot's data covers, from the case's alert alone (ADR 0010): the limits of the
+    replay backend, which needs no case."""
 
-    metrics: TimeWindow  # catalog series and changes (the case's history window)
-    events: TimeWindow  # traces, logs and alerts (the case's event window)
-    topology: TimeWindow  # the service graph: the reference window of the case's alert
+    metrics: TimeWindow  # catalog series and changes: A - 2 h 15 min to A + 5 min
+    events: TimeWindow  # traces, logs and alerts: A - 47 min to A + 5 min
+    topology: TimeWindow  # the service graph: the alert's reference window
 
     @model_validator(mode="after")
     def _nested(self) -> Self:
@@ -152,6 +166,9 @@ class SnapshotMeta(Contract):
     # The Faultline commit that recorded the snapshot (owner, 2026-10-17): `snapshot record`
     # refuses a checkout whose tracked files differ from it. None for generated fixtures.
     faultline_commit: Annotated[str, Field(pattern=r"^[0-9a-f]{40}$")] | None = None
+    # The sha256 of the Prometheus alert rules that chose the case's alert (evaluation review,
+    # 2026-10-17); None for generated fixtures.
+    alert_rules_sha256: Sha256 | None = None
     extents: SnapshotExtents
     files: dict[str, Sha256]
 
@@ -160,3 +177,20 @@ class SnapshotMeta(Contract):
         if set(self.files) != set(MANIFEST_FILES):
             raise ValueError(f"the manifest must list exactly {sorted(MANIFEST_FILES)}")
         return self
+
+    def data_meta(self) -> "DataMeta":
+        return DataMeta.model_validate(self.model_dump(include=set(DataMeta.model_fields)))
+
+
+class DataMeta(Contract):
+    """The part of `meta.json` the agent side reads (security and evaluation reviews,
+    2026-10-17). Not the recording time, which follows T0 by minutes, nor the manifest, whose
+    `case.yaml` hash a dictionary of plausible cases would reverse."""
+
+    snapshot_id: SafeId
+    metric_catalog_sha256: Sha256
+    metric_step_s: Annotated[int, Field(gt=0)]
+    span_metrics_flush_interval_s: Annotated[int, Field(gt=0)]
+    redaction_version: Annotated[str, Field(pattern=r"^[1-9][0-9]*$")]
+    ok_trace_sample_pct: Annotated[int, Field(ge=0, le=100)]
+    extents: SnapshotExtents

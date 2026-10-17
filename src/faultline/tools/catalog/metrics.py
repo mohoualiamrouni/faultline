@@ -27,7 +27,7 @@ from faultline.telemetry.types import SeriesPoint
 from faultline.tools import digests as fmt
 from faultline.tools import stats
 from faultline.tools.digests import Digest
-from faultline.tools.registry import JsonObject, ToolContext
+from faultline.tools.registry import Bounds, JsonObject, ToolContext
 from faultline.tools.windows import cover
 
 BASELINE_SPAN: Final = timedelta(minutes=30)
@@ -115,6 +115,8 @@ def _f(value: JsonValue) -> float | None:
 
 
 class ServiceKpis:
+    bounds: Bounds = "investigation"
+
     def query_window(self, call: MetricsServiceKpis, context: ToolContext) -> TimeWindow:
         return cover(_baseline_before(call.window, context), call.window)
 
@@ -155,6 +157,8 @@ class ServiceKpis:
 
 
 class Compare:
+    bounds: Bounds = "investigation"
+
     def query_window(self, call: MetricsCompare, context: ToolContext) -> TimeWindow:
         return cover(call.baseline, call.window)
 
@@ -202,6 +206,8 @@ class Compare:
 
 
 class TopAnomalies:
+    bounds: Bounds = "investigation"
+
     def query_window(self, call: MetricsTopAnomalies, context: ToolContext) -> TimeWindow:
         return cover(_baseline_before(call.window, context), call.window)
 

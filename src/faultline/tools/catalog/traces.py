@@ -33,7 +33,7 @@ from faultline.telemetry.types import SpanRecord
 from faultline.tools import digests as fmt
 from faultline.tools import untrusted
 from faultline.tools.digests import Digest
-from faultline.tools.registry import JsonObject, ToolContext
+from faultline.tools.registry import Bounds, JsonObject, ToolContext
 from faultline.tools.windows import cover
 
 MAX_SPANS: Final = 1000
@@ -123,6 +123,8 @@ def _texts(entry: JsonObject, *keys: str) -> list[JsonValue]:
 
 
 class ErrorHotspots:
+    bounds: Bounds = "events"
+
     def query_window(self, call: TracesErrorHotspots, context: ToolContext) -> TimeWindow:
         return call.window
 
@@ -218,6 +220,8 @@ def self_time_shares(
 
 
 class LatencyBreakdown:
+    bounds: Bounds = "events"
+
     def query_window(self, call: TracesLatencyBreakdown, context: ToolContext) -> TimeWindow:
         return cover(call.baseline, call.window)
 
@@ -276,8 +280,10 @@ class LatencyBreakdown:
 
 
 class Get:
+    bounds: Bounds = "events"
+
     def query_window(self, call: TracesGet, context: ToolContext) -> TimeWindow:
-        return context.bounds
+        return context.event_window
 
     async def fetch(
         self,
@@ -286,13 +292,23 @@ class Get:
         backend: TelemetryBackend,
         rules: Redactor,
     ) -> JsonObject:
-        spans = canonical(await backend.get_trace(call.trace_id))
-        return {"trace_id": call.trace_id, "spans": [_span_json(span, rules) for span in spans]}
+        """The trace's spans that start in the window, the events' range up to now (security
+        review, 2026-10-17): a replayed trace is whole and may hold spans after "now", and live
+        Jaeger may hold traces the snapshot never recorded, so both modes keep the same spans."""
+        found = canonical(await backend.get_trace(call.trace_id))
+        spans = [span for span in found if window.start <= span.start_ts <= window.end]
+        return {
+            "trace_id": call.trace_id,
+            "spans": [_span_json(span, rules) for span in spans],
+            "outside_window": len(found) - len(spans),
+        }
 
     def render(self, call: TracesGet, window: TimeWindow, result: JsonObject) -> Digest:
         spans = _objects(result["spans"])
+        outside = result["outside_window"]
+        note = f"; {outside} span(s) start outside {fmt.window(window)}" if outside else ""
         if not spans:
-            return Digest([f"traces.get trace_id={call.trace_id}: not found"])
+            return Digest([f"traces.get trace_id={call.trace_id}: not found{note}"])
         chosen = tree_selection(spans, TREE_SPANS)
         header = [
             f"traces.get trace_id={call.trace_id}: {len(spans)} span(s)"
@@ -300,7 +316,8 @@ class Get:
                 f", showing {len(chosen)} (every error path first)"
                 if len(chosen) < len(spans)
                 else ""
-            ),
+            )
+            + note,
             "indent = depth; service operation duration [error]",
         ]
         flagged = sum(_flagged(_texts(s, "service", "operation")) for _, s in chosen)

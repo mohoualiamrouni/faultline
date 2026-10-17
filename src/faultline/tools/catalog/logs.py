@@ -22,7 +22,7 @@ from faultline.telemetry.types import LogPage, LogRecord
 from faultline.tools import digests as fmt
 from faultline.tools import untrusted
 from faultline.tools.digests import Digest
-from faultline.tools.registry import JsonObject, ToolContext
+from faultline.tools.registry import Bounds, JsonObject, ToolContext
 from faultline.tools.templates import mine
 from faultline.tools.windows import cover
 
@@ -107,6 +107,8 @@ def _header_notes(lines_read: int, capped: bool, flagged: int) -> str:
 
 
 class Templates:
+    bounds: Bounds = "events"
+
     def query_window(self, call: LogsTemplates, context: ToolContext) -> TimeWindow:
         return call.window
 
@@ -150,6 +152,8 @@ class Templates:
 
 
 class NewTemplates:
+    bounds: Bounds = "events"
+
     def query_window(self, call: LogsNewTemplates, context: ToolContext) -> TimeWindow:
         return cover(call.baseline, call.window)
 
@@ -198,6 +202,8 @@ class NewTemplates:
 
 
 class Search:
+    bounds: Bounds = "events"
+
     def query_window(self, call: LogsSearch, context: ToolContext) -> TimeWindow:
         return call.window
 

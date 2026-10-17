@@ -1,12 +1,13 @@
 {
+ "alert_rules_sha256": null,
  "extents": {
   "events": {
-   "end": "2026-09-27T12:10:00Z",
-   "start": "2026-09-27T11:28:00Z"
+   "end": "2026-09-27T12:07:00Z",
+   "start": "2026-09-27T11:15:00Z"
   },
   "metrics": {
-   "end": "2026-09-27T12:10:00Z",
-   "start": "2026-09-27T10:00:00Z"
+   "end": "2026-09-27T12:07:00Z",
+   "start": "2026-09-27T09:47:00Z"
   },
   "topology": {
    "end": "2026-09-27T11:50:00Z",
@@ -15,14 +16,14 @@
  },
  "faultline_commit": null,
  "files": {
-  "alerts.json": "3c07cc9b6125f2349140f884176d8ac8575216617fbaedf6b8298f7b1d6e7bf4",
-  "case.yaml": "689228eee396212a130c7b055326c6f54a302fee08cc5e6ab5258bedb581c4a6",
+  "alerts.json": "6abf84f06679624960f6c29555b0e89dd2b57ee5ddcf1719bae4b37ecd087243",
+  "case.yaml": "12b9a8819d59cf35b82af94fecdf9ee4cb581bbcdacf14ce36f7da2e5e3182f8",
   "changes.json": "69981f8f5558d369d465fefe13fc493690e05cc998432732cee6490395de71ea",
-  "logs.parquet": "8c272ef057533e6ceddab7b9efc3ce6c900593761acc378cc573247c206893e0",
-  "metrics.parquet": "95bdaf502656e6dd371004fd4b0e556df2240b24fdda988f5e81f4a28488855a",
+  "logs.parquet": "bd71c555b75f71f1870a727ed27e27a6848769a5b7484173bc29d6e975eff9ff",
+  "metrics.parquet": "7965a47af1f3f20dad46204d0907fbf6f18ee9301733f25d27ebb7d81c883b9a",
   "status.json": "37517e5f3dc66819f61f5a7bb8ace1921282415f10551d2defa5c3eb0985b570",
   "topology.json": "e2ec147ef9d1e1d519119f21b6ef1e769299d3f8835978e13fd1f35b2cb0513e",
-  "traces.parquet": "c91925d7862dcc9fdd7ff610b8fd88e96c58081dc2dc30f327b7cd976e704c70"
+  "traces.parquet": "522a5e3714d890db40af5b59349738eb06a099ed055fc9622e65c17503281c12"
  },
  "format_version": "2",
  "metric_catalog_sha256": "85142a01616100dbfcea3912c87462c58985a6405cc59ce596214944c1fcf40c",

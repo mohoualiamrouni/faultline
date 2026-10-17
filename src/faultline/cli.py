@@ -405,9 +405,13 @@ def snapshot_verify(snapshot_id: str) -> None:
     for name in ("history", "control", "incident"):
         window = getattr(windows, name)
         typer.echo(f"  {name}: {window.start.isoformat()} to {window.end.isoformat()}")
-    reference = summary.meta.extents.topology
-    typer.echo(f"  alert {summary.case.trigger_alert}: reference window"
-               f" {reference.start.isoformat()} to {reference.end.isoformat()}")  # fmt: skip
+    named, extents = summary.case.trigger_alert, summary.meta.extents
+    if named is not None:
+        series, events, graph = extents.metrics, extents.events, extents.topology
+        typer.echo(f"  alert {named.fingerprint} from {named.starts_at.isoformat()}: series"
+                   f" {series.start.isoformat()} to {series.end.isoformat()}, events from"
+                   f" {events.start.isoformat()}, reference window {graph.start.isoformat()} to"
+                   f" {graph.end.isoformat()}")  # fmt: skip
     for name, count in sorted(summary.rows.items()):
         size = summary.bytes.get(name)
         typer.echo(f"  {name}: {count} rows" + (f", {size} bytes" if size is not None else ""))

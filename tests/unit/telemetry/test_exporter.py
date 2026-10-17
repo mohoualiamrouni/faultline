@@ -15,7 +15,7 @@ from faultline.domain.contracts import Alert, Severity
 from faultline.domain.errors import SnapshotError
 from faultline.security.redaction import REDACTION_VERSION
 from faultline.telemetry.metric_catalog import STEP, align
-from faultline.telemetry.reference import reference_window
+from faultline.telemetry.reference import data_windows, reference_window
 from faultline.telemetry.replay.backend import ReplayBackend
 from faultline.telemetry.snapshot.exporter import (
     ExportOptions,
@@ -27,7 +27,12 @@ from faultline.telemetry.snapshot.exporter import (
     trigger_alert,
 )
 from faultline.telemetry.snapshot.format import MIN_HISTORY
-from faultline.telemetry.snapshot.store import SnapshotContents, load_snapshot, write_snapshot
+from faultline.telemetry.snapshot.store import (
+    SnapshotContents,
+    load_snapshot,
+    load_snapshot_data,
+    write_snapshot,
+)
 from faultline.telemetry.types import ChangeEvent, SpanRecord
 from tests.fixtures import synthetic_snapshot as synthetic
 from tests.fixtures.fake_demo import FakeDemo
@@ -120,31 +125,26 @@ async def _record(demo: FakeDemo, tmp_path: Path, **options: object) -> None:
         await live.aclose()
 
 
-async def test_an_incident_that_has_not_settled_is_refused(tmp_path: Path) -> None:
-    with pytest.raises(SnapshotError, match="wait until the last points"):
-        await _record(FakeDemo(), tmp_path, now=END + timedelta(seconds=10))
+async def test_data_that_has_not_settled_is_refused(tmp_path: Path) -> None:
+    """The data ends 5 minutes after the case's alert (ADR 0010); its last points need time."""
+    _, events = data_windows(ALERT.starts_at)
+    with pytest.raises(SnapshotError, match="record at least 30 s after that"):
+        await _record(FakeDemo(), tmp_path, now=events.end + timedelta(seconds=10))
     assert not (tmp_path / "c1").exists()
 
 
-async def test_a_history_off_the_grid_is_refused(tmp_path: Path) -> None:
+async def test_an_alert_too_late_to_see_the_fault_is_refused(tmp_path: Path) -> None:
+    """At A + 5 min the fault must still be on, or the data would show the recovery."""
+    late = _alert("FaultlineErrorRatioHigh", END - timedelta(minutes=4), "0123456789abcdef")
     demo = FakeDemo()
-    case = default_case("c1", T0, END, "3.1.0")
-    off = case.model_copy(
-        update={
-            "windows": case.windows.model_copy(
-                update={
-                    "history": TimeWindow(
-                        start=case.windows.history.start - timedelta(seconds=1),
-                        end=case.windows.history.end,
-                    )
-                }
-            )
-        }
-    )
+    demo.add_alert(late)
     live = demo.live_backend()
     try:
-        with pytest.raises(SnapshotError, match="catalog step"):
-            await record_snapshot(live, demo.alertmanager(), off, tmp_path, now=NOW)
+        with pytest.raises(SnapshotError, match="did not start more than 5 minutes before the"):
+            await record_snapshot(
+                live, demo.alertmanager(), default_case("c1", T0, END, "3.1.0"), tmp_path,
+                now=END + timedelta(minutes=5),
+            )  # fmt: skip
     finally:
         await live.aclose()
 
@@ -159,18 +159,57 @@ async def test_a_window_jaeger_has_partly_forgotten_is_refused(tmp_path: Path) -
     assert not (tmp_path / "c1").exists()
 
 
+async def test_a_change_observed_after_the_data_ends_is_not_recorded(tmp_path: Path) -> None:
+    """The feed as it stood at the replay's "now": a source that logs late would otherwise show
+    its change early (evaluation review, 2026-10-17)."""
+    _, events = data_windows(ALERT.starts_at)
+
+    def change(name: str, observed_at: datetime) -> ChangeEvent:
+        return ChangeEvent(
+            id=f"chg-{name}", kind="config", target=name, service="cart",
+            description=f"{name} changed", author=None, ts_earliest=T0, ts_latest=T0,
+            observed_at=observed_at,
+        )  # fmt: skip
+
+    demo = FakeDemo.from_contents(spans=_steady_spans())
+    demo.add_alert(ALERT)
+    live = demo.live_backend([change("on-time", events.end), change("late", events.end + STEP)])
+    try:
+        await record_snapshot(
+            live, demo.alertmanager(), default_case("c1", T0, END, "3.1.0"), tmp_path, now=NOW,
+            options=ExportOptions(),
+        )  # fmt: skip
+    finally:
+        await live.aclose()
+    assert [c.id for c in load_snapshot_data(tmp_path, "c1").changes] == ["chg-on-time"]
+
+
+def _steady_spans(**update: object) -> list[SpanRecord]:
+    """A trace every 10 s over the events the case's alert anchors."""
+    _, events = data_windows(ALERT.starts_at)
+    count = int((events.end - events.start) / timedelta(seconds=10))
+    return [
+        _span(i, events.start + timedelta(seconds=10 * i)).model_copy(update=update)
+        for i in range(count)
+    ]
+
+
 async def test_a_window_jaeger_holds_whole_is_recorded(tmp_path: Path) -> None:
-    control_start = T0 - timedelta(minutes=32)
-    spans = [_span(i, control_start + timedelta(seconds=10 * i)) for i in range(6 * 42)]
+    spans = _steady_spans()
     await _record(FakeDemo.from_contents(spans=spans), tmp_path, faultline_commit="ab" * 20)
     replay = ReplayBackend.open(tmp_path, "c1")
     assert replay.snapshot.meta.redaction_version == REDACTION_VERSION
-    assert replay.snapshot.meta.faultline_commit == "ab" * 20  # the recording code, in meta.json
     found = await replay.find_spans(replay.snapshot.meta.extents.events, limit=1000)
-    assert len(found) == 6 * 42
+    assert len(found) == len(spans)
     loaded = load_snapshot(tmp_path, "c1")  # the evaluation side's view
-    assert loaded.case.trigger_alert == ALERT.fingerprint
-    assert loaded.meta.extents.topology == reference_window(ALERT.starts_at)
+    assert loaded.meta.faultline_commit == "ab" * 20  # the recording code, in meta.json
+    named = loaded.case.trigger_alert
+    assert named is not None
+    assert (named.fingerprint, named.starts_at) == (ALERT.fingerprint, ALERT.starts_at)
+    metrics, events = data_windows(ALERT.starts_at)  # every extent from the alert alone
+    assert loaded.data.meta.extents.topology == reference_window(ALERT.starts_at)
+    assert (loaded.data.meta.extents.metrics, loaded.data.meta.extents.events) == (metrics, events)
+    assert loaded.case.windows.history == metrics
 
 
 WATCHDOG, RATIO = "FaultlineWatchdog", "FaultlineErrorRatioHigh"
@@ -232,7 +271,7 @@ def _write(tmp_path: Path, contents: SnapshotContents) -> None:
 
 
 def test_a_trace_may_reach_outside_the_event_window(tmp_path: Path) -> None:
-    events = synthetic.WINDOWS.event_window
+    events = synthetic.EVENTS_WINDOW
     inside = _span(1, events.start + timedelta(seconds=1))
     before = _span(2, events.start - timedelta(seconds=5)).model_copy(
         update={"trace_id": inside.trace_id}
@@ -242,23 +281,26 @@ def test_a_trace_may_reach_outside_the_event_window(tmp_path: Path) -> None:
 
 
 def test_a_trace_entirely_outside_the_event_window_is_refused(tmp_path: Path) -> None:
-    outside = _span(1, synthetic.WINDOWS.event_window.start - timedelta(seconds=5))
+    outside = _span(1, synthetic.EVENTS_WINDOW.start - timedelta(seconds=5))
     with pytest.raises(SnapshotError, match="no span inside the event window"):
         _write(tmp_path, _contents(spans=[outside]))
 
 
-def test_changes_must_overlap_the_history_window(tmp_path: Path) -> None:
-    history = synthetic.WINDOWS.history
-    straddling = ChangeEvent(
-        id="chg-straddle", kind="flag", target="f", service=None, description="d", author=None,
-        ts_earliest=history.end - timedelta(seconds=5),
-        ts_latest=history.end + timedelta(seconds=5),
-        observed_at=history.end + timedelta(seconds=6),
+def test_changes_must_end_inside_the_history_window(tmp_path: Path) -> None:
+    """An agent at "now" has not seen a change that ends later (ADR 0010)."""
+    history = synthetic.METRICS_WINDOW
+    ending = ChangeEvent(
+        id="chg-ending", kind="flag", target="f", service=None, description="d", author=None,
+        ts_earliest=history.end - timedelta(seconds=5), ts_latest=history.end,
+        observed_at=history.end,
     )  # fmt: skip
-    _write(tmp_path / "a", _contents(changes=[straddling]))
-    after = straddling.model_copy(update={"ts_earliest": history.end + timedelta(seconds=1)})
-    with pytest.raises(SnapshotError, match="do not overlap"):
-        _write(tmp_path / "b", _contents(changes=[after]))
+    _write(tmp_path / "a", _contents(changes=[ending]))
+    later = ending.model_copy(
+        update={"ts_latest": history.end + timedelta(seconds=5),
+                "observed_at": history.end + timedelta(seconds=6)}
+    )  # fmt: skip
+    with pytest.raises(SnapshotError, match="do not end inside the history window"):
+        _write(tmp_path / "b", _contents(changes=[later]))
 
 
 # Security review of slice 7 -------------------------------------------------------------------
@@ -282,13 +324,7 @@ def test_alert_names_and_services_are_stored_redacted() -> None:
 
 
 async def test_a_name_redaction_would_change_is_not_stored(tmp_path: Path) -> None:
-    control_start = T0 - timedelta(minutes=32)
-    spans = [
-        _span(i, control_start + timedelta(seconds=10 * i)).model_copy(
-            update={"service": "svc-jane.doe@example.com"}
-        )
-        for i in range(6 * 42)
-    ]
+    spans = _steady_spans(service="svc-jane.doe@example.com")
     with pytest.raises(SnapshotError, match="1 service, target or graph name"):
         await _record(FakeDemo.from_contents(spans=spans), tmp_path)
     assert not await asyncio.to_thread(lambda: list(tmp_path.iterdir()))

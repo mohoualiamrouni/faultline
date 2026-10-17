@@ -19,7 +19,7 @@ from faultline.domain.errors import (
 from faultline.llm.budgets import BudgetTracker
 from faultline.security.redaction import REDACTION_VERSION
 from faultline.telemetry.replay.backend import ReplayBackend
-from faultline.tools.catalog import default_registry
+from faultline.tools.catalog import HANDLERS, default_registry
 from faultline.tools.evidence import InMemoryEvidenceSink, canonical_bytes, sha256_hex
 from faultline.tools.registry import ToolContext, ToolRegistry
 from faultline.tools.windows import FUTURE_SKEW
@@ -173,6 +173,10 @@ async def test_windows_are_clamped_to_the_investigation_and_recorded(
         ({"tool": "changes.recent", "service": None,
           "window": {"start": "2026-01-01T00:00:00Z", "end": "2026-01-01T01:00:00Z"}},
          "outside the investigation range"),
+        # Inside the investigation's range, before the events' range (ADR 0010).
+        ({"tool": "logs.search", "service": "payment", "text": "error",
+          "window": window(-90, -80), "limit": 5},
+         "outside the events' range"),
     ],
 )  # fmt: skip
 async def test_bad_windows_become_error_evidence(
@@ -186,6 +190,15 @@ async def test_bad_windows_become_error_evidence(
     assert result.stats.outcome == "error"
     assert reason in result.digest
     assert [row.id for row in sink.rows] == [result.evidence_id]
+
+
+def test_every_handler_declares_its_range() -> None:
+    """Trace and log handlers are cut to the events' range, the others to the investigation's,
+    as each handler declares it (security review, 2026-10-17)."""
+    declared = {name: handler.bounds for name, handler in HANDLERS.items()}
+    reads_events = {name for name in HANDLERS if name.split(".")[0] in {"logs", "traces"}}
+    assert {name for name, bounds in declared.items() if bounds == "events"} == reads_events
+    assert set(declared.values()) == {"events", "investigation"}
 
 
 def test_future_skew_is_small() -> None:

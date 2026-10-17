@@ -220,8 +220,10 @@ no-fault and poisoned-telemetry cases. Reach 300 or more cases by the end of M4 
    fake deploys) within 10 minutes either side of T0.
 4. Inject at T0 (jittered). In hidden-cause cases the injector's own change events are excluded from the
    change feed. In visible-cause cases they appear like any other deploy.
-5. Observe for D minutes and collect alerts.
-6. Snapshot the window from T0 minus W to T0 plus D (section 5.5).
+5. Observe for D minutes and collect alerts. The fault stays on more than 5 minutes after the case's
+   alert, the first incident alert after T0 (ADR 0010).
+6. Snapshot the data around the case's alert (section 5.5, ADR 0010): series from 2 h 15 min before it,
+   traces, logs and alerts from 47 minutes before it, everything up to 5 minutes after it.
 7. Revert, then cool down until the health gate passes.
 8. Observability gate: measure whether the fault produced signal beyond thresholds and write
    `observable: true|false` plus the measured deltas into the label. Unobservable cases stay in the dataset,
@@ -239,24 +241,32 @@ Campaigns run unattended and resume after interruption. Expect several hours per
   directory without it still serves every tool.
 - `metrics.parquet`: long format (`ts`, `metric`, `service`, `labels_json`, `value`). `metric` is the
   name of a metric catalog template (`telemetry/metric_catalog.py`), not a raw series: Prometheus
-  evaluates each template at 15 s on an epoch-aligned grid over the history window (at least 2 h
-  before T0), and live tools read the same templates (ADR 0006).
+  evaluates each template at 15 s on an epoch-aligned grid over the history window, from 2 h 15 min
+  before the case's alert to 5 minutes after it (at least 2 h before T0), and live tools read the
+  same templates (ADR 0006).
 - `traces.parquet`: spans (`trace_id`, `span_id`, `parent_span_id`, `service`, `operation`, `start_ts`,
   `duration_ms`, `status_code`, `attrs_json`). Keep 100% of error traces and the OK traces where
   `int(trace_id[-8:], 16) % 100 < 10` (10%); live mode applies the same selection. Whole traces: a
-  trace is kept when one of its spans starts in the event window (control start to incident end).
-- `logs.parquet`: (`ts`, `service`, `severity`, `body`, `attrs_json`, `trace_id`), event window.
-- `alerts.json`: alerts that started in the event window. The case's alert is the first one, the
-  watchdog aside, that started from T0 to the end of the incident; an investigation's windows come
-  from its start (ADR 0010).
-- `changes.json`: the change feed exactly as the agent would see it, for the history window.
+  trace is kept when one of its spans starts in the events' range, from 47 minutes before the case's
+  alert to 5 minutes after it.
+- `logs.parquet`: (`ts`, `service`, `severity`, `body`, `attrs_json`, `trace_id`), events' range.
+- `alerts.json`: alerts that started in the events' range. The case's alert is the first alert of
+  one of Faultline's incident rules (`INCIDENT_ALERTS`, never the watchdog) that started from T0 to
+  the end of the incident; an investigation's windows come from its start (ADR 0010).
+- `changes.json`: the change feed exactly as the agent would see it, over the history window.
 - `status.json`: upstream provider status responses captured during the window.
 - `topology.json`: service graph over the reference window of the case's alert: the 20 minutes ending
   12 minutes before it started (ADR 0010), the window the agent side derives from the alert alone.
 - `meta.json`: format version (2), tool versions, sampling rates, content hashes, metric catalog hash,
   redaction version, the commit of the code that recorded it (`snapshot record` refuses a checkout
-  that differs from its commit), and the extents of the data (metrics, events, topology), which bound
-  what replay serves.
+  that differs from its commit), the sha256 of the alert rules, and the extents of the data
+  (metrics, events, topology), which bound what replay serves.
+
+Every extent comes from the case's alert, never from T0 (ADR 0010): the data ends 5 minutes after
+the alert, while the fault is still on, and on replay now is that end. The recorder refuses a case
+whose alert started before T0, more than 12 minutes after it (its reference window would reach
+the injection), or not more than 5 minutes before the end of the incident. The agent side reads
+only the data part of `meta.json`: not the recording time, nor the hash of `case.yaml`.
 
 Text (bodies, operations, attribute keys and values, change descriptions) is stored sanitized and
 redacted with the recorded redaction version, never cut. `faultline snapshot record` writes a
@@ -317,11 +327,11 @@ Design rules:
    re-running. This blocks the "meaningless repetition" failure mode.
 6. Timeouts everywhere. Live mode caches with a short TTL; replay mode caches permanently.
 7. An investigation's windows come from its alert alone, by one fixed rule, the same live and on
-   replay (`telemetry/reference.py`, ADR 0010): with A the alert's start truncated to the second,
-   the reference window the topology tools read is A − 32 min to A − 12 min, and every call window is
-   cut to A − 2 h up to now (on replay, the end of the recorded data). Everything an agent sees in an
-   evaluation must exist in production: agent-side code never reads `case.yaml`
-   (`tests/contract/test_case_isolation.py`).
+   replay (`telemetry/reference.py`, ADR 0010): with A the alert's start floored to the 15 s grid,
+   the reference window the topology tools read is A − 32 min to A − 12 min, every call window is
+   cut to A − 2 h up to now, and trace and log windows to A − 47 min up to now (on replay, now is
+   A + 5 min). Everything an agent sees in an evaluation must exist in production: agent-side code
+   never reads `case.yaml` (`tests/contract/test_case_isolation.py`).
 
 #### 6.4.1 Tool catalog (v1)
 Parameters are typed per tool in `faultline.domain.calls` (ADR 0003), with bounds enforced there

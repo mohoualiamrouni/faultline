@@ -61,9 +61,18 @@ def test_incident_must_contain_t0() -> None:
         case(windows=windows(incident=window(1 * MIN, 10 * MIN)))
 
 
-def test_windows_must_lie_in_history() -> None:
-    with pytest.raises(ValidationError, match="inside the history"):
-        case(windows=windows(incident=window(-2 * MIN, 20 * MIN)))
+def test_control_and_the_incident_start_must_lie_in_history() -> None:
+    with pytest.raises(ValidationError, match="control window must lie inside the history"):
+        case(windows=windows(control=window(-200 * MIN, -12 * MIN)))
+    with pytest.raises(ValidationError, match="incident's start and T0 must lie inside"):
+        case(windows=windows(incident=window(-200 * MIN, 10 * MIN)))
+
+
+def test_the_incident_may_outlast_the_recorded_history() -> None:
+    """The data ends 5 minutes after the case's alert, while the fault is still on (ADR 0010)."""
+    assert case(windows=windows(incident=window(-2 * MIN, 20 * MIN))).windows.incident.end > (
+        T0 + 10 * MIN
+    )
 
 
 def test_naive_bounds_refused_and_offsets_normalized() -> None:

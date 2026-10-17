@@ -66,12 +66,14 @@ async def test_history_reaches_two_hours_back(backend: ReplayBackend) -> None:
 
 
 async def test_windows_outside_the_snapshot_are_refused(backend: ReplayBackend) -> None:
+    # The extents come from the alert at T0 + 2 min (ADR 0010): series from T0 - 2 h 13 min,
+    # events from T0 - 45 min, both up to T0 + 7 min.
     with pytest.raises(WindowOutsideSnapshot, match="history"):
-        await backend.query_series("rps", window(-121 * MIN, 0 * MIN), "cart")
+        await backend.query_series("rps", window(-140 * MIN, 0 * MIN), "cart")
     with pytest.raises(WindowOutsideSnapshot, match="event"):
-        await backend.find_spans(window(-40 * MIN, 0 * MIN), limit=10)
+        await backend.find_spans(window(-50 * MIN, 0 * MIN), limit=10)
     with pytest.raises(WindowOutsideSnapshot):
-        await backend.search_logs(window(0 * MIN, 11 * MIN), limit=10)
+        await backend.search_logs(window(0 * MIN, 8 * MIN), limit=10)
 
 
 async def test_spans_filtered_ordered_and_limited(backend: ReplayBackend) -> None:
@@ -94,11 +96,11 @@ async def test_get_trace_returns_the_whole_trace(backend: ReplayBackend) -> None
 
 
 async def test_logs_by_severity_and_text(backend: ReplayBackend) -> None:
-    events = window(-32 * MIN, 10 * MIN)
+    events = window(-45 * MIN, 7 * MIN)
     page = await backend.search_logs(events, min_severity="error", limit=50)
     assert page.complete
     errors = page.records
-    assert len(errors) == 30
+    assert len(errors) == 21  # one every 20 s from T0 + 5 s, up to T0 + 7 min
     assert {log.service for log in errors} == {"payment"}
     found = (
         await backend.search_logs(events, service="payment", text="PROCESSOR", limit=5)
@@ -133,7 +135,7 @@ async def test_topology_and_status(backend: ReplayBackend) -> None:
 
 
 def test_a_snapshot_from_another_catalog_is_refused() -> None:
-    snapshot = load_snapshot(fixture.SNAPSHOTS_DIR, fixture.SNAPSHOT_ID)
+    snapshot = load_snapshot(fixture.SNAPSHOTS_DIR, fixture.SNAPSHOT_ID).data
     with pytest.raises(SnapshotCatalogMismatch, match="re-record"):
         ReplayBackend(snapshot, catalog_sha="0" * 64)
 
@@ -155,5 +157,5 @@ async def test_topology_of_another_window_is_refused(backend: ReplayBackend) -> 
     """A snapshot records the service graph of its alert's reference window only (ADR 0010);
     the case's control window, which no agent may know, is refused like any other."""
     for window in (fixture.WINDOWS.incident, fixture.WINDOWS.control):
-        with pytest.raises(WindowOutsideSnapshot, match="one reference window only"):
+        with pytest.raises(WindowOutsideSnapshot, match="reference window only"):
             await backend.topology(window)

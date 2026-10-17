@@ -19,7 +19,6 @@ snapshot) raise `SnapshotError` with a fixed message, never the row's content.
 """
 
 import asyncio
-import hashlib
 import json
 import re
 from collections.abc import Callable
@@ -143,11 +142,10 @@ class ReplayBackend:
 
     @property
     def cache_identity(self) -> str:
-        meta = self._snapshot.meta
-        manifest = hashlib.sha256(
-            json.dumps(meta.files, sort_keys=True).encode("utf-8")
-        ).hexdigest()
-        return f"replay:{meta.snapshot_id}:{manifest}"
+        """The snapshot id and the hash of what this backend reads: the data part of the
+        manifest, extents included, and the data files' hashes. Two snapshots that differ in
+        either never share a cache entry."""
+        return f"replay:{self._snapshot.meta.snapshot_id}:{self._snapshot.identity}"
 
     @property
     def snapshot(self) -> SnapshotData:
@@ -265,11 +263,9 @@ class ReplayBackend:
         return select_changes(self._snapshot.changes, window, service)
 
     async def topology(self, window: TimeWindow) -> list[TopologyEdge]:
-        recorded = self._snapshot.meta.extents.topology
-        if window != recorded:
+        if window != self._snapshot.meta.extents.topology:
             raise WindowOutsideSnapshot(
-                "the snapshot records the service graph of one reference window only"
-                f" ({recorded.start.isoformat()} to {recorded.end.isoformat()})"
+                "the snapshot records the service graph of one alert's reference window only"
             )
         return list(self._snapshot.topology)
 
@@ -327,11 +323,10 @@ def _checked_limit(limit: int) -> int:
 
 
 def _require_inside(window: TimeWindow, covered: TimeWindow, name: str) -> None:
+    """The tool layer cuts every window to ranges the snapshot covers (ADR 0010), so this refusal
+    is a second layer; its text names no time of the snapshot, which could hint at the case."""
     if window.start < covered.start or window.end > covered.end:
-        raise WindowOutsideSnapshot(
-            f"window {window.start.isoformat()} to {window.end.isoformat()} is outside the"
-            f" snapshot's {name} window ({covered.start.isoformat()} to {covered.end.isoformat()})"
-        )
+        raise WindowOutsideSnapshot(f"the window reaches outside the recorded {name} data")
 
 
 def _span(row: tuple[Any, ...]) -> SpanRecord:

@@ -26,31 +26,33 @@ def window(start: float, end: float) -> dict[str, str]:
     return {"start": (T0 + start * MIN).isoformat(), "end": (T0 + end * MIN).isoformat()}
 
 
-# The first failed trace of the fixture: traces start every 10 s from T0 - 32 min, and every
-# even-numbered trace after T0 fails (tests/fixtures/synthetic_snapshot.py).
-FAILED_TRACE_ID = hashlib.sha256(b"trace-192").hexdigest()[:32]
+# The first failed trace of the fixture: traces start every 10 s from the events' start,
+# T0 - 45 min (47 minutes before the alert at T0 + 2 min), and every even-numbered trace after T0
+# fails (tests/fixtures/synthetic_snapshot.py).
+FAILED_TRACE_ID = hashlib.sha256(b"trace-270").hexdigest()[:32]
 
-# One call per tool, named for its golden digest file.
+# One call per tool, named for its golden digest file. Windows end at T0 + 7 min, "now" on the
+# fixture's replay (5 minutes after its alert).
 TOOL_CALLS: dict[str, dict[str, Any]] = {
     "metrics_service_kpis": {"tool": "metrics.service_kpis", "service": "checkout",
-                             "window": window(-2, 10)},
+                             "window": window(-2, 7)},
     "metrics_compare": {"tool": "metrics.compare", "service": "payment", "metric": "error_ratio",
-                        "window": window(0, 10), "baseline": window(-32, -12)},
-    "metrics_top_anomalies": {"tool": "metrics.top_anomalies", "window": window(-2, 10), "k": 5},
-    "changes_recent": {"tool": "changes.recent", "window": window(-30, 10), "service": None},
+                        "window": window(0, 7), "baseline": window(-32, -12)},
+    "metrics_top_anomalies": {"tool": "metrics.top_anomalies", "window": window(-2, 7), "k": 5},
+    "changes_recent": {"tool": "changes.recent", "window": window(-30, 7), "service": None},
     "topology_graph": {"tool": "topology.graph"},
     "topology_neighbors": {"tool": "topology.neighbors", "service": "checkout", "depth": 2},
     "topology_blast_radius": {"tool": "topology.blast_radius", "service": "payment", "depth": 3},
     "status_upstream": {"tool": "status.upstream", "provider": "stripe"},
-    "logs_templates": {"tool": "logs.templates", "service": "payment", "window": window(-32, 10),
+    "logs_templates": {"tool": "logs.templates", "service": "payment", "window": window(-32, 7),
                        "min_level": "info", "k": 5},
-    "logs_new_templates": {"tool": "logs.new_templates", "window": window(0, 10),
+    "logs_new_templates": {"tool": "logs.new_templates", "window": window(0, 7),
                            "baseline": window(-32, -12), "k": 5},
     "logs_search": {"tool": "logs.search", "service": "payment", "text": "processor",
-                    "window": window(0, 10), "limit": 3},
-    "traces_error_hotspots": {"tool": "traces.error_hotspots", "window": window(0, 10), "k": 5},
+                    "window": window(0, 7), "limit": 3},
+    "traces_error_hotspots": {"tool": "traces.error_hotspots", "window": window(0, 7), "k": 5},
     "traces_latency_breakdown": {"tool": "traces.latency_breakdown", "service": "frontend",
-                                 "operation": "GET /api/checkout", "window": window(0, 10),
+                                 "operation": "GET /api/checkout", "window": window(0, 7),
                                  "baseline": window(-32, -12)},
     "traces_get": {"tool": "traces.get", "trace_id": FAILED_TRACE_ID},
 }  # fmt: skip
@@ -81,7 +83,7 @@ def make_context(backend: Any, sink: EvidenceSink, **overrides: Any) -> ToolCont
     """The context the agent side builds for the fixture's alert (ADR 0010), with overrides."""
     context = alert_context(
         fixture.ALERT_STARTS_AT,
-        fixture.INCIDENT_END,  # the end of the recorded data: "now" on replay
+        fixture.REPLAY_NOW,  # the end of the recorded data, 5 minutes after the alert
         investigation_id="inv-1",
         agent="cli",
         backend=backend,

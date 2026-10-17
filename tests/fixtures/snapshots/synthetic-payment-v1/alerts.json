@@ -1,13 +1,13 @@
 [
  {
   "annotations": {
-   "summary": "checkout error ratio above 5% for 1m"
+   "summary": "checkout: error ratio of server spans above 5% for 1 minute"
   },
   "fingerprint": "a1b2c3d4e5f60718",
   "labels": {
    "service_name": "checkout"
   },
-  "name": "CheckoutErrorRatioHigh",
+  "name": "FaultlineErrorRatioHigh",
   "service": "checkout",
   "severity": "sev2",
   "source": "replay",

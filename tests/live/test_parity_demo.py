@@ -82,14 +82,27 @@ def _case() -> SnapshotCase:
 
 def _alert_start(replay: ReplayBackend) -> datetime:
     """The start of the case's alert, from which both sides derive their windows."""
-    [alert] = [a for a in replay.snapshot.alerts if a.fingerprint == _case().trigger_alert]
+    trigger = _case().trigger_alert
+    assert trigger is not None, "the recorder names the case's alert"
+    [alert] = [
+        a
+        for a in replay.snapshot.alerts
+        if (a.fingerprint, a.starts_at) == (trigger.fingerprint, trigger.starts_at)
+    ]
     return alert.starts_at
 
 
+def _incident(replay: ReplayBackend) -> TimeWindow:
+    """The case's incident window up to the end of the data, 5 minutes after the alert, while
+    the fault is still on (ADR 0010): a window past it would end in the future of the replay."""
+    incident = _case().windows.incident
+    end = min(incident.end, replay.snapshot.meta.extents.events.end)
+    return TimeWindow(start=incident.start, end=end)
+
+
 async def _calls(replay: ReplayBackend) -> dict[str, AnyToolCall]:
-    windows = _case().windows
-    incident, control = _window(windows.incident), _window(windows.control)
-    errors = await replay.find_spans(windows.incident, errors_only=True, limit=1000)
+    incident, control = _window(_incident(replay)), _window(_case().windows.control)
+    errors = await replay.find_spans(_incident(replay), errors_only=True, limit=1000)
     roots = [span for span in errors if span.parent_span_id is None]
     assert roots, "the snapshot holds an error trace in the incident window"
     root = roots[len(roots) // 2]  # from the middle: no span of it arrives after recording
@@ -146,7 +159,7 @@ async def test_the_injected_fault_is_visible(replay: ReplayBackend) -> None:
     """Parity proves nothing if the fault does not show: `paymentFailure` at 50% must pass the
     rule fixed before the run (`faultline.tools.signal`) on the recorded snapshot. The digests
     are identical live (the parity test above), so the replay side is enough."""
-    windows = _case().windows
+    incident, control = _window(_incident(replay)), _window(_case().windows.control)
     results = {}
     for service in SIGNAL_SERVICES:
         sink = InMemoryEvidenceSink()
@@ -158,7 +171,7 @@ async def test_the_injected_fault_is_visible(replay: ReplayBackend) -> None:
             context,
             CALLS.validate_python(
                 {"tool": "metrics.compare", "service": service, "metric": "error_ratio",
-                 "window": _window(windows.incident), "baseline": _window(windows.control)}
+                 "window": incident, "baseline": control}
             ),
         )  # fmt: skip
         print(f"\n{result.digest}")

@@ -23,8 +23,9 @@ from typing import Final
 from faultline.domain.contracts import Alert, Severity
 from faultline.security.redaction import REDACTION_VERSION
 from faultline.telemetry.metric_catalog import STEP, catalog_names
+from faultline.telemetry.reference import data_windows
 from faultline.telemetry.sampling import OK_TRACE_SAMPLE_PCT, select_traces
-from faultline.telemetry.snapshot.format import SnapshotCase, SnapshotWindows
+from faultline.telemetry.snapshot.format import SnapshotCase, SnapshotWindows, TriggerAlert
 from faultline.telemetry.snapshot.store import SnapshotContents, write_snapshot
 from faultline.telemetry.types import (
     ChangeEvent,
@@ -50,7 +51,13 @@ EDGES: Final = (
     ("frontend", "checkout", 600),
     ("frontend", "product-catalog", 5400),
 )
-WINDOWS: Final = SnapshotWindows.around(T0, INCIDENT_END)
+# Every extent comes from the case's alert (ADR 0010): series from 2 h 15 min before it, events
+# from 47 minutes before it, all ending 5 minutes after it, while the fault is still on.
+METRICS_WINDOW, EVENTS_WINDOW = data_windows(ALERT_STARTS_AT)
+REPLAY_NOW: Final = EVENTS_WINDOW.end
+WINDOWS: Final = SnapshotWindows.around(T0, INCIDENT_END).model_copy(
+    update={"history": METRICS_WINDOW}
+)
 
 
 def wobble(*key: object) -> float:
@@ -95,7 +102,7 @@ def series() -> list[Series]:
 
 
 def spans() -> list[SpanRecord]:
-    events = WINDOWS.event_window
+    events = EVENTS_WINDOW
     records: list[SpanRecord] = []
     ts = events.start
     index = 0
@@ -127,7 +134,8 @@ def spans() -> list[SpanRecord]:
 
 
 def logs() -> list[LogRecord]:
-    events = WINDOWS.event_window
+    events = EVENTS_WINDOW
+    minutes = int((events.end - events.start) / timedelta(minutes=1))
     records = [
         LogRecord(
             ts=events.start + timedelta(minutes=minute),
@@ -137,7 +145,7 @@ def logs() -> list[LogRecord]:
             attrs={},
             trace_id=None,
         )
-        for minute in range(0, 42, 2)
+        for minute in range(0, minutes, 2)
     ]
     records += [
         LogRecord(
@@ -149,6 +157,7 @@ def logs() -> list[LogRecord]:
             trace_id=None,
         )
         for index in range(30)
+        if T0 + timedelta(seconds=20 * index + 5) <= events.end
     ]
     return records
 
@@ -162,7 +171,7 @@ def contents() -> SnapshotContents:
             windows=WINDOWS,
             decoy_times=(DECOY_AT,),
             scenario={"flag": "paymentFailure", "variant": "50%"},
-            trigger_alert=ALERT_FINGERPRINT,
+            trigger_alert=TriggerAlert(fingerprint=ALERT_FINGERPRINT, starts_at=ALERT_STARTS_AT),
         ),
         series=series(),
         spans=spans(),
@@ -170,11 +179,13 @@ def contents() -> SnapshotContents:
         alerts=[
             Alert(
                 fingerprint=ALERT_FINGERPRINT,
-                name="CheckoutErrorRatioHigh",
+                name="FaultlineErrorRatioHigh",
                 severity=Severity.SEV2,
                 service="checkout",
                 labels={"service_name": "checkout"},
-                annotations={"summary": "checkout error ratio above 5% for 1m"},
+                annotations={
+                    "summary": "checkout: error ratio of server spans above 5% for 1 minute"
+                },
                 starts_at=ALERT_STARTS_AT,
                 source="replay",
             )

@@ -16,12 +16,14 @@ from faultline.security.redaction import Redactor
 from faultline.telemetry.backend import TelemetryBackend
 from faultline.tools import digests as fmt
 from faultline.tools.digests import Digest
-from faultline.tools.registry import JsonObject, ToolContext
+from faultline.tools.registry import Bounds, JsonObject, ToolContext
 
 PROVIDERS: Final[dict[str, str]] = {}
 
 
 class Upstream:
+    bounds: Bounds = "investigation"
+
     def query_window(self, call: StatusUpstream, context: ToolContext) -> TimeWindow:
         return context.bounds
 

@@ -1,9 +1,10 @@
 """Topology tools (SPEC 6.4.1): `topology.graph`, `topology.neighbors`, `topology.blast_radius`.
 
-The graph is the service call graph of the control window (in replay mode, `topology.json` of the
-snapshot). `neighbors` follows edges both ways; `blast_radius` follows them backwards, to the
-services that call the given one directly or through others, which is what fails with it. The
-query window recorded in the evidence is the control window the graph comes from.
+The graph is the service call graph of the reference window, derived from the investigated
+alert (ADR 0010; in replay mode, `topology.json` of the snapshot). `neighbors` follows edges both
+ways; `blast_radius` follows them backwards, to the services that call the given one directly or
+through others, which is what fails with it. The query window recorded in the evidence is the
+reference window the graph comes from.
 
 Service names come from telemetry, which anyone can write to: they are cleaned in the full result
 and printed with `digests.name` (security review of slice 3, finding 1).
@@ -21,7 +22,7 @@ from faultline.telemetry.backend import TelemetryBackend
 from faultline.telemetry.types import TopologyEdge
 from faultline.tools import digests as fmt
 from faultline.tools.digests import Digest
-from faultline.tools.registry import JsonObject, ToolContext
+from faultline.tools.registry import Bounds, JsonObject, ToolContext
 
 
 def cleaned(edges: Iterable[TopologyEdge], rules: Redactor) -> list[TopologyEdge]:
@@ -65,12 +66,14 @@ def _ranked(hops: dict[str, int]) -> list[JsonValue]:
     return [{"service": service, "hops": count} for service, count in ordered]
 
 
-class _FromControlWindow:
+class _FromReferenceWindow:
+    bounds: Bounds = "investigation"
+
     def query_window(self, call: object, context: ToolContext) -> TimeWindow:
         return context.topology_window
 
 
-class Graph(_FromControlWindow):
+class Graph(_FromReferenceWindow):
     async def fetch(
         self,
         call: TopologyGraph,
@@ -98,7 +101,7 @@ class Graph(_FromControlWindow):
         return Digest(header, rows)
 
 
-class Neighbors(_FromControlWindow):
+class Neighbors(_FromReferenceWindow):
     async def fetch(
         self,
         call: TopologyNeighbors,
@@ -123,7 +126,7 @@ class Neighbors(_FromControlWindow):
         return Digest(header, rows)
 
 
-class BlastRadius(_FromControlWindow):
+class BlastRadius(_FromReferenceWindow):
     async def fetch(
         self,
         call: TopologyBlastRadius,
