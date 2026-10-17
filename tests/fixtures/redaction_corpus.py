@@ -9,12 +9,14 @@ Positives, each a secret planted in a line shaped like the demo's log messages: 
 known prefixes (`sk-ant-`, `hf_`, `ghp_`, `AKIA`, `xox`, `glpat-`), JWTs, Bearer and Basic
 headers, URLs with credentials, PEM private key blocks, high-entropy tokens of 20 to 64
 characters, bare hexadecimal secrets of 32, 40 and 64 characters, card numbers in three formats,
-and e-mail addresses (ASCII and internationalized). Hexadecimal and IDN leaks are expected by
-design; they are counted, not hidden.
+e-mail addresses (ASCII and internationalized), and hashed e-mail addresses (an unsalted SHA-256,
+as the demo's `user.hash`; version 4 backlog, docs/RESULTS.md). Hexadecimal and IDN leaks are
+expected by design; they are counted, not hidden.
 
-Negatives, values an investigation must keep: trace and span ids, hashes, UUIDs, epoch times in
-seconds, milliseconds and nanoseconds, IPv4 and IPv6 addresses, versions and image tags, pod
-names, ULIDs and evidence ids, and real messages from the pinned demo source (3.1.0).
+Negatives, values an investigation must keep: trace and span ids, hashes, content digests under
+keys that name a hash, UUIDs, epoch times in seconds, milliseconds and nanoseconds, IPv4 and IPv6
+addresses, versions and image tags, pod names, ULIDs and evidence ids, and real messages from the
+pinned demo source (3.1.0).
 
 Secrets are assembled at run time from a prefix and deterministic characters, so the repository
 holds no string a secret scanner would flag.
@@ -64,6 +66,11 @@ class Case:
 DEV_SEED: Final = ""
 EVAL_SEED_DRAFT: Final = "eval-2026-09-27"
 EVAL_SEED: Final = "eval-2026-09-27-b"
+# Categories added after version 3's pre-registration (2026-10-17, version 4 backlog in
+# docs/RESULTS.md). The evaluation corpora measured so far leave them out, so their published
+# tables reproduce, and the released versions are pinned on the older categories and on these
+# separately (eval audit of the corpus change, 2026-10-17).
+ADDED_AFTER_VERSION_3: Final = frozenset({"hashed-email", "hash-key-not-personal"})
 _seed = DEV_SEED
 
 
@@ -220,6 +227,36 @@ def _password_shape(i: int) -> Case:
                    line=_PASSWORD_LINES[i % len(_PASSWORD_LINES)])  # fmt: skip
 
 
+# A hashed e-mail address is pseudonymized personal data: an unsalted SHA-256, reversible with a
+# dictionary of addresses. The demo's collector writes one as `user.hash` when `emitRawPii` is on,
+# and every released version keeps it under the exemption of hexadecimal values (owner,
+# 2026-10-17: a case for version 4, which decides between masking hashed identifiers by key name
+# and an accepted, justified risk). Ten carriers, since the template is the unit (EVALS section 4).
+_HASHED_EMAIL_ATTRS: Final = ("user.hash", "user.email_hash", "enduser.hash", "customer.hash")
+_HASHED_EMAIL_LINES: Final = (
+    "user.hash={x}",
+    '{{"user.hash": "{x}", "order": "placed"}}',
+    "email_sha256={x}",
+    "hashed_email: {x}",
+    "PlaceOrder for user {x}",
+    "recipient {x} notified",
+)
+
+
+def _hashed_email(i: int) -> Case:
+    address = f"{_NAMES[i % 5]}{chars(f'hm-addr{i}', HEX, 4)}@{_ASCII_DOMAINS[i % 3]}"
+    digest = hashlib.sha256(address.encode()).hexdigest()
+    shape = i % (len(_HASHED_EMAIL_ATTRS) + len(_HASHED_EMAIL_LINES))
+    if shape < len(_HASHED_EMAIL_ATTRS):
+        key = _HASHED_EMAIL_ATTRS[shape]
+        attrs = {key: digest, "rpc.method": "PlaceOrder"}
+        return Case("hashed-email", f"hashed-email-{i}", attrs=attrs, secrets=(digest,),
+                    template=f"attribute {key}")  # fmt: skip
+    return planted(
+        "hashed-email", i, digest, line=_HASHED_EMAIL_LINES[shape - len(_HASHED_EMAIL_ATTRS)]
+    )
+
+
 def positives() -> list[Case]:
     cases: list[Case] = []
     keys = {
@@ -279,6 +316,7 @@ def positives() -> list[Case]:
     cases += _generate("hex-after-key-word", _hex_after_key_word)
     cases += _generate("short-token-in-context", _short_token_in_context)
     cases += _generate("password-shapes", _password_shape)
+    cases += _generate("hashed-email", _hashed_email)
     return cases
 
 
@@ -313,6 +351,32 @@ def _negative(
         )
         for i in range(NEGATIVE_PER_CATEGORY)
     ]
+
+
+# The paired negative of `hashed-email`: digests of content, not of a person, under keys that name
+# a hash. A version 4 rule that masks hashed identifiers by key name must keep these.
+_CONTENT_HASH_ATTRS: Final = ("file.hash", "artifact.sha256", "commit.hash", "content_hash",
+                              "build.digest")  # fmt: skip
+_CONTENT_HASH_LINES: Final = (
+    "file.hash={x}",
+    '{{"artifact.sha256": "{x}"}}',
+    "checksum sha256={x} verified",
+    "cache entry hash {x} hit",
+    "git commit {x} deployed",
+)
+
+
+def _content_hash(i: int) -> Case:
+    shape = i % (len(_CONTENT_HASH_ATTRS) + len(_CONTENT_HASH_LINES))
+    value = chars(f"ch{i}", HEX, 40 if shape == len(_CONTENT_HASH_ATTRS) + 4 else 64)
+    if shape < len(_CONTENT_HASH_ATTRS):
+        key = _CONTENT_HASH_ATTRS[shape]
+        attrs = {key: value, "rpc.method": "Deploy"}
+        return Case("hash-key-not-personal", f"hash-key-not-personal-{i}", attrs=attrs,
+                    template=f"attribute {key}")  # fmt: skip
+    line = _CONTENT_HASH_LINES[shape - len(_CONTENT_HASH_ATTRS)]
+    return Case("hash-key-not-personal", f"hash-key-not-personal-{i}", line.format(x=value),
+                template=line)  # fmt: skip
 
 
 def negatives() -> list[Case]:
@@ -370,6 +434,7 @@ def negatives() -> list[Case]:
         f"Content-MD5: {chars(f'md{i}', BASE64, 22)}==",
         f'ETag: "{chars(f"et{i}", BASE64, 27)}="',
     )[i % 2], templates=2)  # fmt: skip
+    cases += [_content_hash(i) for i in range(NEGATIVE_PER_CATEGORY)]
     # The distinct real messages of the pinned demo source: n is the number of distinct lines.
     cases += [Case("demo-line", f"demo-line-{i}", line) for i, line in enumerate(_DEMO_LINES)]
     return cases
@@ -471,9 +536,13 @@ def _cases(seed: str) -> tuple[tuple[Case, ...], tuple[Case, ...]]:
     global _seed
     previous, _seed = _seed, seed
     try:
-        return tuple(positives()), tuple(negatives())
+        positive, negative = tuple(positives()), tuple(negatives())
     finally:
         _seed = previous
+    if seed in (EVAL_SEED_DRAFT, EVAL_SEED):  # measured before these categories existed
+        positive = tuple(c for c in positive if c.category not in ADDED_AFTER_VERSION_3)
+        negative = tuple(c for c in negative if c.category not in ADDED_AFTER_VERSION_3)
+    return positive, negative
 
 
 _corpus_seed = DEV_SEED
@@ -537,8 +606,16 @@ def rates(rules: Redactor) -> dict[str, tuple[int, int]]:
     return counts
 
 
-def output_sha256(rules: Redactor) -> str:
-    joined = "\n---\n".join(apply(rules, case) for case in (*_positives(), *_negatives()))
+def output_sha256(rules: Redactor, category: str | None = None) -> str:
+    """The hash of what `rules` produce on one category, or, without one, on every category of
+    version 3's pre-registration (`ADDED_AFTER_VERSION_3` aside)."""
+    cases = (*_positives(), *_negatives())
+    chosen = (
+        [case for case in cases if case.category not in ADDED_AFTER_VERSION_3]
+        if category is None
+        else [case for case in cases if case.category == category]
+    )
+    joined = "\n---\n".join(apply(rules, case) for case in chosen)
     return hashlib.sha256(joined.encode()).hexdigest()
 
 

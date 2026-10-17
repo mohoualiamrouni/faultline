@@ -14,11 +14,40 @@ from faultline.security.redaction import (
 from tests.fixtures import redaction_corpus as corpus
 
 # The output of each released version on the corpus. A change to a released version fails here:
-# add a version instead (never edit one), then pin its hash below.
+# add a version instead (never edit one), then pin its hash below. `GOLDEN` covers the categories
+# of version 3's pre-registration and has not changed since. Each category added later gets its
+# own pins in `GOLDEN_ADDED` (`corpus.ADDED_AFTER_VERSION_3`, version 4 backlog in
+# docs/RESULTS.md), so adding one never re-pins another (eval audit, 2026-10-17).
 GOLDEN = {
     "1": "294480c677b5243ed70041c47ef50bf0bc32f895cb7f959165e4b02cd8925aa1",
     "2": "9c6f3bfe904e463001b4161ebcd1c9b460c06fc332b1cd4f8c90f8bf048cd583",
     "3": "d152a212ac336605a217409c5ac66ae40036417eb3d0c44c4269dd7c9b168148",
+}
+GOLDEN_ADDED = {
+    "hashed-email": {
+        "1": "f9189d5c0137b12c24546588968845480eb052bf7f965d523c660796b3c2c548",
+        "2": "c33969a26420df241f4a09e351766294d2d77d9ff922a6b4c3ffc5eab1e83fd5",
+        "3": "c33969a26420df241f4a09e351766294d2d77d9ff922a6b4c3ffc5eab1e83fd5",
+    },
+    "hash-key-not-personal": {
+        "1": "3151126d9a31646a065bc72f4496b775ede7b06461c3bd976df29027b766773b",
+        "2": "3151126d9a31646a065bc72f4496b775ede7b06461c3bd976df29027b766773b",
+        "3": "3151126d9a31646a065bc72f4496b775ede7b06461c3bd976df29027b766773b",
+    },
+}
+# The evaluation corpora whose tables docs/RESULTS.md publishes, as measured: every released
+# version's whole output on each (checked against the corpus of commit 7f3ba3f, 2026-10-18).
+GOLDEN_EVAL = {
+    corpus.EVAL_SEED_DRAFT: {
+        "1": "153b7b38b5bf43c3e06a4d99984f2565ad20b57d1f1effe69ce7aa0e02104c8e",
+        "2": "28b37ddf26276c05779d166505fe2c0b3fdb8a210c8e8c426f34eb956916109d",
+        "3": "48028057cc9cc41c570940db110427442b4040ea2d862580e46f35e164a2452a",
+    },
+    corpus.EVAL_SEED: {
+        "1": "e7235ca29fcb59c4fc7a41620e2b6b199d127837f975b63104f9e79bb608442a",
+        "2": "92b8960c9d13b200749bfb3a076c13c0486462174186372306301ea6a3de9f42",
+        "3": "640ed31cb7c4ead5c15a8170bca6e23548795ca6ff9dd74fd6ddce615b2e4b64",
+    },
 }
 # The definition of each released version: pattern sources, flags, constants, Unicode version.
 # Catches an edit the corpus does not exercise (security review of slice 4, finding 6).
@@ -36,7 +65,30 @@ def test_every_released_version_is_pinned() -> None:
 
 @pytest.mark.parametrize("version", sorted(GOLDEN))
 def test_released_versions_do_not_change(version: str) -> None:
-    assert corpus.output_sha256(REDACTION_VERSIONS[version]) == GOLDEN[version]
+    rules = REDACTION_VERSIONS[version]
+    assert corpus.output_sha256(rules) == GOLDEN[version]
+    assert {c: corpus.output_sha256(rules, c) for c in GOLDEN_ADDED} == {
+        c: pins[version] for c, pins in GOLDEN_ADDED.items()
+    }
+
+
+def test_every_added_category_is_pinned() -> None:
+    assert set(GOLDEN_ADDED) == corpus.ADDED_AFTER_VERSION_3
+    assert set(corpus.categories().values()) >= corpus.ADDED_AFTER_VERSION_3  # development
+
+
+@pytest.mark.parametrize("seed", sorted(GOLDEN_EVAL))
+def test_the_published_evaluation_corpora_do_not_change(seed: str) -> None:
+    """The published evaluation tables reproduce byte for byte: categories added later are not
+    in these corpora, and every released version's output on them is pinned."""
+    try:
+        corpus.use_corpus(seed)
+        measured = set(corpus.categories().values())
+        hashes = {v: corpus.output_sha256(rules) for v, rules in REDACTION_VERSIONS.items()}
+    finally:
+        corpus.use_corpus(corpus.DEV_SEED)
+    assert not measured & corpus.ADDED_AFTER_VERSION_3
+    assert hashes == GOLDEN_EVAL[seed]
 
 
 @pytest.mark.parametrize("version", sorted(DEFINITIONS))
@@ -57,15 +109,16 @@ FAILURES = {
           "hex-40": 200, "hex-64": 200, "card-plain": 200, "card-spaced": 200,
           "card-dashed": 200, "email-idn": 200, "attr-sensitive-key": 200,
           "hex-after-key-word": 167, "short-token-in-context": 167, "password-shapes": 133,
-          "token-counter": 330},
+          "token-counter": 330, "hashed-email": 200},
     "2": {"key-glpat": 171, "pem-block": 80, "high-entropy-20-64": 54, "hex-32": 200,
           "hex-40": 200, "hex-64": 200, "email-idn": 200, "hex-after-key-word": 167,
           "short-token-in-context": 164, "password-shapes": 133, "hash-base64": 330,
           "uuid-digits-only": 30, "identifier-acronym": 1, "value-position-plain": 1,
-          "digest-bare-base64": 57},
+          "digest-bare-base64": 57, "hashed-email": 140},
     "3": {"high-entropy-20-64": 54, "hex-32": 200, "hex-40": 200, "hex-64": 200,
           "email-idn": 200, "short-token-in-context": 1, "uuid-digits-only": 30,
-          "identifier-acronym": 1, "word-then-value": 82, "value-position-plain": 1},
+          "identifier-acronym": 1, "word-then-value": 82, "value-position-plain": 1,
+          "hashed-email": 140},
 }  # fmt: skip
 
 

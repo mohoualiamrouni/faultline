@@ -11,6 +11,60 @@ Deterministic measurements of single components, not evaluations: no model and n
 variance, so they carry the command that reproduces them instead of a run id. Rates carry a 95
 percent Wilson interval (EVALS section 4), which states what the sample size supports.
 
+### Redaction version 4 backlog (2026-10-17)
+
+Version 3 is frozen (pre-registration below). This list gathers what version 4 must decide or fix,
+from the M1 plan and the owner's decisions. Version 4 is developed on the development corpus only
+and measured on a new evaluation seed, with at least 10 templates in every category it reports:
+the template is the unit of inference, a Wilson interval on the failing templates among a
+category's k templates, with the per-case rate given as a description only (owner, 2026-09-29).
+
+1. Hashed personal identifiers (owner, 2026-10-17). With `emitRawPii` on, the demo's collector
+   writes `user.hash`, an unsalted SHA-256 of the user's e-mail address (M1 plan, slice 6, item 7).
+   That is pseudonymized personal data, reversible with a dictionary of addresses, and it passes
+   every released version through the exemption of hexadecimal values. Version 4 decides between
+   masking hashed identifiers by key name and an accepted risk with a written justification. The
+   development corpus holds the case since 2026-10-17
+   (`PYTHONPATH=. uv run python -m tests.fixtures.redaction_corpus`). The released versions are
+   unchanged: their output on the older categories still has the hashes pinned before, and the
+   evaluation corpora measured so far leave the new categories out, so their tables below
+   reproduce byte for byte (`ADDED_AFTER_VERSION_3`):
+
+   Development corpus, released versions (not an evaluation: these categories were written after
+   looking at the demo's own `user.hash`):
+
+   | Category | Measure | Version 1 | Version 2 | Version 3 |
+   |---|---|---|---|---|
+   | `hashed-email`, 10 templates | templates leaking | 10/10 (72.2 to 100) | 7/10 (39.7 to 89.2) | 7/10 (39.7 to 89.2) |
+   | `hashed-email`, 8 keys or contexts | contexts leaking | 8/8 (67.6 to 100) | 5/8 (30.6 to 86.3) | 5/8 (30.6 to 86.3) |
+   | `hashed-email`, 200 cases | cases leaking (description) | 200/200 | 140/200 | 140/200 |
+   | `hash-key-not-personal`, 10 templates | templates over-masked | 0/10 (0 to 27.8) | 0/10 (0 to 27.8) | 0/10 (0 to 27.8) |
+
+   Versions 2 and 3 already mask the 3 templates whose key names an e-mail (`user.email_hash`,
+   `email_sha256=`, `hashed_email:`), through the sensitive-key rule. The demo's own `user.hash`
+   leaks as an attribute, as `key=value` and in JSON, and so do `customer.hash`, `enduser.hash` and
+   a hash in prose. The negatives are content digests under keys that name a hash (`file.hash`,
+   `artifact.sha256`, `commit.hash`, a 40-character git commit): a key rule must keep them.
+   The 10 templates are not independent for a rule that decides by key name: they hold 8 distinct
+   keys or contexts (`user.hash` appears three times, as an attribute, as `key=value` and in JSON),
+   so such a rule passes or fails those three together, and the interval over 10 templates is
+   narrower than the evidence; the row over the 8 contexts is the one to compare versions on. Before version 4 is tuned, the development corpus also needs
+   near-miss negatives: keys that name a user or a hash but hold no personal digest
+   (`user.hash_algorithm=sha256`, `hash.rounds=12`).
+2. Key normalization order (security review of M1 slice 7, finding 3). Normalize a key (NFKC, then
+   every character `sanitize` removes, tag code points included) before the sensitive-key rule,
+   the same way live and on replay.
+   `test_a_tag_character_inside_a_sensitive_key_redacts_the_same_in_both_modes` reproduces the
+   divergence under a strict xfail.
+3. False positives on the real demo lines (M1 plan, slice 6, item 7: 1,788 of 16,342 distinct
+   bodies, 7 of 89 Drain templates). The card rule reads a port and the next IPv4 address as one
+   Luhn-valid number (Envoy access logs). The token rule masks the Next.js build id, Kafka
+   `largestRecordTimestamp=` values and a base64 `topicId`. A `host:port/path` is read as
+   credentials (`http://email:[REDACTED]`).
+4. Candidates from the trade-offs stated before the version 3 measurement. Random tokens with no
+   context leak. Identifiers right after a secret word are masked. Digit-only UUIDs are masked by
+   the card rule. Hexadecimal secrets with no context and IDN e-mail addresses leak by design.
+
 ### Redaction version 3 (before M1 slice 6)
 
 Owner's decision (2026-09-27): make version 3 before slice 6, whose recordings carry their
