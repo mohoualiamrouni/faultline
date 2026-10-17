@@ -5,6 +5,7 @@ history window as the investigation's range, its control window as the topology 
 snapshot's recording time as "now", so a replayed call sees the world as it was recorded.
 """
 
+import subprocess
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -241,7 +242,35 @@ def cases_dir_exists(settings: Settings) -> bool:
 
 
 # In a checkout of the repository; an installed package without it needs --demo-version.
-DEMO_ENV = Path(__file__).resolve().parents[3] / "deploy" / "otel-demo" / "demo.env"
+REPO_ROOT = Path(__file__).resolve().parents[3]
+DEMO_ENV = REPO_ROOT / "deploy" / "otel-demo" / "demo.env"
+GIT_TIMEOUT_S = 10.0
+
+
+def recording_commit(repo: Path = REPO_ROOT) -> str:
+    """The commit of the code that records a snapshot, for its `meta.json` (owner, 2026-10-17).
+
+    Refused when the checkout is not exactly that commit: a tracked file differs from HEAD, or an
+    untracked file sits under `src/` (it could be imported)."""
+
+    def git(*args: str) -> str:
+        return subprocess.run(  # noqa: S603 (fixed argv; only this function's own arguments)
+            ["git", "-C", str(repo), *args],  # noqa: S607
+            capture_output=True, text=True, check=True, timeout=GIT_TIMEOUT_S,
+        ).stdout  # fmt: skip
+
+    try:
+        head = git("rev-parse", "HEAD").strip()
+        changed = git("status", "--porcelain", "--untracked-files=no")
+        untracked = git("status", "--porcelain", "--untracked-files=all", "--", "src")
+    except (OSError, subprocess.SubprocessError) as error:
+        raise ConfigError("cannot read the git commit of the recording code") from error
+    if changed or untracked:
+        raise ConfigError(
+            "record from a clean checkout: tracked files differ from HEAD or src/ holds"
+            " untracked files, so meta.json could not name the code that recorded"
+        )
+    return head
 
 
 def demo_version(path: Path = DEMO_ENV) -> str:
@@ -280,6 +309,7 @@ def snapshot_case(
 async def record_snapshot(
     settings: Settings, case: SnapshotCase, options: exporter.ExportOptions
 ) -> SnapshotMeta:
+    commit = recording_commit()  # before any read: a dirty checkout records nothing
     engine = db.create_engine(settings)
     live = open_live_backend(settings, engine)
     alerts_http = live_http.client(str(settings.alertmanager_url))
@@ -291,6 +321,7 @@ async def record_snapshot(
             settings.cases_dir,
             now=datetime.now(UTC),
             options=options,
+            faultline_commit=commit,
         )
     finally:
         await alerts_http.aclose()

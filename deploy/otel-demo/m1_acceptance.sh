@@ -21,6 +21,11 @@
 #   reads in a row also stop it.
 # - containers: after make demo-up no demo container restarts by itself (docs/ENVIRONMENT.md,
 #   "Docker under WSL"), so one that dies stays dead and the run stops at once.
+# - sleep: a wait that overruns by more than CLOCK_SLACK stops the run, and so does a hole of more
+#   than three 15 s steps in the catalog's series (`faultline backends continuity`): over the
+#   history just before T0, then over the whole recording window before recording.
+# - code: HEAD, the tracked files and the untracked files under src/ must stay as they were at
+#   the start until the last test; `snapshot record` writes the commit into meta.json.
 # A stop takes effect at once during a wait, otherwise when the running command returns (bash
 # runs traps between commands). The WSL VM must stay up: keep a Windows terminal on the distro
 # open until the end.
@@ -32,6 +37,8 @@ CASE_ID=${CASE_ID:-m1-parity-001}
 HISTORY_WAIT_SECONDS=${HISTORY_WAIT_SECONDS:-7500}  # 2 h history + 5 min margin
 INCIDENT_SECONDS=600
 SETTLE_SECONDS=120  # windows end at least 2 min before recording (plan, risk 1)
+HISTORY_SECONDS=7200  # the snapshot's history starts 2 h before T0 (SPEC 5.5)
+CLOCK_SLACK=60  # a wait that overruns by more than this: the machine slept or the VM was paused
 BATTERY_MIN=20
 FLAG=paymentFailure
 FLAG_FILE=$REPO/data/otel-demo/$(sed -n 's/^DEMO_VERSION=//p' deploy/otel-demo/demo.env)/src/flagd/demo.flagd.json
@@ -66,11 +73,41 @@ pause() {  # $1: seconds. A guard's TERM interrupts `wait` at once, where it wou
   wait $!
 }
 
-sleep_until() {  # $1: epoch seconds
-  local left
+sleep_until() {  # $1: epoch seconds. The wall clock also catches a sleep or a paused VM.
+  local left chunk before took
   while left=$(( $1 - $(date -u +%s) )); (( left > 0 )); do
-    pause $(( left < 30 ? left : 30 ))
+    chunk=$(( left < 30 ? left : 30 ))
+    before=$(date -u +%s)
+    pause "$chunk"
+    took=$(( $(date -u +%s) - before ))
+    if (( took > chunk + CLOCK_SLACK )); then
+      stop_run "a ${chunk} s wait took ${took} s: the machine slept or the VM was paused"
+    fi
   done
+}
+
+iso() { date -u -d @"$1" +%Y-%m-%dT%H:%M:%SZ; }  # $1: epoch seconds
+
+continuity() {  # $1, $2: epoch seconds. No hole over three 15 s steps in the catalog's series.
+  run uv run faultline backends continuity --start "$(iso "$1")" --end "$(iso "$2")"
+}
+
+code_state() {  # HEAD, tracked files that differ from it, untracked files under src/
+  git rev-parse HEAD
+  git status --porcelain --untracked-files=no
+  git status --porcelain --untracked-files=all -- src
+}
+
+check_code() {  # what records and tests must be the code the run started with
+  [[ $(code_state) == "$START_CODE" ]] \
+    || stop_run "the code changed since the start at $START_HEAD: now HEAD $(git rev-parse HEAD)," \
+      "$(git status --porcelain | head -3 | tr '\n' ' ')"
+}
+
+stop_run() {  # $*: reason. A guard's stop from the main shell.
+  echo "$*" >"$STOP_REASON"
+  FAILED_STEP=$STEP FAILED_WHY="stopped by a guard: $*"
+  finish 1
 }
 
 set_flag() {  # $1: variant. Written as the flag UI writes it: a temporary file, then a rename.
@@ -241,6 +278,8 @@ run python3 -I deploy/otel-demo/check_flags.py "$FLAG_FILE"
 cases_dir=$(uv run python -c 'from faultline.config.settings import Settings; print(Settings().cases_dir)')
 log "cases dir $cases_dir"
 [[ ! -e $cases_dir/$CASE_ID && -z $(git status --porcelain) ]]
+START_HEAD=$(git rev-parse HEAD)
+START_CODE=$(code_state)
 battery_guard & CHILDREN+=($!)
 memory_sampler & CHILDREN+=($!)
 
@@ -274,6 +313,9 @@ STEP=wait-history
 log "demo ready; T0 planned at $(date -u -d @"$t0_epoch" +%FT%TZ), incident end $(date -u -d @$(( t0_epoch + INCIDENT_SECONDS )) +%FT%TZ)"
 sleep_until "$t0_epoch"
 
+STEP=continuity-history  # before injecting: a broken history would waste the incident
+continuity $(( t0_epoch - HISTORY_SECONDS )) "$t0_epoch"
+
 STEP=inject
 T0=$(date -u +%Y-%m-%dT%H:%M:%SZ)
 FLAG_SET=1
@@ -295,15 +337,19 @@ run make demo-check
 
 STEP=record
 sleep_until $(( end_epoch + SETTLE_SECONDS ))
+check_code
+continuity $(( ( $(date -u -d "$T0" +%s) - HISTORY_SECONDS ) / 15 * 15 )) "$end_epoch"
 run uv run faultline snapshot record --case-id "$CASE_ID" --t0 "$T0" --incident-end "$INCIDENT_END" \
   --scenario "flag=$FLAG" --scenario variant=50%
 run uv run faultline snapshot verify "$CASE_ID"
 
 STEP=parity
+check_code
 run env FAULTLINE_PARITY_SNAPSHOT="$CASE_ID" uv run pytest tests/live/test_parity_demo.py -m demo -v -s \
   -k test_every_v1_tool_identical_live_and_replay
 
 STEP=signal
+check_code
 run env FAULTLINE_PARITY_SNAPSHOT="$CASE_ID" uv run pytest tests/live/test_parity_demo.py -m demo -v -s \
   -k test_the_injected_fault_is_visible
 

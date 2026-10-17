@@ -120,6 +120,9 @@ class SnapshotMeta(Contract):
     redaction_version: Annotated[str, Field(pattern=r"^[1-9][0-9]*$")]
     ok_trace_sample_pct: Annotated[int, Field(ge=0, le=100)]
     tool_versions: dict[str, str]
+    # The Faultline commit that recorded the snapshot (owner, 2026-10-17): `snapshot record`
+    # refuses a checkout whose tracked files differ from it. None for generated fixtures.
+    faultline_commit: Annotated[str, Field(pattern=r"^[0-9a-f]{40}$")] | None = None
     files: dict[str, Sha256]
 
     @model_validator(mode="after")

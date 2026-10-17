@@ -249,7 +249,9 @@ Campaigns run unattended and resume after interruption. Expect several hours per
 - `changes.json`: the change feed exactly as the agent would see it, for the history window.
 - `status.json`: upstream provider status responses captured during the window.
 - `topology.json`: service graph of the traces inside the control window.
-- `meta.json`: tool versions, sampling rates, content hashes, metric catalog hash, redaction version.
+- `meta.json`: tool versions, sampling rates, content hashes, metric catalog hash, redaction version,
+  and the commit of the code that recorded it (`snapshot record` refuses a checkout that differs
+  from its commit).
 
 Text (bodies, operations, attribute keys and values, change descriptions) is stored sanitized and
 redacted with the recorded redaction version, never cut. `faultline snapshot record` writes a

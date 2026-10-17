@@ -13,12 +13,18 @@ clients and fails on missing or stale data:
 - flagd: the sync service returns flag definitions and the event stream opens;
 - flag watcher: its container is running and healthy (heartbeat younger than 90 s).
 
-Verdicts are pure functions of what was read; `gather` does the reading.
+`faultline backends continuity` checks a past window instead: the raw series the metric catalog
+reads (span metrics every 15 s, container metrics every 10 s) have no hole longer than
+`CONTINUITY_MAX_GAP`, three catalog steps. The M1 acceptance run checks the history before T0 and
+the whole recording window, so a machine that slept stops the run (owner, 2026-10-17).
+
+Verdicts are pure functions of what was read; `gather` and `continuity` do the reading.
 """
 
 import asyncio
 import contextlib
 import itertools
+import math
 import subprocess
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
@@ -36,7 +42,8 @@ from faultline.telemetry.live.flagd_sync import FlagdSyncClient
 from faultline.telemetry.live.http import client, expect_ok, request_json
 from faultline.telemetry.live.jaeger import JaegerReader
 from faultline.telemetry.live.prometheus import Matrix, parse_matrix
-from faultline.telemetry.timeparse import from_iso8601
+from faultline.telemetry.metric_catalog import STEP
+from faultline.telemetry.timeparse import from_iso8601, to_rfc3339
 
 FRESH: Final = timedelta(minutes=2)
 MAX_GAP: Final = timedelta(seconds=18)
@@ -54,6 +61,15 @@ SPAN_METRICS_QUERY: Final = (
 # the container started count.
 _UPTIME: Final = 'otelcol_process_uptime_seconds_total{job="otelcol-contrib"}'
 _REFUSED: Final = 'otelcol_exporter_send_failed_log_records_total{exporter="opensearch"}'
+# Continuity of the series the metric catalog reads (owner's decision of 2026-10-17, M1
+# acceptance run): no hole of more than three catalog steps over the history and the incident.
+# A machine that slept or a VM that was paused leaves one in every series.
+CONTINUITY_MAX_GAP: Final = 3 * STEP
+CONTINUITY_CHUNK: Final = timedelta(minutes=15)
+CONTINUITY_SERIES: Final = (
+    ("span metrics", 'traces_span_metrics_calls_total{span_kind="SPAN_KIND_SERVER"}'),
+    ("container metrics", "container_memory_usage_total_bytes"),
+)
 
 
 def current_collector_queries(started: datetime) -> tuple[str, str]:
@@ -150,6 +166,55 @@ def watcher_verdict(status: str | None) -> Check:
     if status is None:
         return Check("flag watcher", False, "no running container")
     return Check("flag watcher", "(healthy)" in status, status)
+
+
+def continuity_verdict(name: str, matrix: Matrix, window: TimeWindow, max_gap: timedelta) -> Check:
+    """No hole longer than `max_gap` in one family of raw series over `window`.
+
+    A hole is the time between two consecutive samples of one series, or between an edge of the
+    window and the family's first or last sample: a paused VM or a stopped collector leaves one
+    in every series. A series that starts or stops inside the window (a new error status) is
+    not a hole."""
+    stamps = sorted({ts for _, points in matrix for ts, _ in points})
+    if not stamps:
+        return Check(name, False, f"no sample from {_hms(window.start)} to {_hms(window.end)} UTC")
+    holes = [(window.start, stamps[0]), (stamps[-1], window.end)]
+    holes += [
+        (earlier, later)
+        for _, points in matrix
+        for (earlier, _), (later, _) in itertools.pairwise(points)
+    ]
+    start, end = max(holes, key=lambda hole: hole[1] - hole[0])
+    worst = end - start
+    detail = (
+        f"largest hole {worst.total_seconds():.1f} s, {_hms(start)} to {_hms(end)} UTC, over"
+        f" {len(matrix)} series (at most {max_gap.total_seconds():.0f} s)"
+    )
+    return Check(name, worst <= max_gap, detail)
+
+
+def merge_chunks(chunks: list[Matrix]) -> Matrix:
+    """One matrix from several reads of consecutive ranges: points of the same series joined in
+    time order, a point read twice kept once."""
+    merged: dict[tuple[tuple[str, str], ...], dict[datetime, float]] = {}
+    for matrix in chunks:
+        for labels, points in matrix:
+            merged.setdefault(tuple(sorted(labels.items())), {}).update(points)
+    return [(dict(key), sorted(points.items())) for key, points in sorted(merged.items())]
+
+
+def chunk_ends(window: TimeWindow, chunk: timedelta) -> list[datetime]:
+    """The evaluation times of reads of at most `chunk` that cover `window` once."""
+    ends = []
+    end = window.start + chunk
+    while end < window.end:
+        ends.append(end)
+        end += chunk
+    return [*ends, window.end]
+
+
+def _hms(moment: datetime) -> str:
+    return moment.strftime("%H:%M:%S")
 
 
 # Parsing (pure)
@@ -321,3 +386,30 @@ async def gather(
         _guarded("flagd", lambda: _flagd(settings)),
     )
     return [check for group in groups for check in group] + [watcher_verdict(watcher_status())]
+
+
+async def continuity(
+    settings: Settings, window: TimeWindow, max_gap: timedelta = CONTINUITY_MAX_GAP
+) -> list[Check]:
+    """`faultline backends continuity`: judge each family of the catalog's source series over
+    `window`, read as raw samples in `CONTINUITY_CHUNK` pieces (one answer for 2 h of span
+    metrics could pass the client's size cap)."""
+    checks = []
+    async with client(str(settings.prometheus_url)) as http:
+        for name, selector in CONTINUITY_SERIES:
+            chunks = []
+            for end in chunk_ends(window, CONTINUITY_CHUNK):
+                seconds = math.ceil(
+                    (end - max(window.start, end - CONTINUITY_CHUNK)).total_seconds()
+                )
+                answer = await request_json(
+                    http,
+                    "prometheus",
+                    "GET",
+                    "/api/v1/query",
+                    params={"query": f"{selector}[{seconds}s]", "time": to_rfc3339(end)},
+                )
+                matrix, _ = parse_matrix(expect_ok(answer, "prometheus"))
+                chunks.append(matrix)
+            checks.append(continuity_verdict(name, merge_chunks(chunks), window, max_gap))
+    return checks

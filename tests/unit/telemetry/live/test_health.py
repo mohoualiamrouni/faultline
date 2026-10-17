@@ -9,6 +9,7 @@ from typer.testing import CliRunner
 
 from faultline import cli
 from faultline.cli import app
+from faultline.domain.base import TimeWindow
 from faultline.domain.errors import BackendUnavailable
 from faultline.telemetry.live import health
 from faultline.telemetry.live.health import (
@@ -51,6 +52,124 @@ def test_span_metrics_fail_when_stale_or_absent() -> None:
     assert not span_metrics_verdict([series(stale + 30, stale + 15, stale)], NOW).ok
     assert not span_metrics_verdict([], NOW).ok
     assert not span_metrics_verdict([series(5)], NOW).ok  # one sample: no gap yet
+
+
+# Continuity over a past window (owner, 2026-10-17: the acceptance run's sleep guard)
+
+WINDOW = TimeWindow(start=NOW - timedelta(minutes=10), end=NOW)
+MAX = health.CONTINUITY_MAX_GAP
+
+
+def steady(
+    service: str, *, every_s: int = 15, skip: tuple[int, int] = (0, -1), first_s: int = 5
+) -> tuple[dict[str, str], list[tuple[datetime, float]]]:
+    """Samples every `every_s` from `first_s` after the window start; none in `skip` (seconds)."""
+    offsets = range(first_s, int((WINDOW.end - WINDOW.start).total_seconds()) + 1, every_s)
+    points = [
+        (WINDOW.start + timedelta(seconds=s), 1.0) for s in offsets if not skip[0] <= s < skip[1]
+    ]
+    return {"service_name": service}, points
+
+
+def test_continuity_passes_on_steady_series() -> None:
+    check = health.continuity_verdict("span metrics", [steady("cart"), steady("ad")], WINDOW, MAX)
+    assert check.ok, check.detail
+    assert "largest hole 15.0 s" in check.detail
+    assert "over 2 series (at most 45 s)" in check.detail
+
+
+def test_continuity_fails_on_a_hole_in_every_series() -> None:
+    """A paused VM: no series has a sample for two minutes."""
+    paused = (180, 300)
+    matrix = [steady("cart", skip=paused), steady("ad", skip=paused)]
+    check = health.continuity_verdict("span metrics", matrix, WINDOW, MAX)
+    assert not check.ok
+    assert "largest hole 135.0 s, 08:52:50 to 08:55:05 UTC" in check.detail
+
+
+def test_a_series_that_starts_inside_the_window_is_not_a_hole() -> None:
+    """An error status series appears when errors start (T0)."""
+    matrix = [steady("cart"), steady("payment", first_s=300)]
+    assert health.continuity_verdict("span metrics", matrix, WINDOW, MAX).ok
+
+
+def test_holes_at_the_edges_of_the_window_count() -> None:
+    late = health.continuity_verdict("span metrics", [steady("cart", first_s=60)], WINDOW, MAX)
+    assert not late.ok
+    assert "08:50:00 to 08:51:00 UTC" in late.detail
+    early_end = steady("cart", skip=(530, 601))
+    assert not health.continuity_verdict("span metrics", [early_end], WINDOW, MAX).ok
+
+
+def test_continuity_fails_without_a_sample() -> None:
+    check = health.continuity_verdict("container metrics", [], WINDOW, MAX)
+    assert not check.ok
+    assert check.detail == "no sample from 08:50:00 to 09:00:00 UTC"
+
+
+def test_chunks_are_joined_by_series_and_a_point_read_twice_is_kept_once() -> None:
+    first = [({"service_name": "cart"}, [(NOW, 1.0), (NOW + timedelta(seconds=15), 2.0)])]
+    second = [
+        (
+            {"service_name": "cart"},
+            [(NOW + timedelta(seconds=15), 2.0), (NOW + timedelta(seconds=30), 3.0)],
+        ),
+        ({"service_name": "ad"}, [(NOW, 9.0)]),
+    ]
+    merged = health.merge_chunks([first, second])
+    assert merged == [
+        ({"service_name": "ad"}, [(NOW, 9.0)]),
+        (
+            {"service_name": "cart"},
+            [(NOW, 1.0), (NOW + timedelta(seconds=15), 2.0), (NOW + timedelta(seconds=30), 3.0)],
+        ),
+    ]
+
+
+def test_chunk_ends_cover_the_window_once() -> None:
+    long = TimeWindow(start=NOW - timedelta(hours=2, minutes=15), end=NOW)
+    ends = health.chunk_ends(long, timedelta(minutes=15))
+    assert len(ends) == 9
+    assert ends[0] == long.start + timedelta(minutes=15)
+    assert ends[-1] == NOW
+    assert health.chunk_ends(WINDOW, timedelta(minutes=15)) == [NOW]
+
+
+def test_continuity_command_fails_on_a_hole_and_refuses_a_naive_time(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    async def continuity(_settings: object, window: TimeWindow) -> list[Check]:
+        assert window == WINDOW
+        return [
+            Check("span metrics", False, "largest hole 135.0 s"),
+            Check("container metrics", True, "ok"),
+        ]
+
+    monkeypatch.setattr(health, "continuity", continuity)
+    args = [
+        "backends",
+        "continuity",
+        "--start",
+        "2026-10-11T08:50:00Z",
+        "--end",
+        "2026-10-11T11:00:00+02:00",
+    ]
+    result = CliRunner().invoke(app, args)
+    assert result.exit_code == 1
+    assert "FAIL  span metrics: largest hole 135.0 s" in result.output
+    naive = CliRunner().invoke(
+        app,
+        [
+            "backends",
+            "continuity",
+            "--start",
+            "2026-10-11T08:50:00",
+            "--end",
+            "2026-10-11T09:00:00Z",
+        ],
+    )
+    assert naive.exit_code == 1
+    assert "TimestampError" in naive.output
 
 
 def test_traces_fail_when_jaeger_is_silent() -> None:

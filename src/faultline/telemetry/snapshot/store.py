@@ -117,10 +117,12 @@ def write_snapshot(
     redaction_version: str,
     ok_trace_sample_pct: int,
     max_bytes: int | None = None,
+    faultline_commit: str | None = None,
 ) -> SnapshotMeta:
     """Write a new snapshot. Spans are whole traces: a span may start outside the event window
     when another span of its trace starts inside it (M1 slice 7, ADR 0006). With `max_bytes`, a
-    snapshot whose files would exceed it in total is refused before anything is written."""
+    snapshot whose files would exceed it in total is refused before anything is written.
+    `faultline_commit` names the code that recorded it (`meta.json`)."""
     case = contents.case
     redactor(redaction_version)  # UnknownRedactionVersion: a snapshot names a released version
     directory = snapshot_dir(cases_dir, case.case_id)
@@ -183,6 +185,7 @@ def write_snapshot(
         redaction_version=redaction_version,
         ok_trace_sample_pct=ok_trace_sample_pct,
         tool_versions={"faultline": __version__, "pyarrow": parquet.PYARROW_VERSION},
+        faultline_commit=faultline_commit,
         # Hashes of the bytes in memory, not of files read back (review of slice 7, finding 7).
         files={name: hashlib.sha256(data).hexdigest() for name, data in files.items()},
     )

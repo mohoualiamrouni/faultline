@@ -6,11 +6,12 @@ from pathlib import Path
 
 import duckdb
 import pytest
+from pydantic import ValidationError
 
 from faultline.domain.errors import SnapshotError
 from faultline.security.redaction import REDACTION_VERSION
 from faultline.telemetry.metric_catalog import catalog_sha256
-from faultline.telemetry.snapshot.format import DATA_FILES, META_FILE
+from faultline.telemetry.snapshot.format import DATA_FILES, META_FILE, SnapshotMeta
 from faultline.telemetry.snapshot.store import file_sha256, load_snapshot, write_snapshot
 from tests.fixtures import synthetic_snapshot as fixture
 
@@ -117,3 +118,18 @@ def test_rows_outside_their_window_are_refused(tmp_path: Path) -> None:
             ok_trace_sample_pct=10,
         )  # fmt: skip
     assert not (tmp_path / fixture.SNAPSHOT_ID).exists()
+
+
+@pytest.mark.parametrize("commit", ["ab" * 20, None])
+def test_meta_names_the_recording_commit(commit: str | None) -> None:
+    meta = load_snapshot(COMMITTED, fixture.SNAPSHOT_ID).meta.model_dump()
+    assert (
+        SnapshotMeta.model_validate({**meta, "faultline_commit": commit}).faultline_commit == commit
+    )
+
+
+@pytest.mark.parametrize("commit", ["AB" * 20, "ab" * 19, "ab" * 20 + "\n", "HEAD"])
+def test_meta_refuses_anything_but_a_full_commit_id(commit: str) -> None:
+    meta = load_snapshot(COMMITTED, fixture.SNAPSHOT_ID).meta.model_dump()
+    with pytest.raises(ValidationError):
+        SnapshotMeta.model_validate({**meta, "faultline_commit": commit})

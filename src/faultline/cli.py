@@ -318,6 +318,24 @@ def backends_check(
         raise typer.Exit(code=1)
 
 
+@backends_app.command("continuity")
+def backends_continuity(
+    start: Annotated[str, typer.Option(help="Window start, ISO 8601 with an offset.")],
+    end: Annotated[str, typer.Option(help="Window end, ISO 8601 with an offset.")],
+) -> None:
+    """Fail if a series the metric catalog reads has a hole of more than three 15 s steps in the
+    window (the M1 acceptance run checks its history before T0, then the whole recording)."""
+    try:
+        window = commands.parse_window(start, end)
+        checks = asyncio.run(health.continuity(Settings(), window))
+    except _CALL_ERRORS as error:
+        raise _fail("backends continuity", error) from error
+    for check in checks:
+        typer.echo(health.line(check))
+    if not all(check.ok for check in checks):
+        raise typer.Exit(code=1)
+
+
 @snapshot_app.command("record")
 def snapshot_record(
     case_id: Annotated[str, typer.Option(help="Snapshot id: lowercase letters, digits, - and _.")],
@@ -354,6 +372,7 @@ def snapshot_record(
         raise _fail("snapshot record", error) from error
     typer.echo(
         f"snapshot record: OK: {meta.snapshot_id}, recorded at {meta.recorded_at.isoformat()}"
+        f" by commit {meta.faultline_commit}"
     )
     for name, digest in sorted(meta.files.items()):
         typer.echo(f"  {name} sha256 {digest}")
@@ -369,6 +388,8 @@ def snapshot_verify(snapshot_id: str) -> None:
         raise _fail("snapshot verify", error) from error
     windows = summary.case.windows
     typer.echo(f"snapshot verify: OK: {snapshot_id}, T0 {summary.case.t0.isoformat()}")
+    typer.echo(f"  recorded at {summary.meta.recorded_at.isoformat()} by commit"
+               f" {summary.meta.faultline_commit or 'unknown (no commit recorded)'}")  # fmt: skip
     for name in ("history", "control", "incident"):
         window = getattr(windows, name)
         typer.echo(f"  {name}: {window.start.isoformat()} to {window.end.isoformat()}")

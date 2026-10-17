@@ -97,6 +97,7 @@ async def _record(demo: FakeDemo, tmp_path: Path, **options: object) -> None:
             default_case("c1", T0, END, "3.1.0"),
             tmp_path,
             now=options.pop("now", NOW),  # type: ignore[arg-type]
+            faultline_commit=options.pop("faultline_commit", None),  # type: ignore[arg-type]
             options=ExportOptions(**options),  # type: ignore[arg-type]
         )
     finally:
@@ -145,9 +146,10 @@ async def test_a_window_jaeger_has_partly_forgotten_is_refused(tmp_path: Path) -
 async def test_a_window_jaeger_holds_whole_is_recorded(tmp_path: Path) -> None:
     control_start = T0 - timedelta(minutes=32)
     spans = [_span(i, control_start + timedelta(seconds=10 * i)) for i in range(6 * 42)]
-    await _record(FakeDemo.from_contents(spans=spans), tmp_path)
+    await _record(FakeDemo.from_contents(spans=spans), tmp_path, faultline_commit="ab" * 20)
     replay = ReplayBackend.open(tmp_path, "c1")
     assert replay.snapshot.meta.redaction_version == REDACTION_VERSION
+    assert replay.snapshot.meta.faultline_commit == "ab" * 20  # the recording code, in meta.json
     found = await replay.find_spans(replay.snapshot.case.windows.event_window, limit=1000)
     assert len(found) == 6 * 42
 

@@ -313,8 +313,10 @@ async def record_snapshot(
     *,
     now: datetime,
     options: ExportOptions = DEFAULT_OPTIONS,
+    faultline_commit: str | None = None,
 ) -> SnapshotMeta:
-    """Read the case's windows from the live backends and write the snapshot."""
+    """Read the case's windows from the live backends and write the snapshot, naming the commit
+    of the recording code in `meta.json`."""
     windows = case.windows
     if windows.incident.end > now - options.settle:
         raise SnapshotError(
@@ -354,6 +356,7 @@ async def record_snapshot(
         redaction_version=rules.version,
         ok_trace_sample_pct=OK_TRACE_SAMPLE_PCT,
         max_bytes=options.max_bytes,
+        faultline_commit=faultline_commit,
     )
     log.info("snapshot.record.done", case_id=case.case_id)
     return meta

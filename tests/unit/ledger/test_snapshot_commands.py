@@ -1,6 +1,7 @@
 """`faultline snapshot record` and `verify` without a network or a database (M1 slice 7)."""
 
 import shutil
+import subprocess
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -9,8 +10,10 @@ import pytest
 from typer.testing import CliRunner
 
 from faultline.cli import app
+from faultline.config.settings import Settings
 from faultline.domain.errors import ConfigError
-from faultline.ledger import commands
+from faultline.ledger import commands, db
+from faultline.telemetry.snapshot import exporter
 from faultline.telemetry.snapshot.format import SnapshotCase
 from tests.fixtures import synthetic_snapshot as synthetic
 
@@ -74,8 +77,73 @@ def test_verify_prints_windows_and_rows(monkeypatch: pytest.MonkeyPatch, tmp_pat
     result = CliRunner().invoke(app, ["snapshot", "verify", synthetic.SNAPSHOT_ID])
     assert result.exit_code == 0, result.output
     assert "snapshot verify: OK" in result.output
+    assert "by commit unknown (no commit recorded)" in result.output  # a generated fixture
     assert "traces.parquet: 174 rows" in result.output
     (tmp_path / synthetic.SNAPSHOT_ID / "logs.parquet").write_bytes(b"tampered")
     result = CliRunner().invoke(app, ["snapshot", "verify", synthetic.SNAPSHOT_ID])
     assert result.exit_code == 1
     assert "does not match its manifest" in result.output
+
+
+# The commit in meta.json (owner, 2026-10-17)
+
+
+def git(repo: Path, *args: str) -> str:
+    return subprocess.run(  # noqa: S603
+        ["git", "-C", str(repo), "-c", "user.name=t", "-c", "user.email=t@example.com", *args],  # noqa: S607
+        capture_output=True,
+        text=True,
+        check=True,
+        timeout=30,
+    ).stdout.strip()
+
+
+@pytest.fixture
+def checkout(tmp_path: Path) -> Path:
+    git(tmp_path, "init", "-q")
+    (tmp_path / "src").mkdir()
+    (tmp_path / "src" / "module.py").write_text("x = 1\n")
+    git(tmp_path, "add", ".")
+    git(tmp_path, "commit", "-q", "-m", "first")
+    return tmp_path
+
+
+def test_a_snapshot_names_the_commit_of_a_clean_checkout(checkout: Path) -> None:
+    head = git(checkout, "rev-parse", "HEAD")
+    assert commands.recording_commit(checkout) == head
+    (checkout / "data").mkdir()
+    (checkout / "data" / "out.parquet").write_text("x")  # untracked outside src/: allowed
+    assert commands.recording_commit(checkout) == head
+
+
+@pytest.mark.parametrize("change", ["tracked", "staged", "untracked under src"])
+def test_recording_refuses_a_checkout_that_differs_from_its_commit(
+    checkout: Path, change: str
+) -> None:
+    if change == "tracked":
+        (checkout / "src" / "module.py").write_text("x = 2\n")
+    elif change == "staged":
+        (checkout / "new.txt").write_text("y")
+        git(checkout, "add", "new.txt")
+    else:
+        (checkout / "src" / "new.py").write_text("y = 1\n")
+    with pytest.raises(ConfigError, match="clean checkout"):
+        commands.recording_commit(checkout)
+
+
+def test_recording_refuses_a_directory_outside_git(tmp_path: Path) -> None:
+    with pytest.raises(ConfigError, match="cannot read the git commit"):
+        commands.recording_commit(tmp_path)
+
+
+async def test_a_dirty_checkout_records_nothing(monkeypatch: pytest.MonkeyPatch) -> None:
+    def dirty() -> str:
+        raise ConfigError("record from a clean checkout")
+
+    monkeypatch.setattr(commands, "recording_commit", dirty)
+    monkeypatch.setattr(db, "create_engine", _never)
+    case = commands.snapshot_case(
+        "m1-x", "2026-10-11T12:00:00Z", "2026-10-11T12:10:00Z", "3.1.0", {}
+    )
+    with pytest.raises(ConfigError, match="clean checkout"):
+        await commands.record_snapshot(Settings(), case, exporter.DEFAULT_OPTIONS)
