@@ -1,22 +1,23 @@
 """Parity: the same tool calls on two backends give the same digests (SPEC 4.2, M1 slice 7).
 
-`compare` runs each call through a fresh registry on each backend, with the same investigation
-range, control window, clock and timeout, and reports per call the two outcomes, digests and
+`compare` runs each call through a fresh registry on each backend, in the context the agent side
+builds for the same alert (`tools.investigation`, ADR 0010: range, reference window and clock from
+the alert's start), with the same timeout, and reports per call the two outcomes, digests and
 `full_result_sha256`. Live mode and the replay of a snapshot recorded from it must agree on every
 v1 tool (M1 acceptance criterion 1). The plan placed this module under `telemetry/`; it runs the
 tool registry, and `telemetry` does not depend on `tools`, so it lives here.
 """
 
-from collections.abc import Callable, Mapping
+from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import datetime
 
-from faultline.domain.base import TimeWindow
 from faultline.domain.calls import AnyToolCall
 from faultline.domain.contracts import Evidence
 from faultline.telemetry.backend import TelemetryBackend
 from faultline.tools.catalog import default_registry
 from faultline.tools.evidence import InMemoryEvidenceSink
+from faultline.tools.investigation import alert_context
 from faultline.tools.registry import DEFAULT_TIMEOUT_SECONDS, ToolContext
 
 PARITY_AGENT = "cli"
@@ -59,36 +60,13 @@ async def _run(
     )
 
 
-def _context(
-    backend: TelemetryBackend,
-    sink: InMemoryEvidenceSink,
-    *,
-    investigation_id: str,
-    bounds: TimeWindow,
-    topology_window: TimeWindow,
-    clock: Callable[[], datetime],
-    timeout_seconds: float,
-) -> ToolContext:
-    return ToolContext(
-        investigation_id=investigation_id,
-        agent=PARITY_AGENT,
-        backend=backend,
-        sink=sink,
-        bounds=bounds,
-        topology_window=topology_window,
-        clock=clock,
-        timeout_seconds=timeout_seconds,
-    )
-
-
 async def compare(
     calls: Mapping[str, AnyToolCall],
     left: TelemetryBackend,
     right: TelemetryBackend,
     *,
-    bounds: TimeWindow,
-    topology_window: TimeWindow,
-    clock: Callable[[], datetime],
+    alert_start: datetime,
+    now: datetime,
     timeout_seconds: float = DEFAULT_TIMEOUT_SECONDS,
 ) -> list[ParityResult]:
     """One result per call, in name order. Each call gets its own investigation on each side, so
@@ -98,13 +76,13 @@ async def compare(
         sides: list[Side] = []
         for backend in (left, right):
             sink = InMemoryEvidenceSink()
-            context = _context(
-                backend,
-                sink,
+            context = alert_context(
+                alert_start,
+                now,
                 investigation_id=f"parity-{name}",
-                bounds=bounds,
-                topology_window=topology_window,
-                clock=clock,
+                agent=PARITY_AGENT,
+                backend=backend,
+                sink=sink,
                 timeout_seconds=timeout_seconds,
             )
             sides.append(await _run(call, backend, sink, context))

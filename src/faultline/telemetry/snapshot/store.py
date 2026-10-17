@@ -6,12 +6,14 @@ caps, writes them into a new hidden directory through its descriptor and renames
 snapshot id. A snapshot is immutable: writing over an existing one is refused, every file is
 created with `O_EXCL`, and a failed write leaves nothing behind.
 
-`load_snapshot` reads each file exactly once and keeps its bytes: the hash is computed on those
-bytes and the parsers read the same bytes, so a file swapped on disk after the check is never used
-(security review of slice 2, finding 1). Every file is opened relative to the snapshot directory
-with `O_NOFOLLOW`, must be a regular file, and must fit a size cap. The snapshot id is checked
-before it becomes part of a path. The replay backend loads the Parquet bytes it is given and never
-opens a path.
+Two loaders (ADR 0010): `load_snapshot_data` reads what the agent side may see, `meta.json` and
+the data files, and never opens `case.yaml`; `load_snapshot`, for the evaluation side, adds the
+case and checks it against the manifest and the extents. Both read each file exactly once and
+keep its bytes: the hash is computed on those bytes and the parsers read the same bytes, so a file
+swapped on disk after the check is never used (security review of slice 2, finding 1). Every file
+is opened relative to the snapshot directory with `O_NOFOLLOW`, must be a regular file, and must
+fit a size cap. The snapshot id is checked before it becomes part of a path. The replay backend
+loads the Parquet bytes it is given and never opens a path.
 
 Error messages name the snapshot id and a fixed file name, never file content or a local path:
 they can reach a model through the MCP server (slice 8).
@@ -24,7 +26,7 @@ import secrets
 import shutil
 import stat
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, fields
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Final
@@ -39,6 +41,7 @@ from faultline.domain.errors import SnapshotError
 from faultline.observability.logging import get_logger
 from faultline.security.redaction import redactor
 from faultline.telemetry.metric_catalog import SPAN_METRICS_FLUSH_INTERVAL, STEP, catalog_sha256
+from faultline.telemetry.reference import investigable, reference_window
 from faultline.telemetry.snapshot import parquet
 from faultline.telemetry.snapshot.format import (
     ALERTS_FILE,
@@ -47,12 +50,14 @@ from faultline.telemetry.snapshot.format import (
     DATA_FILES,
     FORMAT_VERSION,
     LOGS_FILE,
+    MANIFEST_FILES,
     META_FILE,
     METRICS_FILE,
     STATUS_FILE,
     TOPOLOGY_FILE,
     TRACES_FILE,
     SnapshotCase,
+    SnapshotExtents,
     SnapshotMeta,
 )
 from faultline.telemetry.timeparse import EPOCH
@@ -91,17 +96,50 @@ class SnapshotContents:
     topology: Sequence[TopologyEdge] = ()
 
 
-@dataclass(frozen=True)
-class LoadedSnapshot:
-    """A verified snapshot: parsed small files and the verified bytes of the Parquet files."""
+@dataclass(frozen=True, kw_only=True)
+class SnapshotData:
+    """What the agent side may see of a verified snapshot: the manifest, the parsed small data
+    files and the verified bytes of the Parquet files. No case (ADR 0010)."""
 
-    case: SnapshotCase
     meta: SnapshotMeta
     parquet: Mapping[str, bytes] = field(repr=False)
     alerts: tuple[Alert, ...] = ()
     changes: tuple[ChangeEvent, ...] = ()
     status: tuple[UpstreamStatus, ...] = ()
     topology: tuple[TopologyEdge, ...] = ()
+
+
+@dataclass(frozen=True, kw_only=True)
+class LoadedSnapshot(SnapshotData):
+    """A verified snapshot with its case, for the evaluation side."""
+
+    case: SnapshotCase
+
+
+def case_extents(case: SnapshotCase, alerts: Sequence[Alert]) -> SnapshotExtents:
+    """The extents of a snapshot of `case`. The service graph's window is the reference window
+    of the case's alert, by the agent side's own rule (ADR 0010). Refused: no alert named, an
+    alert that cannot start an investigation, or a reference window that reaches the injection
+    or a decoy, or lies outside the recorded events."""
+    if case.trigger_alert is None:
+        raise SnapshotError(f"snapshot {case.case_id}: the case names no alert to investigate")
+    found = [alert for alert in investigable(alerts) if alert.fingerprint == case.trigger_alert]
+    if not found:
+        raise SnapshotError(f"snapshot {case.case_id}: the case's alert is not among its alerts")
+    reference = reference_window(found[0].starts_at)
+    if reference.end > min((case.t0, *case.decoy_times)):
+        raise SnapshotError(
+            f"snapshot {case.case_id}: the alert's reference window reaches the injection or a"
+            " decoy, so it is not a fault-free baseline"
+        )
+    try:
+        return SnapshotExtents(
+            metrics=case.windows.history, events=case.windows.event_window, topology=reference
+        )
+    except ValidationError as error:
+        raise SnapshotError(
+            f"snapshot {case.case_id}: the alert's reference window lies outside the events"
+        ) from error
 
 
 def snapshot_dir(cases_dir: Path, snapshot_id: str) -> Path:
@@ -149,6 +187,7 @@ def write_snapshot(
     ]
     if outside:
         raise SnapshotError(f"{len(outside)} change(s) do not overlap the history window")
+    extents = case_extents(case, contents.alerts)
 
     files = {
         CASE_FILE: _yaml(case.model_dump(mode="json")),
@@ -186,6 +225,7 @@ def write_snapshot(
         ok_trace_sample_pct=ok_trace_sample_pct,
         tool_versions={"faultline": __version__, "pyarrow": parquet.PYARROW_VERSION},
         faultline_commit=faultline_commit,
+        extents=extents,
         # Hashes of the bytes in memory, not of files read back (review of slice 7, finding 7).
         files={name: hashlib.sha256(data).hexdigest() for name, data in files.items()},
     )
@@ -195,22 +235,38 @@ def write_snapshot(
     return meta
 
 
-def load_snapshot(cases_dir: Path, snapshot_id: str) -> LoadedSnapshot:
-    """Read, verify and parse a snapshot. Each file is read once; the checks and the parsers see
-    the same bytes."""
+def load_snapshot_data(cases_dir: Path, snapshot_id: str) -> SnapshotData:
+    """Read, verify and parse what the agent side may see: `meta.json` and the data files. Never
+    opens `case.yaml` (ADR 0010). Each file is read once; the checks and the parsers see the same
+    bytes."""
     checked = _checked_id(snapshot_id)
-    files = _read_snapshot_files(cases_dir, checked)
+    return _parse_data(checked, _read_snapshot_files(cases_dir, checked, DATA_FILES))
+
+
+def load_snapshot(cases_dir: Path, snapshot_id: str) -> LoadedSnapshot:
+    """The evaluation side's view: the data and the case, which must match the manifest, name
+    this snapshot and give the extents `meta.json` records."""
+    checked = _checked_id(snapshot_id)
+    files = _read_snapshot_files(cases_dir, checked, MANIFEST_FILES)
+    data = _parse_data(checked, files)
+    if hashlib.sha256(files[CASE_FILE]).hexdigest() != data.meta.files[CASE_FILE]:
+        raise SnapshotError(f"snapshot {checked}: {CASE_FILE} does not match its manifest")
+    case = _parse(SnapshotCase, _load_yaml(files[CASE_FILE], CASE_FILE), checked, CASE_FILE)
+    if case.case_id != checked:
+        raise SnapshotError(f"snapshot {checked}: {CASE_FILE} names another case")
+    if case_extents(case, data.alerts) != data.meta.extents:
+        raise SnapshotError(f"snapshot {checked}: the extents in {META_FILE} differ from the case")
+    return LoadedSnapshot(case=case, **{f.name: getattr(data, f.name) for f in fields(data)})
+
+
+def _parse_data(checked: str, files: Mapping[str, bytes]) -> SnapshotData:
     meta = _parse(SnapshotMeta, _load_json(files[META_FILE], META_FILE), checked, META_FILE)
     if meta.snapshot_id != checked:
         raise SnapshotError(f"snapshot {checked}: {META_FILE} names another snapshot")
     for name in DATA_FILES:
         if hashlib.sha256(files[name]).hexdigest() != meta.files[name]:
             raise SnapshotError(f"snapshot {checked}: {name} does not match its manifest")
-    case = _parse(SnapshotCase, _load_yaml(files[CASE_FILE], CASE_FILE), checked, CASE_FILE)
-    if case.case_id != checked:
-        raise SnapshotError(f"snapshot {checked}: {CASE_FILE} names another case")
-    return LoadedSnapshot(
-        case=case,
+    return SnapshotData(
         meta=meta,
         parquet={name: files[name] for name in PARQUET_FILES},
         alerts=_parse_list(Alert, files, checked, ALERTS_FILE),
@@ -235,8 +291,11 @@ def _checked_id(snapshot_id: str) -> str:
         raise SnapshotError("invalid snapshot id") from error
 
 
-def _read_snapshot_files(cases_dir: Path, snapshot_id: str) -> dict[str, bytes]:
-    """The bytes of every snapshot file, read through descriptors that follow no symbolic link.
+def _read_snapshot_files(
+    cases_dir: Path, snapshot_id: str, names: Sequence[str]
+) -> dict[str, bytes]:
+    """The bytes of `meta.json` and of `names`, read through descriptors that follow no symbolic
+    link.
 
     `cases_dir` comes from configuration and may itself be a link; the snapshot directory and its
     files may not.
@@ -254,7 +313,7 @@ def _read_snapshot_files(cases_dir: Path, snapshot_id: str) -> dict[str, bytes]:
             raise SnapshotError(f"snapshot {snapshot_id} not found") from error
         try:
             files = {META_FILE: _read_file(directory, META_FILE, MAX_TEXT_BYTES, snapshot_id)}
-            for name in DATA_FILES:
+            for name in names:
                 cap = MAX_PARQUET_BYTES if name in PARQUET_FILES else MAX_TEXT_BYTES
                 files[name] = _read_file(directory, name, cap, snapshot_id)
             return files

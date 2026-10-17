@@ -4,8 +4,10 @@ fault is visible in a digest (`test_the_injected_fault_is_visible`).
 
 Run right after `faultline snapshot record` (M1 plan, "Acceptance criteria"), with the demo still
 up: `FAULTLINE_PARITY_SNAPSHOT=<id> make test-demo` (default id `m1-parity-001`). Jaeger's memory
-store forgets its oldest traces, so the live side must still hold the control window: run it
-within minutes of the recording. Skipped when the demo or the snapshot is missing. No paid API.
+store forgets its oldest traces, so the live side must still hold the event window: run it
+within minutes of the recording. Both sides get the context the agent side builds from the case's
+alert (ADR 0010); the test reads the case only to choose its calls' windows. Skipped when the
+demo or the snapshot is missing. No paid API.
 
 Live trace tools read every trace of their window (ADR 0006), which takes tens of seconds over
 the incident window at the demo's load: the calls get a 300 s timeout here, and the report
@@ -15,6 +17,7 @@ prints each side's time.
 import json
 import os
 from collections.abc import AsyncIterator
+from datetime import datetime
 
 import httpx2
 import pytest
@@ -27,10 +30,12 @@ from faultline.domain.errors import SnapshotError
 from faultline.ledger import db
 from faultline.telemetry.live.backend import LiveBackend, open_live_backend
 from faultline.telemetry.replay.backend import ReplayBackend
+from faultline.telemetry.snapshot.format import SnapshotCase
+from faultline.telemetry.snapshot.store import load_snapshot
 from faultline.tools import parity
 from faultline.tools.catalog import TELEMETRY_TOOLS, default_registry
 from faultline.tools.evidence import InMemoryEvidenceSink
-from faultline.tools.registry import ToolContext
+from faultline.tools.investigation import alert_context, replay_now
 from faultline.tools.signal import error_ratio_signals, fault_visible
 
 pytestmark = [pytest.mark.live, pytest.mark.demo]
@@ -70,8 +75,19 @@ def replay() -> ReplayBackend:
         pytest.skip(f"no snapshot {SNAPSHOT} to compare with ({error})")
 
 
+def _case() -> SnapshotCase:
+    """The evaluation side reads the case to choose its calls; the tools never do (ADR 0010)."""
+    return load_snapshot(Settings().cases_dir, SNAPSHOT).case
+
+
+def _alert_start(replay: ReplayBackend) -> datetime:
+    """The start of the case's alert, from which both sides derive their windows."""
+    [alert] = [a for a in replay.snapshot.alerts if a.fingerprint == _case().trigger_alert]
+    return alert.starts_at
+
+
 async def _calls(replay: ReplayBackend) -> dict[str, AnyToolCall]:
-    windows = replay.snapshot.case.windows
+    windows = _case().windows
     incident, control = _window(windows.incident), _window(windows.control)
     errors = await replay.find_spans(windows.incident, errors_only=True, limit=1000)
     roots = [span for span in errors if span.parent_span_id is None]
@@ -107,16 +123,14 @@ async def _calls(replay: ReplayBackend) -> dict[str, AnyToolCall]:
 async def test_every_v1_tool_identical_live_and_replay(
     live: LiveBackend, replay: ReplayBackend
 ) -> None:
-    windows = replay.snapshot.case.windows
     calls = await _calls(replay)
     assert {call.tool for call in calls.values()} == set(TELEMETRY_TOOLS)
     results = await parity.compare(
         calls,
         live,
         replay,
-        bounds=windows.history,
-        topology_window=windows.control,
-        clock=lambda: replay.snapshot.meta.recorded_at,
+        alert_start=_alert_start(replay),
+        now=replay_now(replay.snapshot),
         timeout_seconds=TIMEOUT_SECONDS,
     )
     report = parity.report(results)
@@ -132,14 +146,13 @@ async def test_the_injected_fault_is_visible(replay: ReplayBackend) -> None:
     """Parity proves nothing if the fault does not show: `paymentFailure` at 50% must pass the
     rule fixed before the run (`faultline.tools.signal`) on the recorded snapshot. The digests
     are identical live (the parity test above), so the replay side is enough."""
-    windows = replay.snapshot.case.windows
+    windows = _case().windows
     results = {}
     for service in SIGNAL_SERVICES:
         sink = InMemoryEvidenceSink()
-        context = ToolContext(
-            investigation_id=f"signal-{service}", agent="cli", backend=replay, sink=sink,
-            bounds=windows.history, topology_window=windows.control,
-            clock=lambda: replay.snapshot.meta.recorded_at,
+        context = alert_context(
+            _alert_start(replay), replay_now(replay.snapshot), investigation_id=f"signal-{service}",
+            agent="cli", backend=replay, sink=sink,
         )  # fmt: skip
         result = await default_registry().call(
             context,

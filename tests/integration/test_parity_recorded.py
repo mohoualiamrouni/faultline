@@ -21,8 +21,10 @@ from pydantic import TypeAdapter
 
 from faultline.domain.base import TimeWindow
 from faultline.domain.calls import AnyToolCall, ToolCall
+from faultline.domain.contracts import Alert, Severity
 from faultline.telemetry.live import jaeger
 from faultline.telemetry.metric_catalog import STEP, align
+from faultline.telemetry.reference import reference_window
 from faultline.telemetry.replay.backend import ReplayBackend
 from faultline.telemetry.snapshot import exporter
 from faultline.telemetry.snapshot.exporter import ExportOptions, record_snapshot
@@ -32,6 +34,7 @@ from faultline.telemetry.timeparse import from_iso8601
 from faultline.telemetry.types import ChangeEvent
 from faultline.tools import parity
 from faultline.tools.catalog import TELEMETRY_TOOLS
+from faultline.tools.investigation import replay_now
 from tests.fixtures import synthetic_snapshot as synthetic
 from tests.fixtures.fake_demo import FakeDemo
 from tests.unit.tools.conftest import TOOL_CALLS
@@ -53,15 +56,21 @@ def _window(start: str, end: str) -> dict[str, str]:
 
 # The recording: logs from 18:07:15 to 18:09:43, spans from 18:10:55 to 18:13:57, catalog series
 # from 18:07:15 to 18:13:45, flag changes at 18:08:46 and 18:13:46. `productCatalogFailure` was
-# turned on at 18:08:45; the windows below are cut to fit the data, so the control window holds
-# whole traces (for the service graph) and the incident window spans, not to label the case.
-REC_T0 = _at("18:12:50")
+# turned on at 18:08:45. The case below is cut to fit the data, not to label anything: its alert,
+# at 18:26, puts the reference window (17:54 to 18:14, ADR 0010) over the recorded traces, so the
+# service graph is not empty, and its event window covers every call.
+REC_T0 = _at("18:14:00")
+REC_ALERT = Alert(
+    fingerprint="0123456789abcdef", name="FaultlineErrorRatioHigh", severity=Severity.SEV3,
+    service="product-catalog", labels={"service_name": "product-catalog"}, annotations={},
+    starts_at=_at("18:26:00"), source="alertmanager",
+)  # fmt: skip
 REC_WINDOWS = SnapshotWindows(
-    history=align(TimeWindow(start=REC_T0 - timedelta(hours=2), end=_at("18:14:00")), STEP),
-    control=TimeWindow(start=_at("18:07:00"), end=_at("18:12:40")),
-    incident=TimeWindow(start=_at("18:12:40"), end=_at("18:14:00")),
+    history=align(TimeWindow(start=REC_T0 - timedelta(hours=2), end=_at("18:30:00")), STEP),
+    control=TimeWindow(start=_at("17:50:00"), end=_at("18:12:40")),
+    incident=TimeWindow(start=_at("18:12:40"), end=_at("18:30:00")),
 )
-REC_NOW = _at("18:18:14")
+REC_NOW = _at("18:31:00")
 
 
 def _recorded_calls(trace_id: str, entry: tuple[str, str]) -> dict[str, AnyToolCall]:
@@ -107,6 +116,7 @@ def _assert_identical(results: list[parity.ParityResult]) -> None:
 
 async def test_every_v1_tool_identical_on_the_recorded_demo(tmp_path: Path) -> None:
     demo = FakeDemo.from_recording(RECORDING)
+    demo.add_alert(REC_ALERT)
     case = SnapshotCase(case_id="m1-recorded", demo_version="3.1.0", t0=REC_T0, windows=REC_WINDOWS)
     changes = TypeAdapter(list[ChangeEvent]).validate_json((RECORDING / "changes.json").read_text())
     live = demo.live_backend(changes)
@@ -119,20 +129,16 @@ async def test_every_v1_tool_identical_on_the_recorded_demo(tmp_path: Path) -> N
         assert spans, "the recording's kept traces reached the snapshot"
         root = next(span for span in spans if span.parent_span_id is None)
         calls = _recorded_calls(root.trace_id, (root.service, root.operation))
+        now = replay_now(replay.snapshot)
         results = await parity.compare(
-            calls,
-            live,
-            replay,
-            bounds=REC_WINDOWS.history,
-            topology_window=REC_WINDOWS.control,
-            clock=lambda: REC_NOW,
+            calls, live, replay, alert_start=REC_ALERT.starts_at, now=now
         )
-        topology = await replay.topology(REC_WINDOWS.control)
-        recorded_changes = await replay.list_changes(REC_WINDOWS.history)
+        topology = await replay.topology(reference_window(REC_ALERT.starts_at))
+        recorded_changes = await replay.list_changes(replay.snapshot.meta.extents.metrics)
     finally:
         await live.aclose()
     _assert_identical(results)
-    assert topology, "the control window holds whole traces"
+    assert topology, "the reference window holds whole traces"
     assert len(recorded_changes) == len(changes) == 2
 
 
@@ -155,12 +161,8 @@ async def test_synthetic_round_trip_is_identical_and_loses_nothing(
         )
         exported = ReplayBackend.open(tmp_path, synthetic.SNAPSHOT_ID)
         calls = {name: CALLS.validate_python(payload) for name, payload in TOOL_CALLS.items()}
-        windows = synthetic.WINDOWS
         compare = functools.partial(
-            parity.compare,
-            bounds=windows.history,
-            topology_window=windows.control,
-            clock=lambda: synthetic.RECORDED_AT,
+            parity.compare, alert_start=synthetic.ALERT_STARTS_AT, now=synthetic.INCIDENT_END
         )
         live_vs_exported = await compare(calls, live, exported)
         reference = ReplayBackend.open(synthetic.SNAPSHOTS_DIR, synthetic.SNAPSHOT_ID)

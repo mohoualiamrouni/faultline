@@ -187,19 +187,7 @@ class FakeDemo:
                 }
             )
         for alert in alerts:
-            demo.alerts.append(
-                {
-                    "labels": {"alertname": alert.name, **alert.labels},
-                    "annotations": dict(alert.annotations),
-                    "fingerprint": alert.fingerprint,
-                    "startsAt": alert.starts_at.isoformat(),
-                    "endsAt": (alert.starts_at + timedelta(hours=1)).isoformat(),
-                    "updatedAt": alert.starts_at.isoformat(),
-                    "receivers": [{"name": "null"}],
-                    "status": {"state": "active", "silencedBy": [], "inhibitedBy": [],
-                               "mutedBy": []},
-                }
-            )  # fmt: skip
+            demo.add_alert(alert)
         return demo
 
     def live_backend(self, changes: Sequence[ChangeEvent] = ()) -> LiveBackend:
@@ -216,6 +204,22 @@ class FakeDemo:
             identity="live:fake-demo",
             clients=clients,
         )
+
+    def add_alert(self, alert: Alert) -> None:
+        """An alert as Alertmanager's API v2 lists it, firing for an hour."""
+        self.alerts.append(
+            {
+                "labels": {"alertname": alert.name, **alert.labels},
+                "annotations": dict(alert.annotations),
+                "fingerprint": alert.fingerprint,
+                "startsAt": alert.starts_at.isoformat(),
+                "endsAt": (alert.starts_at + timedelta(hours=1)).isoformat(),
+                "updatedAt": alert.starts_at.isoformat(),
+                "receivers": [{"name": "null"}],
+                "status": {"state": "active", "silencedBy": [], "inhibitedBy": [],
+                           "mutedBy": []},
+            }
+        )  # fmt: skip
 
     def alertmanager(self) -> AlertmanagerReader:
         transport = httpx2.MockTransport(self.handle)

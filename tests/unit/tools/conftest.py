@@ -1,5 +1,6 @@
 """Shared fixtures for tool tests: the synthetic snapshot, a context, one call per tool."""
 
+import dataclasses
 import hashlib
 from collections.abc import Iterator
 from datetime import timedelta
@@ -12,6 +13,7 @@ from faultline.domain.calls import AnyToolCall, ToolCall
 from faultline.telemetry.replay.backend import ReplayBackend
 from faultline.tools.catalog import default_registry
 from faultline.tools.evidence import EvidenceSink, InMemoryEvidenceSink
+from faultline.tools.investigation import alert_context
 from faultline.tools.registry import ToolContext, ToolRegistry
 from tests.fixtures import synthetic_snapshot as fixture
 
@@ -76,16 +78,16 @@ def registry() -> ToolRegistry:
 
 
 def make_context(backend: Any, sink: EvidenceSink, **overrides: Any) -> ToolContext:
-    fields: dict[str, Any] = {
-        "investigation_id": "inv-1",
-        "agent": "cli",
-        "backend": backend,
-        "sink": sink,
-        "bounds": fixture.WINDOWS.history,
-        "topology_window": fixture.WINDOWS.control,
-        "clock": lambda: fixture.RECORDED_AT,
-    }
-    return ToolContext(**(fields | overrides))
+    """The context the agent side builds for the fixture's alert (ADR 0010), with overrides."""
+    context = alert_context(
+        fixture.ALERT_STARTS_AT,
+        fixture.INCIDENT_END,  # the end of the recorded data: "now" on replay
+        investigation_id="inv-1",
+        agent="cli",
+        backend=backend,
+        sink=sink,
+    )
+    return dataclasses.replace(context, **overrides)
 
 
 @pytest.fixture

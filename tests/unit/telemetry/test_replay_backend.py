@@ -9,6 +9,7 @@ import pytest
 from faultline.domain.base import TimeWindow
 from faultline.domain.errors import SnapshotCatalogMismatch, SnapshotError, WindowOutsideSnapshot
 from faultline.telemetry.backend import TelemetryBackend
+from faultline.telemetry.reference import reference_window
 from faultline.telemetry.replay.backend import ReplayBackend
 from faultline.telemetry.snapshot.store import load_snapshot
 from tests.fixtures import synthetic_snapshot as fixture
@@ -122,7 +123,7 @@ async def test_changes_overlap_and_service(backend: ReplayBackend) -> None:
 
 
 async def test_topology_and_status(backend: ReplayBackend) -> None:
-    edges = await backend.topology(fixture.WINDOWS.control)
+    edges = await backend.topology(reference_window(fixture.ALERT_STARTS_AT))
     assert [(e.caller, e.callee) for e in edges] == sorted((c, d) for c, d, _ in fixture.EDGES)
     status = await backend.upstream_status(
         "stripe", "https://status.example.com/api/v2/summary.json"
@@ -151,6 +152,8 @@ async def test_only_the_fixed_statements_run(backend: ReplayBackend) -> None:
 
 
 async def test_topology_of_another_window_is_refused(backend: ReplayBackend) -> None:
-    """A snapshot records the service graph of its control window only (M1 slice 7)."""
-    with pytest.raises(WindowOutsideSnapshot, match="control window only"):
-        await backend.topology(fixture.WINDOWS.incident)
+    """A snapshot records the service graph of its alert's reference window only (ADR 0010);
+    the case's control window, which no agent may know, is refused like any other."""
+    for window in (fixture.WINDOWS.incident, fixture.WINDOWS.control):
+        with pytest.raises(WindowOutsideSnapshot, match="one reference window only"):
+            await backend.topology(window)

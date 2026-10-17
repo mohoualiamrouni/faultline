@@ -27,8 +27,9 @@ SPEC 4.2 requires a replayed snapshot to give the same digests as live mode. Six
 3. Live trace search is complete: an answer with 100 traces is discarded and its window halved, until
    every answer holds fewer. Bounds: 2,000 requests and 100,000 spans per call, no split below 1 ms;
    past them the call fails as `unavailable`, never silently partial.
-4. `TelemetryBackend.topology(window)` takes the window; tools pass the control window; replay refuses
-   any other window.
+4. `TelemetryBackend.topology(window)` takes the window; replay refuses any other window than the one
+   it recorded. Tools pass the reference window derived from the alert (revised on 2026-10-17 by
+   ADR 0010; the first version passed the case's control window, which agents may not know).
 5. The exporter stores text as `sanitize` without its length cap. Cleaning stored text equals cleaning
    raw text (tested on 5,000+ corpus and demo texts, 500+ attribute maps, and Hypothesis inputs).
 6. The exporter refuses a snapshot whose first trace minute holds less than half the control window's

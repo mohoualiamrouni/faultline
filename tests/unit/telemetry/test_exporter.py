@@ -11,9 +11,11 @@ from hypothesis import given
 from hypothesis import strategies as st
 
 from faultline.domain.base import TimeWindow
+from faultline.domain.contracts import Alert, Severity
 from faultline.domain.errors import SnapshotError
 from faultline.security.redaction import REDACTION_VERSION
 from faultline.telemetry.metric_catalog import STEP, align
+from faultline.telemetry.reference import reference_window
 from faultline.telemetry.replay.backend import ReplayBackend
 from faultline.telemetry.snapshot.exporter import (
     ExportOptions,
@@ -22,9 +24,10 @@ from faultline.telemetry.snapshot.exporter import (
     coverage,
     default_case,
     record_snapshot,
+    trigger_alert,
 )
 from faultline.telemetry.snapshot.format import MIN_HISTORY
-from faultline.telemetry.snapshot.store import SnapshotContents, write_snapshot
+from faultline.telemetry.snapshot.store import SnapshotContents, load_snapshot, write_snapshot
 from faultline.telemetry.types import ChangeEvent, SpanRecord
 from tests.fixtures import synthetic_snapshot as synthetic
 from tests.fixtures.fake_demo import FakeDemo
@@ -32,6 +35,18 @@ from tests.fixtures.fake_demo import FakeDemo
 T0 = datetime(2026, 10, 11, 12, 0, 7, tzinfo=UTC)
 END = T0 + timedelta(minutes=10)
 NOW = END + timedelta(minutes=2)
+
+
+def _alert(name: str, starts_at: datetime, fingerprint: str) -> Alert:
+    return Alert(
+        fingerprint=fingerprint, name=name, severity=Severity.SEV3, service="payment",
+        labels={"service_name": "payment"}, annotations={}, starts_at=starts_at,
+        source="alertmanager",
+    )  # fmt: skip
+
+
+# The incident's alert: its start sets the service graph's window (ADR 0010).
+ALERT = _alert("FaultlineErrorRatioHigh", T0 + timedelta(minutes=2, seconds=13), "0123456789abcdef")
 
 
 def _span(index: int, start: datetime) -> SpanRecord:
@@ -89,6 +104,7 @@ def test_coverage() -> None:
 
 
 async def _record(demo: FakeDemo, tmp_path: Path, **options: object) -> None:
+    demo.add_alert(ALERT)
     live = demo.live_backend()
     try:
         await record_snapshot(
@@ -150,8 +166,48 @@ async def test_a_window_jaeger_holds_whole_is_recorded(tmp_path: Path) -> None:
     replay = ReplayBackend.open(tmp_path, "c1")
     assert replay.snapshot.meta.redaction_version == REDACTION_VERSION
     assert replay.snapshot.meta.faultline_commit == "ab" * 20  # the recording code, in meta.json
-    found = await replay.find_spans(replay.snapshot.case.windows.event_window, limit=1000)
+    found = await replay.find_spans(replay.snapshot.meta.extents.events, limit=1000)
     assert len(found) == 6 * 42
+    loaded = load_snapshot(tmp_path, "c1")  # the evaluation side's view
+    assert loaded.case.trigger_alert == ALERT.fingerprint
+    assert loaded.meta.extents.topology == reference_window(ALERT.starts_at)
+
+
+WATCHDOG, RATIO = "FaultlineWatchdog", "FaultlineErrorRatioHigh"
+
+
+@pytest.mark.parametrize(
+    ("alerts", "chosen"),
+    [
+        # the watchdog and an alert that started before T0 never start the investigation
+        ([(WATCHDOG, 1, "a" * 16), (RATIO, -60, "b" * 16), (RATIO, 180, "c" * 16),
+          (RATIO, 120, "d" * 16)], "d" * 16),
+        # equal starts: the smaller fingerprint, so the choice never depends on Alertmanager's order
+        ([(RATIO, 120, "f" * 16), (RATIO, 120, "e" * 16)], "e" * 16),
+    ],
+)  # fmt: skip
+def test_the_case_alert_is_the_first_one_from_t0(
+    alerts: list[tuple[str, int, str]], chosen: str
+) -> None:
+    case = default_case("c1", T0, END, "3.1.0")
+    found = [_alert(name, T0 + timedelta(seconds=s), fp) for name, s, fp in alerts]
+    assert trigger_alert(found, case).fingerprint == chosen
+
+
+def test_without_an_alert_from_t0_nothing_is_recorded(tmp_path: Path) -> None:
+    case = default_case("c1", T0, END, "3.1.0")
+    late = _alert("FaultlineErrorRatioHigh", END + timedelta(seconds=1), "bbbbbbbbbbbbbbbb")
+    with pytest.raises(SnapshotError, match="nothing starts an investigation"):
+        trigger_alert([_alert("FaultlineWatchdog", T0, "aaaaaaaaaaaaaaaa"), late], case)
+
+
+async def test_the_service_graph_is_read_over_the_alert_reference_window(tmp_path: Path) -> None:
+    demo = FakeDemo()
+    await _record(demo, tmp_path, min_trace_coverage=0.0)  # no trace: only the graph matters
+    [request] = [r for r in demo.requests if r.url.path.endswith("/api/dependencies")]
+    reference = reference_window(ALERT.starts_at)
+    assert int(request.url.params["endTs"]) == int(reference.end.timestamp() * 1000)
+    assert int(request.url.params["lookback"]) == 20 * 60 * 1000
 
 
 async def test_a_snapshot_over_the_size_cap_is_refused(tmp_path: Path) -> None:
@@ -246,6 +302,7 @@ def test_the_coverage_option_must_be_a_share(value: float) -> None:
 
 async def test_reading_stops_at_the_deadline(tmp_path: Path) -> None:
     demo = FakeDemo()
+    demo.add_alert(ALERT)
     live = demo.live_backend()
 
     async def slow_search(window: TimeWindow, service: str | None = None) -> list[SpanRecord]:

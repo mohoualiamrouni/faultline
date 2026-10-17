@@ -18,7 +18,8 @@ from typing import Any
 import pytest
 import yaml
 
-from faultline.telemetry.metric_catalog import SPAN_METRICS_FLUSH_INTERVAL
+from faultline.telemetry.metric_catalog import SPAN_METRICS_FLUSH_INTERVAL, template
+from faultline.telemetry.reference import WATCHDOG_ALERTS
 from tests.unit.conftest import REPO_ROOT
 
 DEMO = REPO_ROOT / "deploy" / "otel-demo"
@@ -545,6 +546,28 @@ def test_restart_check_fails_the_make_target() -> None:
     )
     assert result.returncode == 1
     assert "payment: restart 'unless-stopped'" in result.stderr
+
+
+def faultline_rules() -> dict[str, dict[str, Any]]:
+    groups = yaml.safe_load((OVERLAYS / "rules" / "faultline.rules.yml").read_text())["groups"]
+    return {rule["alert"]: rule for group in groups for rule in group["rules"]}
+
+
+def test_the_incident_rule_is_the_catalog_error_ratio_above_five_percent() -> None:
+    """Investigations start from an alert (ADR 0010); the rule reads what the agent's
+    `metrics.compare` reads, and keeps firing long enough for the recording to find it."""
+    rule = faultline_rules()["FaultlineErrorRatioHigh"]
+    expected = f"{template('error_ratio').promql} > 0.05"
+    assert " ".join(rule["expr"].split()) == " ".join(expected.split())
+    assert (rule["for"], rule["keep_firing_for"]) == ("1m", "10m")
+    assert rule["labels"] == {"severity": "warning", "source": "faultline"}
+
+
+def test_only_the_watchdog_never_starts_an_investigation() -> None:
+    always_firing = {
+        name for name, rule in faultline_rules().items() if rule["expr"] == "vector(1)"
+    }
+    assert always_firing == WATCHDOG_ALERTS
 
 
 def test_watchdog_rule_always_fires() -> None:

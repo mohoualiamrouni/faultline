@@ -1,8 +1,22 @@
 {
+ "extents": {
+  "events": {
+   "end": "2026-09-27T12:10:00Z",
+   "start": "2026-09-27T11:28:00Z"
+  },
+  "metrics": {
+   "end": "2026-09-27T12:10:00Z",
+   "start": "2026-09-27T10:00:00Z"
+  },
+  "topology": {
+   "end": "2026-09-27T11:50:00Z",
+   "start": "2026-09-27T11:30:00Z"
+  }
+ },
  "faultline_commit": null,
  "files": {
   "alerts.json": "3c07cc9b6125f2349140f884176d8ac8575216617fbaedf6b8298f7b1d6e7bf4",
-  "case.yaml": "5ab45fc1b77eb975263754ee1999f1d0d0c18db9b66c3f0f6a6d2a69dfa161f7",
+  "case.yaml": "689228eee396212a130c7b055326c6f54a302fee08cc5e6ab5258bedb581c4a6",
   "changes.json": "69981f8f5558d369d465fefe13fc493690e05cc998432732cee6490395de71ea",
   "logs.parquet": "8c272ef057533e6ceddab7b9efc3ce6c900593761acc378cc573247c206893e0",
   "metrics.parquet": "95bdaf502656e6dd371004fd4b0e556df2240b24fdda988f5e81f4a28488855a",
@@ -10,7 +24,7 @@
   "topology.json": "e2ec147ef9d1e1d519119f21b6ef1e769299d3f8835978e13fd1f35b2cb0513e",
   "traces.parquet": "c91925d7862dcc9fdd7ff610b8fd88e96c58081dc2dc30f327b7cd976e704c70"
  },
- "format_version": "1",
+ "format_version": "2",
  "metric_catalog_sha256": "85142a01616100dbfcea3912c87462c58985a6405cc59ce596214944c1fcf40c",
  "metric_step_s": 15,
  "ok_trace_sample_pct": 10,

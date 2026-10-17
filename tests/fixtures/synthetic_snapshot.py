@@ -41,6 +41,8 @@ T0: Final = datetime(2026, 9, 27, 12, 0, tzinfo=UTC)
 INCIDENT_END: Final = T0 + timedelta(minutes=10)
 RECORDED_AT: Final = INCIDENT_END + timedelta(minutes=5)
 DECOY_AT: Final = T0 - timedelta(minutes=8)
+ALERT_FINGERPRINT: Final = "a1b2c3d4e5f60718"  # the case's alert
+ALERT_STARTS_AT: Final = T0 + timedelta(minutes=2)
 SERVICES: Final = ("cart", "checkout", "frontend", "payment", "product-catalog")
 EDGES: Final = (
     ("checkout", "cart", 1800),
@@ -160,19 +162,20 @@ def contents() -> SnapshotContents:
             windows=WINDOWS,
             decoy_times=(DECOY_AT,),
             scenario={"flag": "paymentFailure", "variant": "50%"},
+            trigger_alert=ALERT_FINGERPRINT,
         ),
         series=series(),
         spans=spans(),
         logs=logs(),
         alerts=[
             Alert(
-                fingerprint="a1b2c3d4e5f60718",
+                fingerprint=ALERT_FINGERPRINT,
                 name="CheckoutErrorRatioHigh",
                 severity=Severity.SEV2,
                 service="checkout",
                 labels={"service_name": "checkout"},
                 annotations={"summary": "checkout error ratio above 5% for 1m"},
-                starts_at=T0 + timedelta(minutes=2),
+                starts_at=ALERT_STARTS_AT,
                 source="replay",
             )
         ],

@@ -143,6 +143,13 @@ def tools_call(
     ledger: Annotated[
         str, typer.Option(help="Where evidence goes: postgres (needs `make up`) or memory.")
     ] = "postgres",
+    alert: Annotated[
+        str | None,
+        typer.Option(
+            help="Fingerprint of the alert investigated; its start sets the windows (ADR 0010)."
+            " Default: the snapshot's only alert that can start an investigation."
+        ),
+    ] = None,
 ) -> None:
     """Call a tool on a recorded snapshot and print its digest and evidence id."""
     try:
@@ -156,7 +163,12 @@ def tools_call(
         call = commands.parse_call(tool, decoded)
         called = asyncio.run(
             commands.call_tool(
-                Settings(), call, snapshot, investigation or commands.new_investigation_id(), ledger
+                Settings(),
+                call,
+                snapshot,
+                investigation or commands.new_investigation_id(),
+                ledger,
+                alert,
             )
         )
     except (
@@ -393,6 +405,9 @@ def snapshot_verify(snapshot_id: str) -> None:
     for name in ("history", "control", "incident"):
         window = getattr(windows, name)
         typer.echo(f"  {name}: {window.start.isoformat()} to {window.end.isoformat()}")
+    reference = summary.meta.extents.topology
+    typer.echo(f"  alert {summary.case.trigger_alert}: reference window"
+               f" {reference.start.isoformat()} to {reference.end.isoformat()}")  # fmt: skip
     for name, count in sorted(summary.rows.items()):
         size = summary.bytes.get(name)
         typer.echo(f"  {name}: {count} rows" + (f", {size} bytes" if size is not None else ""))

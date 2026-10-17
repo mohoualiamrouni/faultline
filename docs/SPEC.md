@@ -234,8 +234,9 @@ Campaigns run unattended and resume after interruption. Expect several hours per
 
 ### 5.5 Snapshot format (replay)
 `data/cases/<case_id>/` (gitignored; the repo tracks labels and manifests only):
-- `case.yaml`: label and metadata (demo version, injector version, scenario parameters, T0, windows, split).
-- `alerts.json`
+- `case.yaml`: label and metadata (demo version, injector version, scenario parameters, T0, windows, split,
+  the case's alert). Evaluation side only: no agent-side code reads it (ADR 0010), and a snapshot
+  directory without it still serves every tool.
 - `metrics.parquet`: long format (`ts`, `metric`, `service`, `labels_json`, `value`). `metric` is the
   name of a metric catalog template (`telemetry/metric_catalog.py`), not a raw series: Prometheus
   evaluates each template at 15 s on an epoch-aligned grid over the history window (at least 2 h
@@ -245,13 +246,17 @@ Campaigns run unattended and resume after interruption. Expect several hours per
   `int(trace_id[-8:], 16) % 100 < 10` (10%); live mode applies the same selection. Whole traces: a
   trace is kept when one of its spans starts in the event window (control start to incident end).
 - `logs.parquet`: (`ts`, `service`, `severity`, `body`, `attrs_json`, `trace_id`), event window.
-- `alerts.json`: alerts that started in the event window.
+- `alerts.json`: alerts that started in the event window. The case's alert is the first one, the
+  watchdog aside, that started from T0 to the end of the incident; an investigation's windows come
+  from its start (ADR 0010).
 - `changes.json`: the change feed exactly as the agent would see it, for the history window.
 - `status.json`: upstream provider status responses captured during the window.
-- `topology.json`: service graph of the traces inside the control window.
-- `meta.json`: tool versions, sampling rates, content hashes, metric catalog hash, redaction version,
-  and the commit of the code that recorded it (`snapshot record` refuses a checkout that differs
-  from its commit).
+- `topology.json`: service graph over the reference window of the case's alert: the 20 minutes ending
+  12 minutes before it started (ADR 0010), the window the agent side derives from the alert alone.
+- `meta.json`: format version (2), tool versions, sampling rates, content hashes, metric catalog hash,
+  redaction version, the commit of the code that recorded it (`snapshot record` refuses a checkout
+  that differs from its commit), and the extents of the data (metrics, events, topology), which bound
+  what replay serves.
 
 Text (bodies, operations, attribute keys and values, change descriptions) is stored sanitized and
 redacted with the recorded redaction version, never cut. `faultline snapshot record` writes a
@@ -311,6 +316,12 @@ Design rules:
 5. Identical repeated calls within an investigation return the existing evidence id with a note instead of
    re-running. This blocks the "meaningless repetition" failure mode.
 6. Timeouts everywhere. Live mode caches with a short TTL; replay mode caches permanently.
+7. An investigation's windows come from its alert alone, by one fixed rule, the same live and on
+   replay (`telemetry/reference.py`, ADR 0010): with A the alert's start truncated to the second,
+   the reference window the topology tools read is A − 32 min to A − 12 min, and every call window is
+   cut to A − 2 h up to now (on replay, the end of the recorded data). Everything an agent sees in an
+   evaluation must exist in production: agent-side code never reads `case.yaml`
+   (`tests/contract/test_case_isolation.py`).
 
 #### 6.4.1 Tool catalog (v1)
 Parameters are typed per tool in `faultline.domain.calls` (ADR 0003), with bounds enforced there

@@ -7,6 +7,7 @@ scenario:
   flag: paymentFailure
   variant: 50%
 t0: '2026-09-27T12:00:00Z'
+trigger_alert: a1b2c3d4e5f60718
 windows:
   control:
     end: '2026-09-27T11:48:00Z'

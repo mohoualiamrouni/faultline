@@ -60,8 +60,8 @@ typecheck: ## Type-check with mypy (strict on src/)
 	$(RUN) mypy
 
 .PHONY: test
-test: ## Unit tests (no network, no paid API)
-	$(RUN) pytest tests/unit
+test: ## Unit and contract tests (no network, no paid API)
+	$(RUN) pytest tests/unit tests/contract
 
 # Every `make check` keeps its full output in logs/check/<UTC time>.log (git-ignored), so an
 # intermittent failure is never lost. The log starts with the commit and the working tree state.

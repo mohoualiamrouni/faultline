@@ -7,9 +7,12 @@ with `write_snapshot`:
   the complete Jaeger search, kept by the snapshot's trace selection (`sampling`);
 - log records of the event window, read in `log_chunk` pieces, each split again while it holds
   `LOG_CHUNK_LIMIT` records or more or the scan stops at its bound, so none is lost;
-- the changes that overlap the history window, the service graph of the control window, and the
-  alerts Alertmanager holds that started in the event window. `status.json` stays empty until
-  `status.upstream` is real (the milestone allows it).
+- the alerts Alertmanager holds that started in the event window, read first: the case's alert,
+  the first one after T0 (`trigger_alert`), is written into `case.yaml`, and the service graph
+  is read over its reference window (`telemetry.reference`, ADR 0010), the window the agent
+  side derives from the alert alone;
+- the changes that overlap the history window. `status.json` stays empty until `status.upstream`
+  is real (the milestone allows it).
 
 Text is stored as `stored_text` makes it: normalized, without invisible characters and redacted
 with the current version, never cut. The tools clean text again when they read it, and cleaning
@@ -18,6 +21,8 @@ the redaction corpus and the recorded demo lines), so a replayed digest equals t
 Attribute keys are stored the same way; two keys equal after that keep the first in key order.
 
 Guards, each a refusal with a reason rather than a silent gap:
+- an alert must have started from T0 to the end of the incident window, and its reference window
+  must end before the injection and every decoy (`store.case_extents`);
 - the incident must have ended `settle` ago, so the last points have been pushed and indexed;
 - the history window must lie on the catalog grid, so live and replay read the same points;
 - Jaeger's memory store forgets its oldest traces when full (`MEMORY_MAX_TRACES`: 25,000 upstream,
@@ -33,7 +38,7 @@ Guards, each a refusal with a reason rather than a silent gap:
 import asyncio
 import math
 import statistics
-from collections.abc import Awaitable, Callable, Mapping
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -48,6 +53,7 @@ from faultline.security.sanitize import sanitize
 from faultline.telemetry.live.alertmanager import AlertmanagerReader
 from faultline.telemetry.live.backend import LiveBackend
 from faultline.telemetry.metric_catalog import STEP, align, catalog_names
+from faultline.telemetry.reference import investigable, reference_window
 from faultline.telemetry.sampling import OK_TRACE_SAMPLE_PCT, select_traces
 from faultline.telemetry.snapshot.format import SnapshotCase, SnapshotMeta, SnapshotWindows
 from faultline.telemetry.snapshot.store import SnapshotContents, write_snapshot
@@ -259,24 +265,46 @@ _Read = tuple[
     list[ChangeEvent],
     list[TopologyEdge],
     list[Alert],
+    Alert,
 ]
+
+
+def trigger_alert(alerts: Sequence[Alert], case: SnapshotCase) -> Alert:
+    """The alert that starts the case's investigation (ADR 0010): the first one, the watchdog
+    aside, that started from T0 to the end of the incident window. Refused when none did: nothing
+    would start an investigation."""
+    started = [
+        alert
+        for alert in investigable(alerts)
+        if case.t0 <= alert.starts_at <= case.windows.incident.end
+    ]
+    if not started:
+        raise SnapshotError(
+            "no alert started from T0 to the end of the incident window: nothing starts an"
+            " investigation"
+        )
+    return started[0]
 
 
 async def _read(
     live: LiveBackend,
     alertmanager: AlertmanagerReader,
-    windows: SnapshotWindows,
+    case: SnapshotCase,
     options: ExportOptions,
 ) -> _Read:
+    windows = case.windows
+    # Alerts first: the case's alert sets the service graph's window, and Alertmanager stops
+    # answering with an alert some time after it resolves.
+    alerts = await alertmanager.alerts(windows.event_window)
+    trigger = trigger_alert(alerts, case)
     spans, control_counts = await export_traces(live.jaeger.search, windows, options.trace_chunk)
     log.info("snapshot.record.traces", spans=len(spans), control_counts=control_counts)
     check_trace_coverage(control_counts, options.min_trace_coverage)
     series = await export_series(live, windows.history)
     logs = await export_logs(live, windows.event_window, options.log_chunk)
     changes = await live.list_changes(windows.history)
-    topology = await live.topology(windows.control)
-    alerts = await alertmanager.alerts(windows.event_window)
-    return series, spans, logs, changes, topology, alerts
+    topology = await live.topology(reference_window(trigger.starts_at))
+    return series, spans, logs, changes, topology, alerts, trigger
 
 
 def check_names(
@@ -329,12 +357,13 @@ async def record_snapshot(
     log.info("snapshot.record.start", case_id=case.case_id)
     try:
         async with asyncio.timeout(options.deadline.total_seconds()):
-            read = await _read(live, alertmanager, windows, options)
+            read = await _read(live, alertmanager, case, options)
     except TimeoutError as error:
         raise SnapshotError(
             f"reading the windows took more than {options.deadline.total_seconds():g} s"
         ) from error
-    series, spans, logs, changes, topology, alerts = read
+    series, spans, logs, changes, topology, alerts, trigger = read
+    case = SnapshotCase.model_validate({**case.model_dump(), "trigger_alert": trigger.fingerprint})
     log.info("snapshot.record.read", case_id=case.case_id, series=len(series), spans=len(spans),
              logs=len(logs), changes=len(changes), edges=len(topology),
              alerts=len(alerts))  # fmt: skip

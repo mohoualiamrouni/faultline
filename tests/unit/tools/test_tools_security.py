@@ -124,14 +124,14 @@ def test_change_point_cost_is_bounded() -> None:
 
 async def test_a_full_day_of_top_anomalies_finishes_within_its_timeout() -> None:
     day = [float(i % 7) for i in range(int(timedelta(hours=24) / STEP))]
-    start = fixture.RECORDED_AT - timedelta(hours=24)
+    start = fixture.INCIDENT_END - timedelta(hours=24)  # "now" on replay: the end of the data
     services = [f"svc-{i}" for i in range(10)]
     backend = FakeBackend(series={m: [grid_series(m, s, day, start) for s in services] for m in
                                   ("rps", "error_ratio", "latency_p50_ms", "latency_p95_ms",
                                    "latency_p99_ms", "cpu_cores", "memory_bytes")})  # fmt: skip
-    bounds = TimeWindow(start=start - timedelta(hours=1), end=fixture.RECORDED_AT)
+    bounds = TimeWindow(start=start - timedelta(hours=1), end=fixture.INCIDENT_END)
     context = make_context(backend, InMemoryEvidenceSink(), bounds=bounds, timeout_seconds=5.0)
-    whole = {"start": start.isoformat(), "end": fixture.RECORDED_AT.isoformat()}
+    whole = {"start": start.isoformat(), "end": fixture.INCIDENT_END.isoformat()}
     result = await default_registry().call(
         context, call({"tool": "metrics.top_anomalies", "window": whole, "k": 5})
     )

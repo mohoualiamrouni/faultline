@@ -1,9 +1,11 @@
 """Replay backend: the `TelemetryBackend` protocol over a recorded snapshot (SPEC 4.2, 5.5).
 
-Opening a snapshot verifies it (`load_snapshot`: id, manifest, file hashes, all on bytes read once)
-and refuses one recorded with another metric catalog (`SnapshotCatalogMismatch`, M1 plan
-condition 1). The verified Parquet bytes are decoded by pyarrow, their schema checked exactly, and
-the tables handed to DuckDB in memory: DuckDB never opens a path.
+Opening a snapshot verifies what the agent side may see of it (`load_snapshot_data`: id,
+manifest, file hashes, all on bytes read once; never `case.yaml`, ADR 0010) and refuses one
+recorded with another metric catalog (`SnapshotCatalogMismatch`, M1 plan condition 1). The limits
+of every read are the extents `meta.json` records. The verified Parquet bytes are decoded by
+pyarrow, their schema checked exactly, and the tables handed to DuckDB in memory: DuckDB never
+opens a path.
 
 The DuckDB connection is locked from the moment it is created (security review of slice 2):
 external access, extension loading and installing, community extensions and every later setting
@@ -40,7 +42,7 @@ from faultline.security.redaction import redactor
 from faultline.telemetry.metric_catalog import STEP, align, catalog_sha256
 from faultline.telemetry.snapshot import parquet
 from faultline.telemetry.snapshot.format import LOGS_FILE, METRICS_FILE, TRACES_FILE
-from faultline.telemetry.snapshot.store import LoadedSnapshot, load_snapshot
+from faultline.telemetry.snapshot.store import SnapshotData, load_snapshot_data
 from faultline.telemetry.timeparse import EPOCH
 from faultline.telemetry.types import (
     LOG_LEVELS,
@@ -116,7 +118,7 @@ def _from_us(value: int) -> datetime:
 
 
 class ReplayBackend:
-    def __init__(self, snapshot: LoadedSnapshot, *, catalog_sha: str | None = None) -> None:
+    def __init__(self, snapshot: SnapshotData, *, catalog_sha: str | None = None) -> None:
         expected = catalog_sha if catalog_sha is not None else catalog_sha256()
         if snapshot.meta.metric_catalog_sha256 != expected:
             raise SnapshotCatalogMismatch(
@@ -129,7 +131,7 @@ class ReplayBackend:
 
     @classmethod
     def open(cls, cases_dir: Path, snapshot_id: str) -> "ReplayBackend":
-        return cls(load_snapshot(cases_dir, snapshot_id))
+        return cls(load_snapshot_data(cases_dir, snapshot_id))
 
     @property
     def mode(self) -> Literal["live", "replay"]:
@@ -148,7 +150,7 @@ class ReplayBackend:
         return f"replay:{meta.snapshot_id}:{manifest}"
 
     @property
-    def snapshot(self) -> LoadedSnapshot:
+    def snapshot(self) -> SnapshotData:
         return self._snapshot
 
     def close(self) -> None:
@@ -157,7 +159,7 @@ class ReplayBackend:
     async def query_series(
         self, metric: KpiMetric, window: TimeWindow, service: str | None = None
     ) -> list[Series]:
-        history = self._snapshot.case.windows.history
+        history = self._snapshot.meta.extents.metrics
         _require_inside(window, history, "history")
         grid = align(window, STEP)
         start, end = max(grid.start, history.start), min(grid.end, history.end)
@@ -259,15 +261,15 @@ class ReplayBackend:
     async def list_changes(
         self, window: TimeWindow, *, service: str | None = None
     ) -> list[ChangeEvent]:
-        _require_inside(window, self._snapshot.case.windows.history, "history")
+        _require_inside(window, self._snapshot.meta.extents.metrics, "history")
         return select_changes(self._snapshot.changes, window, service)
 
     async def topology(self, window: TimeWindow) -> list[TopologyEdge]:
-        control = self._snapshot.case.windows.control
-        if window != control:
+        recorded = self._snapshot.meta.extents.topology
+        if window != recorded:
             raise WindowOutsideSnapshot(
-                "the snapshot records the service graph of its control window only"
-                f" ({control.start.isoformat()} to {control.end.isoformat()})"
+                "the snapshot records the service graph of one reference window only"
+                f" ({recorded.start.isoformat()} to {recorded.end.isoformat()})"
             )
         return list(self._snapshot.topology)
 
@@ -278,7 +280,7 @@ class ReplayBackend:
         return UpstreamStatus(provider=provider, indicator="unknown", incidents=())
 
     def _require_events(self, window: TimeWindow) -> None:
-        _require_inside(window, self._snapshot.case.windows.event_window, "event")
+        _require_inside(window, self._snapshot.meta.extents.events, "event")
 
     def _convert[T](self, name: str, convert: Callable[[], T]) -> T:
         try:
@@ -299,7 +301,7 @@ class ReplayBackend:
         return await asyncio.to_thread(run)
 
 
-def _load(snapshot: LoadedSnapshot) -> duckdb.DuckDBPyConnection:
+def _load(snapshot: SnapshotData) -> duckdb.DuckDBPyConnection:
     db = duckdb.connect(":memory:", config=dict(DUCKDB_CONFIG))
     try:
         for kind, name, statement in _LOADS:

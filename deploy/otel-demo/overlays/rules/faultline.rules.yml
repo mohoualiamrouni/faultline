@@ -10,3 +10,24 @@ groups:
           source: faultline
         annotations:
           summary: Always firing. Proves that Prometheus evaluates Faultline rules and reaches Alertmanager.
+  # An investigation starts from an alert, and its windows come from the alert's start (owner's
+  # decision of 2026-10-17, ADR 0010). One incident rule until M2 designs the rule catalog: the
+  # error ratio of a service's server spans above 5% for one minute. The expression is the metric
+  # catalog's `error_ratio` (a fault-free hour measured at most 1.45% per service on 2026-10-11).
+  # It keeps firing 10 minutes after the ratio falls back, so the recording, which starts 2
+  # minutes after the incident ends, still finds it in Alertmanager.
+  - name: faultline-incidents
+    rules:
+      - alert: FaultlineErrorRatioHigh
+        expr: >-
+          (sum by (service_name) (rate(traces_span_metrics_calls_total{span_kind="SPAN_KIND_SERVER",status_code="STATUS_CODE_ERROR"}[4m]))
+          or sum by (service_name) (rate(traces_span_metrics_calls_total{span_kind="SPAN_KIND_SERVER"}[4m])) * 0)
+          / sum by (service_name) (rate(traces_span_metrics_calls_total{span_kind="SPAN_KIND_SERVER"}[4m]))
+          > 0.05
+        for: 1m
+        keep_firing_for: 10m
+        labels:
+          severity: warning
+          source: faultline
+        annotations:
+          summary: "{{ $labels.service_name }}: error ratio of server spans above 5% for 1 minute"

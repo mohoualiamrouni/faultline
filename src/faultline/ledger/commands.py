@@ -1,8 +1,10 @@
-"""What the `faultline tools`, `evidence`, `changes` and `db` commands do, apart from their I/O.
+"""What the `faultline tools`, `evidence`, `changes`, `snapshot` and `db` commands do, apart from
+their I/O.
 
-Replay only in this slice: live backends arrive in slice 6. A call runs with the snapshot's
-history window as the investigation's range, its control window as the topology window, and the
-snapshot's recording time as "now", so a replayed call sees the world as it was recorded.
+`tools call` replays: a call's windows come from the alert it investigates (`--alert`, or the
+snapshot's only alert that can start an investigation) by the rule both modes share
+(`tools.investigation`, ADR 0010), and "now" is the end of the recorded data, so a replayed call
+sees the world as it was recorded. It never reads `case.yaml`.
 """
 
 import subprocess
@@ -37,7 +39,8 @@ from faultline.telemetry.timeparse import from_iso8601
 from faultline.telemetry.types import ChangeEvent
 from faultline.tools.catalog import default_registry
 from faultline.tools.evidence import EvidenceSink, InMemoryEvidenceSink, sha256_hex
-from faultline.tools.registry import ToolContext, ToolResult
+from faultline.tools.investigation import alert_context, choose_alert, replay_now
+from faultline.tools.registry import ToolResult
 
 _CALLS: TypeAdapter[AnyToolCall] = TypeAdapter(ToolCall)
 CLI_AGENT = "cli"
@@ -147,28 +150,33 @@ class Called:
 
 
 async def call_tool(
-    settings: Settings, call: AnyToolCall, snapshot_id: str, investigation_id: str, ledger: str
+    settings: Settings,
+    call: AnyToolCall,
+    snapshot_id: str,
+    investigation_id: str,
+    ledger: str,
+    alert: str | None = None,
 ) -> Called:
     backend = ReplayBackend.open(settings.cases_dir, snapshot_id)
-    engine = db.create_engine(settings) if ledger == "postgres" else None
-    sink: EvidenceSink = (
-        PostgresEvidenceSink(
-            engine, FileContentStore(settings.evidence_dir, settings.evidence_max_bytes)
-        )
-        if engine is not None
-        else InMemoryEvidenceSink()
-    )
-    windows = backend.snapshot.case.windows
-    context = ToolContext(
-        investigation_id=investigation_id,
-        agent=CLI_AGENT,
-        backend=backend,
-        sink=sink,
-        bounds=windows.history,
-        topology_window=windows.control,
-        clock=lambda: backend.snapshot.meta.recorded_at,
-    )
+    engine = None
     try:
+        chosen = choose_alert(backend.snapshot.alerts, alert)
+        engine = db.create_engine(settings) if ledger == "postgres" else None
+        sink: EvidenceSink = (
+            PostgresEvidenceSink(
+                engine, FileContentStore(settings.evidence_dir, settings.evidence_max_bytes)
+            )
+            if engine is not None
+            else InMemoryEvidenceSink()
+        )
+        context = alert_context(
+            chosen.starts_at,
+            replay_now(backend.snapshot),
+            investigation_id=investigation_id,
+            agent=CLI_AGENT,
+            backend=backend,
+            sink=sink,
+        )
         return Called(await default_registry().call(context, call), investigation_id)
     finally:
         backend.close()
