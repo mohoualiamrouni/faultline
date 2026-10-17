@@ -1,0 +1,73 @@
+{
+  "source": "open-telemetry/opentelemetry-demo@dedc0178918e260823323b8d95005a8cb924b007 src/flagd/demo.flagd.json",
+  "flags": {
+    "adFailure": {
+      "defaultVariant": "off"
+    },
+    "adHighCpu": {
+      "defaultVariant": "off"
+    },
+    "adManualGc": {
+      "defaultVariant": "off"
+    },
+    "aiRunawayAgent": {
+      "defaultVariant": "off"
+    },
+    "aiSlowResponse": {
+      "defaultVariant": "off"
+    },
+    "cartFailure": {
+      "defaultVariant": "off"
+    },
+    "emailMemoryLeak": {
+      "defaultVariant": "off"
+    },
+    "emitRawPii": {
+      "defaultVariant": "off"
+    },
+    "failedReadinessProbe": {
+      "defaultVariant": "off"
+    },
+    "imageSlowLoad": {
+      "defaultVariant": "off"
+    },
+    "intlShippingSlowdown": {
+      "defaultVariant": "off"
+    },
+    "kafkaQueueProblems": {
+      "defaultVariant": "off"
+    },
+    "loadGeneratorFloodHomepage": {
+      "defaultVariant": "off"
+    },
+    "paymentFailure": {
+      "defaultVariant": "off"
+    },
+    "paymentUnreachable": {
+      "defaultVariant": "off"
+    },
+    "productCatalogFailure": {
+      "defaultVariant": "off",
+      "targeting": {
+        "if": [
+          {
+            "==": [
+              {
+                "var": "product_id"
+              },
+              "OLJCESPC7Z"
+            ]
+          },
+          "off",
+          "off"
+        ]
+      }
+    },
+    "productCatalogLockContention": {
+      "defaultVariant": "off"
+    },
+    "recommendationCacheFailure": {
+      "defaultVariant": "off"
+    }
+  }
+}

@@ -1,0 +1,12 @@
+# Faultline overlay for the services of upstream's compose.full.yaml (Kafka, accounting,
+# fraud-detection), applied after compose.faultline.yaml and only when `make demo-up` loads
+# compose.full.yaml (DEMO_LITE unset): Compose refuses a service that an overlay names and no
+# loaded file defines.
+#
+# Restart policy `on-failure` until `make demo-check` passes, then `no`, as for every other demo
+# service (compose.faultline.yaml, item 8, owner's decision of 2026-10-17).
+
+services:
+  accounting: {restart: on-failure}
+  fraud-detection: {restart: on-failure}
+  kafka: {restart: on-failure}

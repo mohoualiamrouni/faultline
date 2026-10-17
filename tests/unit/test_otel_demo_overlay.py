@@ -8,6 +8,7 @@ import os
 import re
 import stat
 import subprocess
+import sys
 import tarfile
 from datetime import UTC, datetime
 from pathlib import Path
@@ -254,11 +255,12 @@ HEARTBEAT = f"{CONTAINER_TMP}/heartbeat"
 
 
 def test_flag_watcher_is_a_supervised_hardened_service() -> None:
-    """Restarts with the stack; unhealthy once no flagd message was handled for 90 s."""
+    """Unhealthy once no flagd message was handled for 90 s; `on-failure` until `make demo-check`
+    passes, then `no` (overlay item 8)."""
     watcher = overlay()["services"]["flag-watcher"]
     assert watcher["image"] == "faultline:dev"
     assert watcher["pull_policy"] == "never"  # built by `make faultline-image`, never pulled
-    assert watcher["restart"] == "unless-stopped"
+    assert watcher["restart"] == "on-failure"
     assert watcher["command"] == ["changes", "watch", "--heartbeat", HEARTBEAT]
     assert HEARTBEAT in watcher["healthcheck"]["test"][-1]
     assert "> 90" in watcher["healthcheck"]["test"][-1]
@@ -279,6 +281,270 @@ def test_flag_watcher_carries_no_secret_but_the_development_default() -> None:
         "postgresql://faultline_app:${FAULTLINE_APP_POSTGRES_PASSWORD:-faultline_app}"
         "@postgres:5432/faultline"
     )
+
+
+# Restart policy (overlay item 8, owner's decision of 2026-10-17)
+
+# Every service of the merged 3.1.0 configuration, by the overlay file that sets its policy.
+MAIN_OVERLAY_SERVICES = set(
+    [
+        "ad",
+        "alertmanager",
+        "astronomy-db",
+        "cart",
+        "checkout",
+        "currency",
+        "email",
+        "flag-watcher",
+        "flagd",
+        "flagd-ui",
+        "frontend",
+        "frontend-proxy",
+        "grafana",
+        "image-provider",
+        "jaeger",
+        "load-generator",
+        "opamp-server",
+        "opensearch",
+        "otel-collector",
+        "payment",
+        "product-catalog",
+        "prometheus",
+        "quote",
+        "recommendation",
+        "shipping",
+        "telemetry-docs",
+        "valkey-cart",
+    ]
+)
+FULL_OVERLAY_SERVICES = {"accounting", "fraud-detection", "kafka"}  # upstream compose.full.yaml
+
+
+def full_overlay() -> dict[str, Any]:
+    text = (OVERLAYS / "compose.faultline.full.yaml").read_text(encoding="utf-8")
+    loaded: dict[str, Any] = yaml.safe_load(text)
+    return loaded
+
+
+def test_every_long_running_service_restarts_on_failure_only() -> None:
+    """`on-failure` until `make demo-check` passes, so the demo survives its start-up races;
+    restart_no.sh then sets `no` (ENVIRONMENT.md, "Docker under WSL")."""
+    policies = {name: service.get("restart") for name, service in overlay()["services"].items()}
+    assert policies.pop("opensearch-template") == "no"  # one-shot
+    assert policies == dict.fromkeys(MAIN_OVERLAY_SERVICES, "on-failure")
+    assert full_overlay()["services"] == {
+        name: {"restart": "on-failure"} for name in FULL_OVERLAY_SERVICES
+    }
+
+
+@pytest.mark.parametrize("lite", [False, True])
+def test_the_full_overlay_comes_and_goes_with_compose_full(lite: bool) -> None:
+    """Compose refuses an overlay service that no loaded file defines ("service "kafka" has
+    neither an image nor a build context", checked on 2026-10-17), so DEMO_LITE drops both."""
+    result = subprocess.run(  # noqa: S603
+        ["make", "-n", "demo-down", *(["DEMO_LITE=1"] if lite else [])],  # noqa: S607
+        cwd=REPO_ROOT,
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=False,
+    )
+    assert result.returncode == 0, result.stderr
+    assert ("/compose.full.yaml " in result.stdout) is not lite
+    assert ("overlays/compose.faultline.full.yaml " in result.stdout) is not lite
+
+
+def test_restart_check_accepts_the_overlay_policies() -> None:
+    check = load_module("check_restart")
+    services = {"payment": {"restart": "on-failure"}, "opensearch-template": {"restart": "no"}}
+    assert check.violations({"services": services}) == []
+
+
+@pytest.mark.parametrize(
+    ("name", "service", "expected"),
+    [
+        ("payment", {"restart": "unless-stopped"}, "payment: restart 'unless-stopped', expected"),
+        ("flagd-ui", {"restart": "always"}, "flagd-ui: restart 'always', expected 'on-failure'"),
+        ("new-service", {}, "new-service: restart 'no', expected 'on-failure'"),
+        ("payment", {"restart": "on-failure:3"}, "payment: restart 'on-failure:3', expected"),
+        ("opensearch-template", {"restart": "on-failure"}, "restart 'on-failure', expected 'no'"),
+        (
+            "payment",
+            {"restart": "on-failure", "deploy": {"restart_policy": {"condition": "any"}}},
+            "payment: deploy.restart_policy is set",
+        ),
+    ],
+)
+def test_restart_check_reports_any_other_policy(
+    name: str, service: dict[str, Any], expected: str
+) -> None:
+    [found] = load_module("check_restart").violations({"services": {name: service}})
+    assert expected in found
+
+
+FAKE_DOCKER = """#!/usr/bin/env bash
+# Records every call; `ps` prints $FAKE_IDS, `inspect` one "/name policy" line per id.
+echo "$*" >>"$FAKE_LOG"
+case $1 in
+  ps) for id in $FAKE_IDS; do echo "$id"; done ;;
+  inspect) shift 3; for id in "$@"; do echo "/$id $FAKE_POLICY"; done ;;
+esac
+"""
+
+
+def run_restart_no(tmp_path: Path, ids: str, policy: str) -> subprocess.CompletedProcess[str]:
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    (bin_dir / "docker").write_text(FAKE_DOCKER, encoding="utf-8")
+    (bin_dir / "docker").chmod(0o755)
+    env = {
+        **os.environ,
+        "PATH": f"{bin_dir}:{os.environ['PATH']}",
+        "FAKE_IDS": ids,
+        "FAKE_POLICY": policy,
+        "FAKE_LOG": str(tmp_path / "calls"),
+    }
+    return subprocess.run(  # noqa: S603
+        [str(DEMO / "restart_no.sh"), "otel-demo"],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=False,
+    )
+
+
+def test_restart_no_sets_every_container_of_the_project(tmp_path: Path) -> None:
+    result = run_restart_no(tmp_path, "a1 b2 c3", "no")
+    assert result.returncode == 0, result.stderr
+    assert "restart policy no on 3 containers of otel-demo" in result.stdout
+    calls = (tmp_path / "calls").read_text(encoding="utf-8").splitlines()
+    assert calls[0] == "ps -aq --filter label=com.docker.compose.project=otel-demo"
+    assert calls[1] == "update --restart=no a1 b2 c3"
+
+
+def test_restart_no_fails_when_a_container_keeps_another_policy(tmp_path: Path) -> None:
+    result = run_restart_no(tmp_path, "a1 b2", "on-failure")
+    assert result.returncode == 1
+    assert "/a1 on-failure" in result.stderr
+
+
+def test_restart_no_fails_without_a_container(tmp_path: Path) -> None:
+    result = run_restart_no(tmp_path, "", "no")
+    assert result.returncode == 1
+    assert "no container in project otel-demo" in result.stderr
+
+
+def test_demo_up_sets_restart_no_once_demo_check_passes() -> None:
+    result = subprocess.run(
+        ["make", "-n", "demo-up"],  # noqa: S607
+        cwd=REPO_ROOT,
+        capture_output=True,
+        text=True,
+        timeout=60,
+        check=False,
+    )
+    assert result.returncode == 0, result.stderr
+    lines = result.stdout.splitlines()
+    check = max(i for i, line in enumerate(lines) if line.endswith(" faultline backends check"))
+    assert lines[-1] == "deploy/otel-demo/restart_no.sh otel-demo"
+    assert check < len(lines) - 1
+
+
+@pytest.mark.parametrize("script", ["m1_acceptance.sh", "restart_no.sh"])
+def test_deploy_scripts_parse(script: str) -> None:
+    result = subprocess.run(  # noqa: S603
+        ["bash", "-n", str(DEMO / script)],  # noqa: S607
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=False,
+    )
+    assert result.returncode == 0, result.stderr
+
+
+# Flags at their release default (owner, 2026-10-17: a case changes one variable)
+
+
+def flag_reference() -> dict[str, Any]:
+    loaded: dict[str, Any] = json.loads((DEMO / "flag-defaults.json").read_text(encoding="utf-8"))
+    return loaded
+
+
+def served_flags(**changed: dict[str, Any]) -> dict[str, Any]:
+    """A served flag file: the reference states plus variants, with some flags changed."""
+    flags = {
+        key: {**state, "state": "ENABLED", "variants": {"on": True, "off": False}}
+        for key, state in flag_reference()["flags"].items()
+    }
+    for key, fields in changed.items():
+        flags[key] = {**flags.get(key, {}), **fields}
+    return {"$schema": "https://flagd.dev/schema/v0/flags.json", "flags": flags}
+
+
+def test_flag_reference_is_the_pinned_release() -> None:
+    reference = flag_reference()
+    commit = (DEMO / "COMMIT").read_text(encoding="utf-8").strip()
+    assert (
+        reference["source"]
+        == f"open-telemetry/opentelemetry-demo@{commit} src/flagd/demo.flagd.json"
+    )
+    assert len(reference["flags"]) == 18
+    assert {flag["defaultVariant"] for flag in reference["flags"].values()} == {"off"}
+    assert reference["flags"]["emitRawPii"] == {"defaultVariant": "off"}
+    assert "targeting" in reference["flags"]["productCatalogFailure"]
+
+
+def test_check_flags_accepts_the_release_defaults() -> None:
+    check = load_module("check_flags")
+    assert check.differences(flag_reference()["flags"], served_flags()) == []
+
+
+def test_check_flags_reports_a_flag_left_on() -> None:
+    check = load_module("check_flags")
+    served = served_flags(emitRawPii={"defaultVariant": "on"})
+    assert check.differences(flag_reference()["flags"], served) == [
+        'emitRawPii: defaultVariant "on", release default "off"'
+    ]
+
+
+def test_check_flags_reports_targeting_and_flag_set_changes() -> None:
+    check = load_module("check_flags")
+    targeting = {"if": [{"==": [{"var": "product_id"}, "OLJCESPC7Z"]}, "on", "off"]}
+    served = served_flags(productCatalogFailure={"targeting": targeting}, newFlag={})
+    del served["flags"]["adFailure"]
+    found = check.differences(flag_reference()["flags"], served)
+    assert found[0] == "newFlag: not in the release"
+    assert found[1] == "adFailure: missing"
+    assert found[2].startswith("productCatalogFailure: targeting ")
+
+
+def test_check_flags_exits_with_an_error_on_a_difference(tmp_path: Path) -> None:
+    served = tmp_path / "demo.flagd.json"
+    served.write_text(json.dumps(served_flags(paymentFailure={"defaultVariant": "50%"})))
+    result = subprocess.run(  # noqa: S603
+        [sys.executable, "-I", str(DEMO / "check_flags.py"), str(served)],
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=False,
+    )
+    assert result.returncode == 1
+    assert 'paymentFailure: defaultVariant "50%", release default "off"' in result.stderr
+
+
+def test_restart_check_fails_the_make_target() -> None:
+    config = {"services": {"payment": {"restart": "unless-stopped"}}}
+    result = subprocess.run(  # noqa: S603
+        [sys.executable, str(DEMO / "check_restart.py")],
+        input=json.dumps(config),
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=False,
+    )
+    assert result.returncode == 1
+    assert "payment: restart 'unless-stopped'" in result.stderr
 
 
 def test_watchdog_rule_always_fires() -> None:

@@ -52,8 +52,15 @@ SPEC 4.2 requires a replayed snapshot to give the same digests as live mode. Six
   of window measured on 2026-10-11, extrapolated), beyond the 10 s tool timeout. An unfiltered
   window can exceed 100,000 spans and fail.
 - Bad: `traces.get` answers "unknown" live for an OK trace outside the 10 % sample.
-- The retention guard makes the default windows impossible with 25,000 traces in memory; the owner
-  chooses between more Jaeger memory, shorter windows, or recording during the incident.
+- The retention guard makes the default windows impossible with upstream's 25,000 traces in
+  memory. Chosen (owner, 2026-10-11): more Jaeger memory. The demo overlay keeps 60,000 traces
+  (about 90 minutes at the 2026-10-11 load) and raises Jaeger's memory limit from 1200M to 1600M
+  (`test_jaeger_holds_a_whole_snapshot_window`); the guard stays. The peak memory of the VM and of
+  Jaeger is measured on the M1 acceptance run and written in `docs/ENVIRONMENT.md`. Shorter
+  windows were not chosen. Recording during the incident is left to M2's campaign runner, which
+  also evaluates Jaeger's on-disk store, since the memory store loses every trace on a restart.
+- Bad: on an 11 GB VM, Jaeger may now use 400 MiB more than upstream's limit. It used 483 MiB at
+  25,000 traces (2026-10-11); 60,000 were estimated at about 0.6 GB more, not yet measured.
 
 ## Revisit if
 - A live trace tool times out on more than 10 % of calls in an M3 eval run: move traces to a

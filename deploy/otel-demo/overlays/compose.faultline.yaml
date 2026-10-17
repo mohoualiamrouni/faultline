@@ -15,13 +15,25 @@
 # 5. Installs Faultline's index template for `otel-logs-*` before the collector starts, so no log
 #    record is ever indexed under a mapping decided by the first record of the day (one-shot
 #    `opensearch-template`, on the demo's own OpenSearch image: nothing to pull).
-# 6. Runs `faultline changes watch` as a supervised service (`flag-watcher`, image built by
-#    `make faultline-image`): it restarts with the stack, and its healthcheck fails when no flagd
-#    message has been handled for 90 s (keep-alives arrive every 20 s). The manual watcher stopped
+# 6. Runs `faultline changes watch` as a service (`flag-watcher`, image built by
+#    `make faultline-image`) whose healthcheck fails when no flagd message has been handled for
+#    90 s (keep-alives arrive every 20 s); `make demo-check` checks it. The manual watcher stopped
 #    without a trace when the machine restarted on 2026-10-10.
 # 7. Gives OpenSearch a longer health check start period: upstream allows about 60 s (10 s start
 #    period plus 10 retries at 5 s), and on the ARM64 WSL VM the node took 92 s to start next to the
 #    rest of the demo (2026-09-26), so `up --wait` failed although OpenSearch came up green.
+# 8. Starts every long-running service with `restart: on-failure` instead of upstream's
+#    `unless-stopped` (`always` for flagd-ui), so the demo survives its own start-up races. Once
+#    `make demo-check` passes, `make demo-up` sets every demo container to `no`
+#    (deploy/otel-demo/restart_no.sh, owner's decision of 2026-10-17): under this WSL dockerd never
+#    stops cleanly, and Docker 29.8.1 then restarts `on-failure` containers too (moby#47846,
+#    docs/ENVIRONMENT.md "Docker under WSL"). With `unless-stopped`, every machine restart brought
+#    the whole demo back: it ran for 6 days, draining the battery and swapping.
+#    Kafka, accounting and fraud-detection get `on-failure` from compose.faultline.full.yaml,
+#    loaded only with upstream's compose.full.yaml (Compose refuses a service that an overlay names
+#    and no loaded file defines). The one-shot `opensearch-template` keeps `no`. `make demo-config`
+#    fails if any service of the merged configuration has another policy (check_restart.py).
+#    Faultline's core services (deploy/compose/) keep `unless-stopped`.
 # Relative paths resolve against the demo directory (--project-directory).
 
 services:
@@ -43,7 +55,7 @@ services:
       resources:
         limits:
           memory: 64M
-    restart: unless-stopped
+    restart: on-failure
     networks: [default, faultline]
 
   prometheus:
@@ -56,6 +68,7 @@ services:
     depends_on:
       alertmanager:
         condition: service_healthy
+    restart: on-failure
     networks: [default, faultline]
 
   jaeger:
@@ -77,6 +90,7 @@ services:
       resources:
         limits:
           memory: 1600M
+    restart: on-failure
     networks: [default, faultline]
 
   opensearch:
@@ -85,6 +99,7 @@ services:
     healthcheck:
       # Merged with upstream's test, interval, timeout and retries; only the start period changes.
       start_period: 120s
+    restart: on-failure
     networks: [default, faultline]
 
   opensearch-template:
@@ -153,37 +168,39 @@ services:
         limits:
           memory: 160M
           pids: 64
-    restart: unless-stopped
+    restart: on-failure
     networks: [default, faultline]
 
   flagd:
     ports: !override
       - "127.0.0.1:8013:8013"
       - "127.0.0.1:8015:8015"
+    restart: on-failure
     networks: [default, faultline]
 
   frontend-proxy:
     ports: !override
       - "127.0.0.1:8080:8080"
+    restart: on-failure
 
   # Reachable inside the demo network only.
-  ad: {ports: !reset []}
-  cart: {ports: !reset []}
-  checkout: {ports: !reset []}
-  currency: {ports: !reset []}
-  email: {ports: !reset []}
-  frontend: {ports: !reset []}
-  image-provider: {ports: !reset []}
-  load-generator: {ports: !reset []}
-  payment: {ports: !reset []}
-  product-catalog: {ports: !reset []}
-  quote: {ports: !reset []}
-  recommendation: {ports: !reset []}
-  shipping: {ports: !reset []}
-  flagd-ui: {ports: !reset []}
-  telemetry-docs: {ports: !reset []}
-  astronomy-db: {ports: !reset []}
-  valkey-cart: {ports: !reset []}
+  ad: {ports: !reset [], restart: on-failure}
+  cart: {ports: !reset [], restart: on-failure}
+  checkout: {ports: !reset [], restart: on-failure}
+  currency: {ports: !reset [], restart: on-failure}
+  email: {ports: !reset [], restart: on-failure}
+  frontend: {ports: !reset [], restart: on-failure}
+  image-provider: {ports: !reset [], restart: on-failure}
+  load-generator: {ports: !reset [], restart: on-failure}
+  payment: {ports: !reset [], restart: on-failure}
+  product-catalog: {ports: !reset [], restart: on-failure}
+  quote: {ports: !reset [], restart: on-failure}
+  recommendation: {ports: !reset [], restart: on-failure}
+  shipping: {ports: !reset [], restart: on-failure}
+  flagd-ui: {ports: !reset [], restart: on-failure}
+  telemetry-docs: {ports: !reset [], restart: on-failure}
+  astronomy-db: {ports: !reset [], restart: on-failure}
+  valkey-cart: {ports: !reset [], restart: on-failure}
   otel-collector:
     ports: !reset []
     depends_on:
@@ -192,7 +209,10 @@ services:
     volumes:
       # Same target as upstream: Faultline's extras layer replaces upstream's empty one.
       - ./faultline/otelcol-config-extras.yml:/etc/otelcol-config-extras.yml:ro
-  grafana: {ports: !reset []}
+    restart: on-failure
+  grafana: {ports: !reset [], restart: on-failure}
+  # Not published upstream either; listed for the restart policy only (item 8).
+  opamp-server: {restart: on-failure}
 
 networks:
   faultline:

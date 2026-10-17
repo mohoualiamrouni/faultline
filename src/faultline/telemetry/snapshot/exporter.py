@@ -20,10 +20,10 @@ Attribute keys are stored the same way; two keys equal after that keep the first
 Guards, each a refusal with a reason rather than a silent gap:
 - the incident must have ended `settle` ago, so the last points have been pushed and indexed;
 - the history window must lie on the catalog grid, so live and replay read the same points;
-- Jaeger's memory store forgets its oldest traces when full (`MEMORY_MAX_TRACES`, 25,000 in the
-  demo, about 37 minutes at the 2026-10-11 load). It forgets in arrival order, so if the first
-  trace chunk holds fewer than `min_trace_coverage` times the median chunk of the control window,
-  the start of the window is gone and the snapshot is refused;
+- Jaeger's memory store forgets its oldest traces when full (`MEMORY_MAX_TRACES`: 25,000 upstream,
+  about 37 minutes at the 2026-10-11 load; 60,000 in the overlay, ADR 0006). It forgets in
+  arrival order, so if the first trace chunk holds fewer than `min_trace_coverage` times the
+  median chunk of the control window, the start of the window is gone and the snapshot is refused;
 - the files must fit in `max_bytes` (100 MB until real recordings say otherwise), and each file
   the cap `load_snapshot` applies;
 - reading stops after `deadline` (30 minutes), `MAX_LOG_SEARCHES` log reads or `MAX_ROWS` rows;

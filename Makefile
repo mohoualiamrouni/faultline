@@ -17,11 +17,13 @@ DEMO_DIR := data/otel-demo/$(DEMO_VERSION)
 DEMO_MIN_FREE_GB ?= 20
 # DEMO_LITE=1 drops compose.full.yaml (Kafka, accounting, fraud-detection) to save about 1 GB of RAM.
 DEMO_FILES := -f $(DEMO_DIR)/compose.yaml $(if $(DEMO_LITE),,-f $(DEMO_DIR)/compose.full.yaml) \
-	-f $(DEMO_DIR)/compose.observability.yaml -f deploy/otel-demo/overlays/compose.faultline.yaml
+	-f $(DEMO_DIR)/compose.observability.yaml -f deploy/otel-demo/overlays/compose.faultline.yaml \
+	$(if $(DEMO_LITE),,-f deploy/otel-demo/overlays/compose.faultline.full.yaml)
 # Built here by `make faultline-image`, not pulled: its bases are pinned by digest in the Dockerfile
 # and in deploy/images.txt, its Python packages by uv.lock.
 FAULTLINE_IMAGE := faultline:dev
-DEMO_COMPOSE := docker compose -p otel-demo --project-directory $(DEMO_DIR) \
+DEMO_PROJECT := otel-demo
+DEMO_COMPOSE := docker compose -p $(DEMO_PROJECT) --project-directory $(DEMO_DIR) \
 	--env-file $(DEMO_DIR)/.env --env-file $(DEMO_DIR)/.env.override \
 	--env-file deploy/otel-demo/demo.env $(DEMO_FILES)
 
@@ -135,7 +137,7 @@ demo-fetch: ## Download the pinned OpenTelemetry Demo release and verify its che
 	deploy/otel-demo/fetch.sh
 
 .PHONY: demo-config
-demo-config: demo-fetch ## Render the overlay files; fail if an image is not pinned (no pulls)
+demo-config: demo-fetch ## Render the overlay files; fail if an image is not pinned or a restart policy differs (no pulls)
 	$(RUN) python deploy/otel-demo/render.py $(DEMO_DIR)
 	@# Validate first: a failure inside the process substitution below would go unnoticed.
 	$(DEMO_COMPOSE) config --quiet
@@ -143,6 +145,7 @@ demo-config: demo-fetch ## Render the overlay files; fail if an image is not pin
 		<(grep -v '^#' deploy/otel-demo/images.txt | awk 'NF {print $$1}' | sort -u)); \
 	if [[ -n "$$unpinned" ]]; then echo "images not in deploy/otel-demo/images.txt:"; \
 		echo "$$unpinned"; exit 1; fi; echo "every demo image is pinned"
+	$(DEMO_COMPOSE) config --format json | $(RUN) python deploy/otel-demo/check_restart.py
 
 .PHONY: demo-up
 demo-up: ## Start the OpenTelemetry Demo with the Faultline overlay and wait until healthy
@@ -153,6 +156,8 @@ demo-up: ## Start the OpenTelemetry Demo with the Faultline overlay and wait unt
 	$(DEMO_COMPOSE) up -d --wait --wait-timeout 900
 	$(DEMO_COMPOSE) ps --format 'table {{.Service}}\t{{.Status}}\t{{.Ports}}'
 	$(MAKE) demo-check
+	@# After a good start nothing restarts by itself (docs/ENVIRONMENT.md, "Docker under WSL").
+	deploy/otel-demo/restart_no.sh $(DEMO_PROJECT)
 
 .PHONY: demo-check
 demo-check: ## Fail unless the demo's backends ingest fresh data, flagd answers and the flag watcher is healthy

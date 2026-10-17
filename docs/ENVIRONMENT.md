@@ -68,6 +68,40 @@ The default stays 20 GB for a machine that has not pulled the demo yet.
 The measurement also confirmed the pinning trap below: resolving the compose files of tag 3.1.0 with the
 `.env` they ship produced `ghcr.io/open-telemetry/demo:latest-*` references, not `3.1.0-*`.
 
+## Docker under WSL: every start is a hard restart
+
+dockerd never stops cleanly under this WSL. The guest journal of the 8 boots from 2026-09-23 to
+2026-10-15 holds no `Processing signal 'terminated'`, `Daemon shutdown complete` or systemd
+`Stopping docker.service` line (checked on 2026-10-17). Each session ended with the VM stopped from
+outside (empty battery, Windows restart or shutdown), so for Docker every start is a restart
+after a crash.
+
+What that does to restart policies (Docker Engine 29.8.1, read in moby at tag `docker-v29.8.1` and
+tested on this machine on 2026-10-17):
+- At start, dockerd records exit code 255 for every container whose task disappeared
+  (`daemon/daemon.go` l. 509-519). It then restarts every container whose policy asks for it
+  (l. 563): `always`, `unless-stopped` unless stopped by hand, and `on-failure`, since 255 is a
+  failure (`internal/restartmanager/restartmanager.go` l. 86-90). The docs say `on-failure`
+  "doesn't restart the container if the daemon restarts". The code, and moby's own test
+  `TestHardRestartWhenContainerIsRunning`, restart it after a hard stop (open bug moby#47846).
+  With `unless-stopped`, the whole demo came back after each machine restart and ran from
+  2026-10-11 to 2026-10-17, draining the battery and swapping about 4 GB.
+- `docker update --restart=no` applies to a running container at once (docker/cli docs,
+  `container_update.md` l. 69-71) and is written to disk (`daemon/update.go` l. 66,
+  `daemon/container/container_unix.go` l. 327-332). dockerd never restarts a `no` container.
+- Tested: on this daemon, an `on-failure` container switched to `no` while running stayed down
+  when it exited with code 3, while an untouched one was restarted. In a Docker 29.8.1 daemon run
+  inside `docker:29.8.1-dind` and killed with SIGKILL (a power cut), the switched container stayed
+  down with exit code 255 after the restart, and the `on-failure` one was restarted.
+
+The demo's policy follows (owner's decision of 2026-10-17). The overlay starts every demo
+service with `on-failure`, so the demo survives its own start-up races: 19 of its 31 services
+start once some dependency has started, not once it is healthy. `make demo-up` then sets every
+demo container, the flag watcher included, to `no` once `make demo-check` passes
+(`deploy/otel-demo/restart_no.sh`). Nothing comes back after a power cut; a container that dies
+during a session stays dead, and the M1 acceptance run stops at once. Faultline's core services
+keep `unless-stopped` and come back with dockerd.
+
 ## Architecture: everything is native arm64
 
 Checked against the registries and package indexes: Docker Engine and Compose, the 25

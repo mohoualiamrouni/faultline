@@ -2,21 +2,28 @@
 # M1 acceptance run on the demo (docs/plans/M1.md, "Acceptance criteria", criterion 1), unattended.
 #
 # Sequence: make up, make demo-down, make demo-up (recreates Jaeger with the overlay's 60,000
-# traces), make demo-check, wait until T0 (2 h 05 min after the demo is ready, for the 2 h
-# history), paymentFailure to 50% at T0, 10 min incident, paymentFailure back to off,
-# make demo-check, wait 2 min, faultline snapshot record and verify, the parity test, the signal
-# test, memory peaks of the VM and of Jaeger, make demo-down.
+# traces; ends with make demo-check, then sets every demo container to `restart: no`), make
+# demo-check, wait until T0 (2 h 05 min after the demo is ready, for the 2 h history),
+# paymentFailure to 50% at T0, 10 min incident, paymentFailure back to off, make demo-check, wait
+# 2 min, faultline snapshot record and verify, the parity test, the signal test, memory peaks of
+# the VM and of Jaeger, make demo-down.
 #
 # Start it detached, so it outlives the shell and the Claude Code session:
 #   setsid nohup deploy/otel-demo/m1_acceptance.sh </dev/null >/dev/null 2>&1 &
 # Everything goes to logs/acceptance/m1-<UTC start>.log, one UTC timestamp per line.
 #
 # Rules: any failed step stops the run (flag back to off, make demo-down, the log names the
-# step and the exit code). No retry, no threshold changed. A battery guard reads Win32_Battery
-# every minute and stops the run below 20%, whatever the charging state says (a slow charger
-# shows "plugged in" while the level falls). Five failed battery reads in a row also stop it.
-# The stop takes effect when the running command returns (bash runs traps between commands).
-# The WSL VM must stay up: keep a Windows terminal on the distro open until the end.
+# step and the exit code). No retry, no threshold changed. The preflight requires every flag at
+# its release default (check_flags.py), so the case changes one variable, paymentFailure.
+# Guards, each a clean stop with its reason in the log:
+# - battery: reads Win32_Battery every minute and stops the run below 20%, whatever the charging
+#   state says (a slow charger shows "plugged in" while the level falls). Five failed battery
+#   reads in a row also stop it.
+# - containers: after make demo-up no demo container restarts by itself (docs/ENVIRONMENT.md,
+#   "Docker under WSL"), so one that dies stays dead and the run stops at once.
+# A stop takes effect at once during a wait, otherwise when the running command returns (bash
+# runs traps between commands). The WSL VM must stay up: keep a Windows terminal on the distro
+# open until the end.
 set -Eeuo pipefail
 
 cd "$(dirname "$0")/../.."
@@ -35,6 +42,7 @@ mkdir -p "$RUN_DIR"
 LOG=$RUN_DIR/m1-$STAMP.log
 MEMORY_CSV=$RUN_DIR/m1-$STAMP-memory.csv
 BATTERY_CSV=$RUN_DIR/m1-$STAMP-battery.csv
+DEATHS=$RUN_DIR/m1-$STAMP-container-deaths.log
 STOP_REASON=$RUN_DIR/m1-$STAMP-stop-reason
 exec >>"$LOG" 2>&1
 
@@ -53,10 +61,15 @@ run() {
   "$@" 2>&1 | stamp
 }
 
+pause() {  # $1: seconds. A guard's TERM interrupts `wait` at once, where it would wait for `sleep`.
+  sleep "$1" &
+  wait $!
+}
+
 sleep_until() {  # $1: epoch seconds
   local left
   while left=$(( $1 - $(date -u +%s) )); (( left > 0 )); do
-    sleep $(( left < 30 ? left : 30 ))
+    pause $(( left < 30 ? left : 30 ))
   done
 }
 
@@ -125,6 +138,19 @@ battery_guard() {  # background: one reading a minute; below BATTERY_MIN, stop t
       fi
     fi
     sleep 60
+  done
+}
+
+death_guard() {  # background: a demo container that dies stays dead (restart policy no)
+  trap - ERR TERM INT; set +e
+  local STEP=containers
+  while sleep 5; do
+    if [[ -s $DEATHS ]]; then
+      log "demo container died: $(head -1 "$DEATHS")"
+      echo "demo container died: $(head -1 "$DEATHS")" >"$STOP_REASON"
+      kill -TERM "$MAIN_PID"
+      return
+    fi
   done
 }
 
@@ -211,8 +237,7 @@ STEP=preflight
 first=$(battery_read)
 log "battery at start: $first (percent, Win32_Battery.BatteryStatus)"
 (( ${first%% *} >= BATTERY_MIN )) || { echo "battery at ${first%% *}% at start" >"$STOP_REASON"; false; }
-[[ $(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["flags"][sys.argv[2]]["defaultVariant"])' \
-  "$FLAG_FILE" "$FLAG") == off ]]
+run python3 -I deploy/otel-demo/check_flags.py "$FLAG_FILE"
 cases_dir=$(uv run python -c 'from faultline.config.settings import Settings; print(Settings().cases_dir)')
 log "cases dir $cases_dir"
 [[ ! -e $cases_dir/$CASE_ID && -z $(git status --porcelain) ]]
@@ -230,6 +255,14 @@ run make demo-up
 max_traces=$(docker inspect -f '{{range .Config.Env}}{{println .}}{{end}}' jaeger | sed -n 's/^MEMORY_MAX_TRACES=//p')
 log "Jaeger MEMORY_MAX_TRACES=$max_traces"
 [[ $max_traces == 60000 ]]
+# make demo-up ended by setting every demo container to `restart: no`: from here, a container
+# that dies stays dead, and the guard stops the run.
+docker events --filter type=container --filter event=die \
+  --filter "label=com.docker.compose.project=otel-demo" \
+  --format '{{.Actor.Attributes.name}} exited with code {{.Actor.Attributes.exitCode}}' \
+  >>"$DEATHS" 2>&1 &
+CHILDREN+=($!)
+death_guard & CHILDREN+=($!)
 
 STEP=demo-check-before
 run make demo-check
