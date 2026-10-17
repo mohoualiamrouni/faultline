@@ -19,7 +19,7 @@ import pytest
 import yaml
 
 from faultline.telemetry.metric_catalog import SPAN_METRICS_FLUSH_INTERVAL, template
-from faultline.telemetry.reference import WATCHDOG_ALERTS
+from faultline.telemetry.reference import INCIDENT_ALERTS, METRICS_LEAD, WATCHDOG_ALERTS
 from tests.unit.conftest import REPO_ROOT
 
 DEMO = REPO_ROOT / "deploy" / "otel-demo"
@@ -420,8 +420,8 @@ def test_restart_no_sets_every_container_of_the_project(tmp_path: Path) -> None:
     assert result.returncode == 0, result.stderr
     assert "restart policy no on 3 containers of otel-demo" in result.stdout
     calls = (tmp_path / "calls").read_text(encoding="utf-8").splitlines()
-    assert calls[0] == "ps -aq --filter label=com.docker.compose.project=otel-demo"
-    assert calls[1] == "update --restart=no a1 b2 c3"
+    listing = "ps -aq --filter label=com.docker.compose.project=otel-demo"
+    assert calls[:3] == [listing, "update --restart=no a1 b2 c3", listing]  # checked afresh
 
 
 def test_restart_no_fails_when_a_container_keeps_another_policy(tmp_path: Path) -> None:
@@ -464,6 +464,84 @@ def test_deploy_scripts_parse(script: str) -> None:
     assert result.returncode == 0, result.stderr
 
 
+def script_settings() -> dict[str, str]:
+    text = (DEMO / "m1_acceptance.sh").read_text(encoding="utf-8")
+    found = re.findall(r"^([A-Z_]+)=(?:\$\{[A-Z_]+:-)?([^}\s]+)\}?", text, flags=re.MULTILINE)
+    return dict(found)
+
+
+def test_the_acceptance_run_waits_for_the_series_the_snapshot_holds() -> None:
+    """The snapshot's series start 2 h 15 min before the case's alert, which starts at or after
+    T0 (ADR 0010): the history wait covers them, and continuity is checked from there."""
+    settings = script_settings()
+    lead = int(METRICS_LEAD.total_seconds())
+    assert int(settings["HISTORY_SECONDS"]) == lead
+    assert int(settings["HISTORY_WAIT_SECONDS"]) >= lead + 300
+    assert settings["INCIDENT_RULE"] in INCIDENT_ALERTS
+
+
+def rules_payload(
+    health: str, *alerts: dict[str, Any], name: str = "FaultlineErrorRatioHigh"
+) -> str:
+    rule = {"name": name, "type": "alerting", "health": health, "alerts": list(alerts)}
+    return json.dumps({"status": "success", "data": {"groups": [{"name": "g", "rules": [rule]}]}})
+
+
+FIRING = {"state": "firing", "labels": {"service_name": "x\nRESULT: PASS"},
+          "activeAt": "2026-10-20T10:00:00Z"}  # fmt: skip
+
+
+def incident_rule(payload: str, mode: str, tmp_path: Path) -> subprocess.CompletedProcess[str]:
+    """The script's `incident_rule` function, run against a canned rules API answer."""
+    text = (DEMO / "m1_acceptance.sh").read_text(encoding="utf-8")
+    function = re.search(r"^incident_rule\(\) \{.*?^\}$", text, flags=re.MULTILINE | re.DOTALL)
+    assert function is not None
+    (tmp_path / "rules.json").write_text(payload, encoding="utf-8")
+    harness = "\n".join(
+        [
+            "set -Eeuo pipefail",
+            "log() { printf '%s\\n' \"$*\"; }",
+            f"curl() {{ cat {tmp_path / 'rules.json'}; }}",
+            "PROMETHEUS=http://127.0.0.1:9090 INCIDENT_RULE=FaultlineErrorRatioHigh",
+            function.group(0),
+            f"incident_rule {mode}",
+        ]
+    )
+    return subprocess.run(  # noqa: S603
+        ["bash", "-c", harness],  # noqa: S607
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=False,
+    )
+
+
+@pytest.mark.parametrize(
+    ("payload", "mode", "passes"),
+    [
+        (rules_payload("ok"), "loaded", True),
+        (rules_payload("unknown"), "loaded", True),  # loaded, not evaluated yet
+        (rules_payload("err"), "loaded", False),
+        (rules_payload("ok", name="Other"), "loaded", False),  # the rule is missing
+        (rules_payload("ok"), "quiet", True),
+        (rules_payload("unknown"), "quiet", False),
+        (rules_payload("ok", FIRING), "quiet", False),  # an incident alert before T0
+        (rules_payload("ok", {**FIRING, "state": "pending"}), "quiet", False),
+    ],
+)
+def test_the_incident_rule_check(payload: str, mode: str, passes: bool, tmp_path: Path) -> None:
+    result = incident_rule(payload, mode, tmp_path)
+    assert (result.returncode == 0) == passes, result.stdout + result.stderr
+
+
+def test_the_incident_rule_check_prints_an_alert_on_one_line(tmp_path: Path) -> None:
+    result = incident_rule(rules_payload("ok", FIRING), "quiet", tmp_path)
+    assert result.stdout.splitlines() == [
+        'FaultlineErrorRatioHigh before T0: health "ok", 1 active:'
+        ' ["firing", "x\\nRESULT: PASS", "2026-10-20T10:00:00Z"]'
+    ]
+
+
 # Flags at their release default (owner, 2026-10-17: a case changes one variable)
 
 
@@ -473,11 +551,8 @@ def flag_reference() -> dict[str, Any]:
 
 
 def served_flags(**changed: dict[str, Any]) -> dict[str, Any]:
-    """A served flag file: the reference states plus variants, with some flags changed."""
-    flags = {
-        key: {**state, "state": "ENABLED", "variants": {"on": True, "off": False}}
-        for key, state in flag_reference()["flags"].items()
-    }
+    """A served flag file: the release's flags, with some fields of some flags changed."""
+    flags = {key: dict(flag) for key, flag in flag_reference()["flags"].items()}
     for key, fields in changed.items():
         flags[key] = {**flags.get(key, {}), **fields}
     return {"$schema": "https://flagd.dev/schema/v0/flags.json", "flags": flags}
@@ -492,11 +567,11 @@ def test_flag_reference_is_the_pinned_release() -> None:
     )
     assert len(reference["flags"]) == 18
     assert {flag["defaultVariant"] for flag in reference["flags"].values()} == {"off"}
-    assert reference["flags"]["emitRawPii"] == {"defaultVariant": "off"}
+    assert reference["flags"]["paymentFailure"]["variants"]["off"] == 0  # whole flags, variants too
     assert "targeting" in reference["flags"]["productCatalogFailure"]
 
 
-def test_check_flags_accepts_the_release_defaults() -> None:
+def test_check_flags_accepts_the_release() -> None:
     check = load_module("check_flags")
     assert check.differences(flag_reference()["flags"], served_flags()) == []
 
@@ -505,8 +580,19 @@ def test_check_flags_reports_a_flag_left_on() -> None:
     check = load_module("check_flags")
     served = served_flags(emitRawPii={"defaultVariant": "on"})
     assert check.differences(flag_reference()["flags"], served) == [
-        'emitRawPii: defaultVariant "on", release default "off"'
+        '"emitRawPii": "defaultVariant" "on", release "off"'
     ]
+
+
+def test_check_flags_reports_a_variant_value_rewritten() -> None:
+    """The flag UI's JSON editor can turn `off` into a failure rate (security review)."""
+    check = load_module("check_flags")
+    variants = {**flag_reference()["flags"]["paymentFailure"]["variants"], "off": 1}
+    found = check.differences(
+        flag_reference()["flags"], served_flags(paymentFailure={"variants": variants})
+    )
+    assert len(found) == 1
+    assert found[0].startswith('"paymentFailure": "variants" ')
 
 
 def test_check_flags_reports_targeting_and_flag_set_changes() -> None:
@@ -515,9 +601,15 @@ def test_check_flags_reports_targeting_and_flag_set_changes() -> None:
     served = served_flags(productCatalogFailure={"targeting": targeting}, newFlag={})
     del served["flags"]["adFailure"]
     found = check.differences(flag_reference()["flags"], served)
-    assert found[0] == "newFlag: not in the release"
-    assert found[1] == "adFailure: missing"
-    assert found[2].startswith("productCatalogFailure: targeting ")
+    assert found[0] == '"newFlag": not in the release'
+    assert found[1] == '"adFailure": missing'
+    assert found[2].startswith('"productCatalogFailure": "targeting" ')
+
+
+def test_check_flags_prints_a_hostile_key_on_one_line() -> None:
+    check = load_module("check_flags")
+    [found] = check.differences(flag_reference()["flags"], served_flags(**{"x\nRESULT: PASS": {}}))
+    assert found == '"x\\nRESULT: PASS": not in the release'
 
 
 def test_check_flags_exits_with_an_error_on_a_difference(tmp_path: Path) -> None:
@@ -531,7 +623,7 @@ def test_check_flags_exits_with_an_error_on_a_difference(tmp_path: Path) -> None
         check=False,
     )
     assert result.returncode == 1
-    assert 'paymentFailure: defaultVariant "50%", release default "off"' in result.stderr
+    assert '"paymentFailure": "defaultVariant" "50%", release "off"' in result.stderr
 
 
 def test_restart_check_fails_the_make_target() -> None:

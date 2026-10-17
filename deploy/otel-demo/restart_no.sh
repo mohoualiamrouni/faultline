@@ -17,6 +17,8 @@ if (( ${#ids[@]} == 0 )); then
   exit 1
 fi
 docker update --restart=no "${ids[@]}" >/dev/null
+# Check a fresh list: a container created after the first one would have been missed.
+mapfile -t ids < <(docker ps -aq --filter "label=com.docker.compose.project=${project}")
 left=$(docker inspect -f '{{.Name}} {{.HostConfig.RestartPolicy.Name}}' "${ids[@]}" | awk '$2 != "no"')
 if [[ -n $left ]]; then
   echo "restart_no: these containers still have another restart policy:" >&2

@@ -2,12 +2,13 @@
 .env
 .env.local
 
-# data and artifacts
-data/
-logs/
-evals/runs/
-mlruns/
-wandb/
+# data and artifacts, anchored at the root: an unanchored `logs/` also hid a package such as
+# src/faultline/tools/catalog/logs/ from the clean-checkout checks (security review, 2026-10-17)
+/data/
+/logs/
+/evals/runs/
+/mlruns/
+/wandb/
 
 # python
 __pycache__/

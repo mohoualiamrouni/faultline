@@ -3,8 +3,9 @@
 #
 # Sequence: make up, make demo-down, make demo-up (recreates Jaeger with the overlay's 60,000
 # traces; ends with make demo-check, then sets every demo container to `restart: no`), make
-# demo-check, wait until T0 (2 h 05 min after the demo is ready, for the 2 h history),
-# paymentFailure to 50% at T0, 10 min incident, paymentFailure back to off, make demo-check, wait
+# demo-check, wait until T0 (2 h 20 min after the demo is ready: the snapshot's series start
+# 2 h 15 min before the case's alert, which starts at or after T0, ADR 0010),
+# paymentFailure to 50% at T0, 17 min 15 s incident, paymentFailure back to off, make demo-check, wait
 # 2 min, faultline snapshot record and verify, the parity test, the signal test, memory peaks of
 # the VM and of Jaeger, make demo-down.
 #
@@ -14,7 +15,9 @@
 #
 # Rules: any failed step stops the run (flag back to off, make demo-down, the log names the
 # step and the exit code). No retry, no threshold changed. The preflight requires every flag at
-# its release default (check_flags.py), so the case changes one variable, paymentFailure.
+# its release default (check_flags.py), so the case changes one variable, paymentFailure. The
+# demo's Prometheus must hold the incident rule, and no incident alert may be pending or firing
+# just before T0: the case's alert must be the fault's (ADR 0010).
 # Guards, each a clean stop with its reason in the log:
 # - battery: reads Win32_Battery every minute and stops the run below 20%, whatever the charging
 #   state says (a slow charger shows "plugged in" while the level falls). Five failed battery
@@ -23,9 +26,11 @@
 #   "Docker under WSL"), so one that dies stays dead and the run stops at once.
 # - sleep: a wait that overruns by more than CLOCK_SLACK stops the run, and so does a hole of more
 #   than three 15 s steps in the catalog's series (`faultline backends continuity`): over the
-#   history just before T0, then over the whole recording window before recording.
-# - code: HEAD, the tracked files and the untracked files under src/ must stay as they were at
-#   the start until the last test; `snapshot record` writes the commit into meta.json.
+#   2 h 15 min before T0, then from there to the incident's end before recording.
+# - code: HEAD, every file that differs from it, the installed packages and the resolved
+#   settings (hashed, secrets masked) must stay as they were at the start until the last test;
+#   bytecode goes to a fresh directory, so no .pyc left in the tree stands in for its source;
+#   `snapshot record` writes the commit into meta.json.
 # A stop takes effect at once during a wait, otherwise when the running command returns (bash
 # runs traps between commands). The WSL VM must stay up: keep a Windows terminal on the distro
 # open until the end.
@@ -34,13 +39,20 @@ set -Eeuo pipefail
 cd "$(dirname "$0")/../.."
 REPO=$PWD
 CASE_ID=${CASE_ID:-m1-parity-001}
-HISTORY_WAIT_SECONDS=${HISTORY_WAIT_SECONDS:-7500}  # 2 h history + 5 min margin
-INCIDENT_SECONDS=600
+HISTORY_WAIT_SECONDS=${HISTORY_WAIT_SECONDS:-8400}  # 2 h 15 min of series + 5 min margin
+# The recorder keeps an alert that starts up to 12 minutes after T0, and needs the fault on more
+# than 5 minutes after it (ADR 0010): 17 min 15 s covers the latest one, where 10 min would lose
+# every alert later than T0 + 5 min (evaluation review, 2026-10-17).
+INCIDENT_SECONDS=1035
 SETTLE_SECONDS=120  # windows end at least 2 min before recording (plan, risk 1)
-HISTORY_SECONDS=7200  # the snapshot's history starts 2 h before T0 (SPEC 5.5)
+# The snapshot's series start 2 h 15 min before the case's alert, at the earliest 2 h 15 min
+# before T0 (ADR 0010, SPEC 5.5): continuity is checked from there.
+HISTORY_SECONDS=8100
 CLOCK_SLACK=60  # a wait that overruns by more than this: the machine slept or the VM was paused
 BATTERY_MIN=20
 FLAG=paymentFailure
+PROMETHEUS=http://127.0.0.1:9090  # the demo's, published by the overlay
+INCIDENT_RULE=FaultlineErrorRatioHigh  # telemetry/reference.py, INCIDENT_ALERTS
 FLAG_FILE=$REPO/data/otel-demo/$(sed -n 's/^DEMO_VERSION=//p' deploy/otel-demo/demo.env)/src/flagd/demo.flagd.json
 
 STAMP=$(date -u +%Y%m%dT%H%M%SZ)
@@ -49,8 +61,8 @@ mkdir -p "$RUN_DIR"
 LOG=$RUN_DIR/m1-$STAMP.log
 MEMORY_CSV=$RUN_DIR/m1-$STAMP-memory.csv
 BATTERY_CSV=$RUN_DIR/m1-$STAMP-battery.csv
-DEATHS=$RUN_DIR/m1-$STAMP-container-deaths.log
 STOP_REASON=$RUN_DIR/m1-$STAMP-stop-reason
+export PYTHONPYCACHEPREFIX=$RUN_DIR/m1-$STAMP-pycache  # (security review, 2026-10-17)
 exec >>"$LOG" 2>&1
 
 STEP=preflight
@@ -92,10 +104,41 @@ continuity() {  # $1, $2: epoch seconds. No hole over three 15 s steps in the ca
   run uv run faultline backends continuity --start "$(iso "$1")" --end "$(iso "$2")"
 }
 
-code_state() {  # HEAD, tracked files that differ from it, untracked files under src/
+incident_rule() {  # $1: loaded (after demo-up) or quiet (at T0). Called directly, never
+  # through `run`: a function in run's pipeline runs in a subshell. Documented fields of the
+  # rules API only (Prometheus HTTP API, /api/v1/rules, read on 2026-10-18).
+  local out
+  out=$(curl -sS -m 5 -G "$PROMETHEUS/api/v1/rules" --data-urlencode type=alert \
+      --data-urlencode "rule_name[]=$INCIDENT_RULE" \
+    | python3 -I -c '
+import json, sys
+name, mode = sys.argv[1:]
+groups = json.load(sys.stdin)["data"]["groups"]
+rules = [rule for group in groups for rule in group["rules"] if rule["name"] == name]
+if len(rules) != 1:
+    sys.exit(f"{name}: {len(rules)} rules loaded, expected 1")
+health, alerts = rules[0]["health"], rules[0]["alerts"]
+shown = "; ".join(json.dumps([a["state"], a["labels"].get("service_name"), a["activeAt"]])
+                  for a in alerts[:3])
+if mode == "loaded" and health not in ("ok", "unknown"):
+    sys.exit(f"{name}: health {json.dumps(health)}")
+if mode == "quiet" and (health != "ok" or alerts):
+    sys.exit(f"{name} before T0: health {json.dumps(health)}, {len(alerts)} active: {shown}")
+print(f"{name}: health {health}, {len(alerts)} active")
+' "$INCIDENT_RULE" "$1" 2>&1) || { log "$out"; return 1; }
+  log "$out"
+}
+
+code_state() {  # HEAD and every file that is not exactly HEAD's (security review, 2026-10-17):
+  # untracked anywhere (pytest loads an untracked conftest.py), ignored under src, tests and
+  # deploy (a sourceless .pyc imports), and files git was told to stop checking
   git rev-parse HEAD
-  git status --porcelain --untracked-files=no
-  git status --porcelain --untracked-files=all -- src
+  git status --porcelain --untracked-files=all
+  git status --porcelain --untracked-files=all --ignored=matching -- src tests deploy \
+    | grep -v '/__pycache__/' || true
+  git ls-files -v | grep -v '^H ' || true
+  uv pip freeze | sha256sum
+  uv run faultline config show | sha256sum  # secrets masked, and only a hash is kept
 }
 
 check_code() {  # what records and tests must be the code the run started with
@@ -178,13 +221,29 @@ battery_guard() {  # background: one reading a minute; below BATTERY_MIN, stop t
   done
 }
 
-death_guard() {  # background: a demo container that dies stays dead (restart policy no)
+death_guard() {  # background: a demo container that stops stays stopped (restart policy no)
+  # Polls container states rather than following `docker events`, whose stream can end without a
+  # word (security review, 2026-10-17); the one-shot opensearch-template exits by design.
   trap - ERR TERM INT; set +e
-  local STEP=containers
+  local STEP=containers failures=0 stopped
   while sleep 5; do
-    if [[ -s $DEATHS ]]; then
-      log "demo container died: $(head -1 "$DEATHS")"
-      echo "demo container died: $(head -1 "$DEATHS")" >"$STOP_REASON"
+    if ! stopped=$(docker ps -a --filter "label=com.docker.compose.project=otel-demo" \
+        --filter status=exited --filter status=dead \
+        --format '{{.Label "com.docker.compose.service"}} {{.Status}}'); then
+      failures=$(( failures + 1 ))
+      log "docker ps failed (${failures} in a row)"
+      if (( failures >= 5 )); then
+        echo "docker unreadable 5 times in a row at $(now)" >"$STOP_REASON"
+        kill -TERM "$MAIN_PID"
+        return
+      fi
+      continue
+    fi
+    failures=0
+    stopped=$(grep -v '^opensearch-template ' <<<"$stopped" || true)
+    if [[ -n $stopped ]]; then
+      log "demo container stopped: ${stopped//$'\n'/; }"
+      echo "demo container stopped: $(head -1 <<<"$stopped")" >"$STOP_REASON"
       kill -TERM "$MAIN_PID"
       return
     fi
@@ -230,7 +289,11 @@ battery_report() {
 
 finish() {  # $1: exit code
   local code=$1
-  trap - ERR TERM INT
+  # Caught, not reset: a guard's TERM arriving now would kill the shell before the flag is set
+  # back to off (security review, 2026-10-17). A trap with a command, unlike '', is not handed
+  # to the cleanup's own commands, which stay interruptible.
+  trap - ERR
+  trap 'log "a TERM or INT during cleanup is ignored"' TERM INT
   set +e
   STEP=cleanup
   for pid in "${CHILDREN[@]}"; do kill "$pid" 2>/dev/null; done
@@ -251,106 +314,115 @@ finish() {  # $1: exit code
   exit "$code"
 }
 
-FAILED_STEP="" FAILED_WHY=""
-on_error() {
-  FAILED_STEP=$STEP FAILED_WHY="command exited with $1 (line $2): $3"
-  finish 1
+# The run, held in memory once bash has read this whole function: editing the file during the
+# run changes nothing (security review, 2026-10-17).
+main() {
+  FAILED_STEP="" FAILED_WHY=""
+  on_error() {
+    # `set -E` hands this trap to subshells (command substitutions, pipelines): one only exits,
+    # and the main shell, which sees the failure, stops the run once.
+    (( BASHPID == $$ )) || exit "$1"
+    FAILED_STEP=$STEP FAILED_WHY="command exited with $1 (line $2): $3"
+    finish 1
+  }
+  on_term() {
+    FAILED_STEP=$STEP
+    if [[ -s $STOP_REASON ]]; then FAILED_WHY="stopped by the guard: $(cat "$STOP_REASON")"
+    else FAILED_WHY="stopped by a signal from outside"; fi
+    finish 1
+  }
+  trap 'on_error $? $LINENO "$BASH_COMMAND"' ERR
+  trap on_term TERM INT
+  trap '' HUP
+
+  MAIN_PID=$$
+  log "M1 acceptance run, case $CASE_ID, commit $(git rev-parse --short HEAD), log $LOG"
+
+  # Preflight: nothing is started when one of these fails.
+  STEP=preflight
+  first=$(battery_read)
+  log "battery at start: $first (percent, Win32_Battery.BatteryStatus)"
+  (( ${first%% *} >= BATTERY_MIN )) || { echo "battery at ${first%% *}% at start" >"$STOP_REASON"; false; }
+  run python3 -I deploy/otel-demo/check_flags.py "$FLAG_FILE"
+  cases_dir=$(uv run python -c 'from faultline.config.settings import Settings; print(Settings().cases_dir)')
+  log "cases dir $cases_dir"
+  [[ ! -e $cases_dir/$CASE_ID && -z $(git status --porcelain) ]]
+  START_HEAD=$(git rev-parse HEAD)
+  START_CODE=$(code_state)
+  battery_guard & CHILDREN+=($!)
+  memory_sampler & CHILDREN+=($!)
+
+  STEP=make-up
+  run make up
+  run uv run faultline db upgrade
+
+  STEP=demo-restart
+  DEMO_STARTED=1
+  run make demo-down
+  run make demo-up
+  max_traces=$(docker inspect -f '{{range .Config.Env}}{{println .}}{{end}}' jaeger | sed -n 's/^MEMORY_MAX_TRACES=//p')
+  log "Jaeger MEMORY_MAX_TRACES=$max_traces"
+  [[ $max_traces == 60000 ]]
+  # make demo-up ended by setting every demo container to `restart: no`: from here, a container
+  # that stops stays stopped, and the guard stops the run.
+  death_guard & CHILDREN+=($!)
+
+  STEP=demo-check-before
+  run make demo-check
+  expect_variant off
+  incident_rule loaded
+
+  ready=$(date -u +%s)
+  t0_epoch=$(( (ready + HISTORY_WAIT_SECONDS + 59) / 60 * 60 ))
+  STEP=wait-history
+  log "demo ready; T0 planned at $(date -u -d @"$t0_epoch" +%FT%TZ), incident end $(date -u -d @$(( t0_epoch + INCIDENT_SECONDS )) +%FT%TZ)"
+  sleep_until "$t0_epoch"
+
+  STEP=continuity-history  # before injecting: a broken history would waste the incident
+  continuity $(( t0_epoch - HISTORY_SECONDS )) "$t0_epoch"
+  STEP=alerts-before-t0
+  incident_rule quiet
+
+  STEP=inject
+  T0=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+  FLAG_SET=1
+  set_flag 50%
+  log "T0 $T0: $FLAG set to 50%"
+  expect_variant 50%
+
+  STEP=incident
+  end_epoch=$(( $(date -u -d "$T0" +%s) + INCIDENT_SECONDS ))
+  INCIDENT_END=$(date -u -d @"$end_epoch" +%Y-%m-%dT%H:%M:%SZ)
+  sleep_until "$end_epoch"
+  set_flag off
+  FLAG_SET=0
+  log "incident end $INCIDENT_END: $FLAG back to off"
+  expect_variant off
+
+  STEP=demo-check-after
+  run make demo-check
+
+  STEP=record
+  sleep_until $(( end_epoch + SETTLE_SECONDS ))
+  check_code
+  continuity $(( ( $(date -u -d "$T0" +%s) - HISTORY_SECONDS ) / 15 * 15 )) "$end_epoch"
+  run uv run faultline snapshot record --case-id "$CASE_ID" --t0 "$T0" --incident-end "$INCIDENT_END" \
+    --scenario "flag=$FLAG" --scenario variant=50%
+  check_code
+  run uv run faultline snapshot verify "$CASE_ID"
+
+  STEP=parity
+  check_code
+  run env FAULTLINE_PARITY_SNAPSHOT="$CASE_ID" uv run pytest tests/live/test_parity_demo.py -m demo -v -s \
+    -k test_every_v1_tool_identical_live_and_replay
+
+  STEP=signal
+  check_code
+  run env FAULTLINE_PARITY_SNAPSHOT="$CASE_ID" uv run pytest tests/live/test_parity_demo.py -m demo -v -s \
+    -k test_the_injected_fault_is_visible
+  check_code
+
+  finish 0
 }
-on_term() {
-  FAILED_STEP=$STEP
-  if [[ -s $STOP_REASON ]]; then FAILED_WHY="stopped by the guard: $(cat "$STOP_REASON")"
-  else FAILED_WHY="stopped by a signal from outside"; fi
-  finish 1
-}
-trap 'on_error $? $LINENO "$BASH_COMMAND"' ERR
-trap on_term TERM INT
-trap '' HUP
 
-MAIN_PID=$$
-log "M1 acceptance run, case $CASE_ID, commit $(git rev-parse --short HEAD), log $LOG"
-
-# Preflight: nothing is started when one of these fails.
-STEP=preflight
-first=$(battery_read)
-log "battery at start: $first (percent, Win32_Battery.BatteryStatus)"
-(( ${first%% *} >= BATTERY_MIN )) || { echo "battery at ${first%% *}% at start" >"$STOP_REASON"; false; }
-run python3 -I deploy/otel-demo/check_flags.py "$FLAG_FILE"
-cases_dir=$(uv run python -c 'from faultline.config.settings import Settings; print(Settings().cases_dir)')
-log "cases dir $cases_dir"
-[[ ! -e $cases_dir/$CASE_ID && -z $(git status --porcelain) ]]
-START_HEAD=$(git rev-parse HEAD)
-START_CODE=$(code_state)
-battery_guard & CHILDREN+=($!)
-memory_sampler & CHILDREN+=($!)
-
-STEP=make-up
-run make up
-run uv run faultline db upgrade
-
-STEP=demo-restart
-DEMO_STARTED=1
-run make demo-down
-run make demo-up
-max_traces=$(docker inspect -f '{{range .Config.Env}}{{println .}}{{end}}' jaeger | sed -n 's/^MEMORY_MAX_TRACES=//p')
-log "Jaeger MEMORY_MAX_TRACES=$max_traces"
-[[ $max_traces == 60000 ]]
-# make demo-up ended by setting every demo container to `restart: no`: from here, a container
-# that dies stays dead, and the guard stops the run.
-docker events --filter type=container --filter event=die \
-  --filter "label=com.docker.compose.project=otel-demo" \
-  --format '{{.Actor.Attributes.name}} exited with code {{.Actor.Attributes.exitCode}}' \
-  >>"$DEATHS" 2>&1 &
-CHILDREN+=($!)
-death_guard & CHILDREN+=($!)
-
-STEP=demo-check-before
-run make demo-check
-expect_variant off
-
-ready=$(date -u +%s)
-t0_epoch=$(( (ready + HISTORY_WAIT_SECONDS + 59) / 60 * 60 ))
-STEP=wait-history
-log "demo ready; T0 planned at $(date -u -d @"$t0_epoch" +%FT%TZ), incident end $(date -u -d @$(( t0_epoch + INCIDENT_SECONDS )) +%FT%TZ)"
-sleep_until "$t0_epoch"
-
-STEP=continuity-history  # before injecting: a broken history would waste the incident
-continuity $(( t0_epoch - HISTORY_SECONDS )) "$t0_epoch"
-
-STEP=inject
-T0=$(date -u +%Y-%m-%dT%H:%M:%SZ)
-FLAG_SET=1
-set_flag 50%
-log "T0 $T0: $FLAG set to 50%"
-expect_variant 50%
-
-STEP=incident
-end_epoch=$(( $(date -u -d "$T0" +%s) + INCIDENT_SECONDS ))
-INCIDENT_END=$(date -u -d @"$end_epoch" +%Y-%m-%dT%H:%M:%SZ)
-sleep_until "$end_epoch"
-set_flag off
-FLAG_SET=0
-log "incident end $INCIDENT_END: $FLAG back to off"
-expect_variant off
-
-STEP=demo-check-after
-run make demo-check
-
-STEP=record
-sleep_until $(( end_epoch + SETTLE_SECONDS ))
-check_code
-continuity $(( ( $(date -u -d "$T0" +%s) - HISTORY_SECONDS ) / 15 * 15 )) "$end_epoch"
-run uv run faultline snapshot record --case-id "$CASE_ID" --t0 "$T0" --incident-end "$INCIDENT_END" \
-  --scenario "flag=$FLAG" --scenario variant=50%
-run uv run faultline snapshot verify "$CASE_ID"
-
-STEP=parity
-check_code
-run env FAULTLINE_PARITY_SNAPSHOT="$CASE_ID" uv run pytest tests/live/test_parity_demo.py -m demo -v -s \
-  -k test_every_v1_tool_identical_live_and_replay
-
-STEP=signal
-check_code
-run env FAULTLINE_PARITY_SNAPSHOT="$CASE_ID" uv run pytest tests/live/test_parity_demo.py -m demo -v -s \
-  -k test_the_injected_fault_is_visible
-
-finish 0
+main "$@"
