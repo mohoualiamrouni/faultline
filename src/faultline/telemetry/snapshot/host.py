@@ -4,7 +4,9 @@ Run 1 of the M1 acceptance (2026-10-18) pushed the Windows page file to 27.7 GB 
 swap to 3.8 GB. The acceptance run samples the VM's swap counters once a minute into a CSV
 (`deploy/otel-demo/m1_acceptance.sh`, `host_sampler`), and `faultline snapshot record
 --host-samples` sums them over the case's reference window and its incident window into
-`meta.json` (`format.HostSwap`). An annotation, never a reason to refuse a case.
+`meta.json` (`format.HostSwap`), and marks the snapshot degraded for latencies when a sampled
+minute of either window swapped more than `format.LATENCY_DEGRADED_KIB_PER_MIN`, so M3 and M6
+can leave the case out of latency analyses. An annotation, never a reason to refuse a case.
 
 The CSV has a header line and one sample per line, with these columns (others are ignored):
 `utc`, the end of the sampled interval, ISO 8601 with an offset; `seconds`, its length;
@@ -21,7 +23,11 @@ from typing import Final
 
 from faultline.domain.base import TimeWindow
 from faultline.domain.errors import SnapshotError, TimestampError
-from faultline.telemetry.snapshot.format import HostSwap, SwapActivity
+from faultline.telemetry.snapshot.format import (
+    LATENCY_DEGRADED_KIB_PER_MIN,
+    HostSwap,
+    SwapActivity,
+)
 from faultline.telemetry.timeparse import from_iso8601
 
 COLUMNS: Final = ("utc", "seconds", "swap_in_kib", "swap_out_kib")
@@ -42,6 +48,11 @@ class HostSample:
     @property
     def start(self) -> datetime:
         return self.end - timedelta(seconds=self.seconds)
+
+    @property
+    def kib_per_min(self) -> int:
+        """The sample's rate, in and out together, as a whole number of KiB a minute."""
+        return (self.swap_in_kib + self.swap_out_kib) * 60 // self.seconds
 
 
 def read_host_samples(path: Path) -> list[HostSample]:
@@ -88,11 +99,14 @@ def swap_activity(samples: Iterable[HostSample], window: TimeWindow) -> SwapActi
     kept = [s for s in samples if s.start < window.end and window.start < s.end]
     swapped_in = sum(s.swap_in_kib for s in kept)
     swapped_out = sum(s.swap_out_kib for s in kept)
+    peak = max((s.kib_per_min for s in kept), default=0)
     return SwapActivity(
         samples=len(kept),
         swapped_in_kib=swapped_in,
         swapped_out_kib=swapped_out,
+        peak_kib_per_min=peak,
         active=None if not kept else swapped_in + swapped_out > 0,
+        latency_degraded=None if not kept else peak > LATENCY_DEGRADED_KIB_PER_MIN,
     )
 
 
@@ -101,21 +115,34 @@ def swap_over(
 ) -> HostSwap:
     """The annotation `meta.json` carries, over the two windows the recorder derives. Pure."""
     samples = list(samples)
+    reference = swap_activity(samples, reference_window)
+    over_incident = swap_activity(samples, incident)
+    sampled = [window for window in (reference, over_incident) if window.samples]
     return HostSwap(
-        reference_window=swap_activity(samples, reference_window),
-        incident=swap_activity(samples, incident),
+        latency_degraded_above_kib_per_min=LATENCY_DEGRADED_KIB_PER_MIN,
+        latency_degraded=None if not sampled else any(w.latency_degraded for w in sampled),
+        reference_window=reference,
+        incident=over_incident,
     )
 
 
 def describe(annotation: HostSwap) -> str:
     """One line for the CLI. Pure."""
-    return "; ".join(
+    windows = "; ".join(
         f"{name}: {_describe(activity)}"
         for name, activity in (
             ("reference window", annotation.reference_window),
             ("incident", annotation.incident),
         )
     )
+    threshold = annotation.latency_degraded_above_kib_per_min
+    if annotation.latency_degraded is None:
+        verdict = "unknown (no sample)"
+    elif annotation.latency_degraded:
+        verdict = f"degraded (a sampled minute over {threshold} KiB/min)"
+    else:
+        verdict = f"not degraded (no sampled minute over {threshold} KiB/min)"
+    return f"{windows}; latencies: {verdict}"
 
 
 def _describe(activity: SwapActivity) -> str:
@@ -124,5 +151,5 @@ def _describe(activity: SwapActivity) -> str:
     state = "active" if activity.active else "inactive"
     return (
         f"{activity.samples} sample(s), {activity.swapped_in_kib} KiB in,"
-        f" {activity.swapped_out_kib} KiB out ({state})"
+        f" {activity.swapped_out_kib} KiB out ({state}, peak {activity.peak_kib_per_min} KiB/min)"
     )

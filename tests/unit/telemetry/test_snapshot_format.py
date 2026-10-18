@@ -174,11 +174,13 @@ def test_meta_carries_the_hosts_swap_activity_only_on_the_evaluation_side() -> N
     as written, and no part of what the agent side sees."""
     meta = load_snapshot(COMMITTED, fixture.SNAPSHOT_ID).meta
     assert meta.host_swap is None
-    idle = {"samples": 20, "swapped_in_kib": 0, "swapped_out_kib": 0, "active": False}
-    busy = {"samples": 3, "swapped_in_kib": 0, "swapped_out_kib": 4096, "active": True}
-    annotated = SnapshotMeta.model_validate(
-        {**meta.model_dump(), "host_swap": {"reference_window": idle, "incident": busy}}
-    )
+    idle = {"samples": 20, "swapped_in_kib": 0, "swapped_out_kib": 0, "peak_kib_per_min": 0,
+            "active": False, "latency_degraded": False}  # fmt: skip
+    busy = {"samples": 3, "swapped_in_kib": 0, "swapped_out_kib": 4096, "peak_kib_per_min": 4096,
+            "active": True, "latency_degraded": False}  # fmt: skip
+    host_swap = {"latency_degraded_above_kib_per_min": 16384, "latency_degraded": False,
+                 "reference_window": idle, "incident": busy}  # fmt: skip
+    annotated = SnapshotMeta.model_validate({**meta.model_dump(), "host_swap": host_swap})
     assert annotated.host_swap is not None
     assert (annotated.host_swap.reference_window.active, annotated.host_swap.incident.active) == (
         False,

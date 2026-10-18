@@ -120,6 +120,8 @@ Scope
 - Single-agent ReAct baseline over the tool catalog with a budget; `RCAReport` with claims citing evidence.
 - Eval runner, scorers (AC@k, Avg@5, category, exact match, citation coverage, efficiency), cluster
   bootstrap, McNemar comparison, `summary.md` generator.
+- Carry-over from M1 (owner, 2026-10-18): a snapshot whose `meta.json` says `host_swap.latency_degraded`
+  is left out of every latency analysis (SPEC 5.5); the recording host swapped during its windows.
 - Smoke suite (10 dev cases and 2 dev-part redteam cases) and baseline file; `eval-smoke.yml` workflow on the `eval`
   label and nightly; first `docs/RESULTS.md` entry; first error analysis (`/error-analysis`).
 
@@ -190,6 +192,8 @@ stretch); optional change risk scorer; integration as priors and tools; ablation
 Acceptance criteria
 - Detection metrics including false alarms per 24 hours and empirical versus nominal alpha.
 - Log classifier comparison with accuracy, macro-F1, latency and cost.
+- Latency series of a snapshot marked `host_swap.latency_degraded` (SPEC 5.5) are left out of
+  detection and forecasting evaluations (carry-over from M1, owner, 2026-10-18).
 - AC@k for prior-only, agent-only and hybrid.
 - Each ML component becomes a default only if it beats its baseline with interval support; otherwise it is
   documented as a negative result.

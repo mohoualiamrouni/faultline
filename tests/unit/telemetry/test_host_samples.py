@@ -11,7 +11,11 @@ from pydantic import ValidationError
 from faultline.domain.base import TimeWindow
 from faultline.domain.errors import SnapshotError
 from faultline.telemetry.snapshot import host
-from faultline.telemetry.snapshot.format import HostSwap, SwapActivity
+from faultline.telemetry.snapshot.format import (
+    LATENCY_DEGRADED_KIB_PER_MIN,
+    HostSwap,
+    SwapActivity,
+)
 from faultline.telemetry.snapshot.host import (
     HostSample,
     describe,
@@ -85,18 +89,21 @@ def test_samples_count_when_they_share_more_than_an_instant_with_the_window() ->
     overlaps_end = sample(11, swap_out=64, seconds=90)  # (T + 9 min 30 s, T + 11 min]
     samples = [inside, ends_at_start, starts_at_end, overlaps_start, overlaps_end]
     assert swap_activity(samples, window) == SwapActivity(
-        samples=3, swapped_in_kib=36, swapped_out_kib=64, active=True
-    )
+        samples=3, swapped_in_kib=36, swapped_out_kib=64, peak_kib_per_min=42, active=True,
+        latency_degraded=False,
+    )  # fmt: skip
 
 
 def test_no_sample_over_the_window_is_unknown_and_no_movement_is_inactive() -> None:
     window = TimeWindow(start=T, end=T + 10 * MIN)
     assert swap_activity([sample(30, swap_in=4)], window) == SwapActivity(
-        samples=0, swapped_in_kib=0, swapped_out_kib=0, active=None
-    )
+        samples=0, swapped_in_kib=0, swapped_out_kib=0, peak_kib_per_min=0, active=None,
+        latency_degraded=None,
+    )  # fmt: skip
     assert swap_activity([sample(1), sample(2)], window) == SwapActivity(
-        samples=2, swapped_in_kib=0, swapped_out_kib=0, active=False
-    )
+        samples=2, swapped_in_kib=0, swapped_out_kib=0, peak_kib_per_min=0, active=False,
+        latency_degraded=False,
+    )  # fmt: skip
 
 
 SAMPLES = st.lists(
@@ -127,46 +134,152 @@ def test_a_sample_inside_adds_its_counts_and_one_outside_changes_nothing(
     assert added.swapped_in_kib == base.swapped_in_kib + swap_in
     assert added.swapped_out_kib == base.swapped_out_kib + swap_out
     assert added.active is (added.swapped_in_kib + added.swapped_out_kib > 0)
+    assert added.peak_kib_per_min == max(base.peak_kib_per_min, (swap_in + swap_out) * 60)
+    assert added.latency_degraded is (added.peak_kib_per_min > LATENCY_DEGRADED_KIB_PER_MIN)
     assert swap_activity([*samples, outside], window) == base
     assert base.active is (
         None if base.samples == 0 else base.swapped_in_kib + base.swapped_out_kib > 0
     )
 
 
+REFERENCE = TimeWindow(start=T - 32 * MIN, end=T - 12 * MIN)
+INCIDENT = TimeWindow(start=T - 2 * MIN, end=T + 5 * MIN)
+
+
 def test_the_annotation_covers_the_two_windows_it_is_given() -> None:
-    reference = TimeWindow(start=T - 32 * MIN, end=T - 12 * MIN)
-    incident = TimeWindow(start=T - 2 * MIN, end=T + 5 * MIN)
-    annotation = swap_over([sample(-20, swap_out=100), sample(3, swap_in=4)], reference, incident)
+    annotation = swap_over([sample(-20, swap_out=100), sample(3, swap_in=4)], REFERENCE, INCIDENT)
     assert annotation == HostSwap(
+        latency_degraded_above_kib_per_min=16384,
+        latency_degraded=False,
         reference_window=SwapActivity(
-            samples=1, swapped_in_kib=0, swapped_out_kib=100, active=True
+            samples=1,
+            swapped_in_kib=0,
+            swapped_out_kib=100,
+            peak_kib_per_min=100,
+            active=True,
+            latency_degraded=False,
         ),
-        incident=SwapActivity(samples=1, swapped_in_kib=4, swapped_out_kib=0, active=True),
+        incident=SwapActivity(
+            samples=1,
+            swapped_in_kib=4,
+            swapped_out_kib=0,
+            peak_kib_per_min=4,
+            active=True,
+            latency_degraded=False,
+        ),
     )
     assert describe(annotation) == (
-        "reference window: 1 sample(s), 0 KiB in, 100 KiB out (active);"
-        " incident: 1 sample(s), 4 KiB in, 0 KiB out (active)"
+        "reference window: 1 sample(s), 0 KiB in, 100 KiB out (active, peak 100 KiB/min);"
+        " incident: 1 sample(s), 4 KiB in, 0 KiB out (active, peak 4 KiB/min);"
+        " latencies: not degraded (no sampled minute over 16384 KiB/min)"
     )
-    assert describe(swap_over([sample(-7)], reference, incident)) == (
-        "reference window: no sample; incident: no sample"
+    assert describe(swap_over([sample(-7)], REFERENCE, INCIDENT)) == (
+        "reference window: no sample; incident: no sample; latencies: unknown (no sample)"
     )
-    assert describe(swap_over([sample(3)], reference, incident)).endswith(
-        "incident: 1 sample(s), 0 KiB in, 0 KiB out (inactive)"
+    assert describe(swap_over([sample(3)], REFERENCE, INCIDENT)) == (
+        "reference window: no sample;"
+        " incident: 1 sample(s), 0 KiB in, 0 KiB out (inactive, peak 0 KiB/min);"
+        " latencies: not degraded (no sampled minute over 16384 KiB/min)"
     )
+
+
+def test_the_latency_threshold_is_fixed_before_run_2() -> None:
+    """16 MiB swapped in and out within a sampled minute (owner, 2026-10-18): a change is a
+    decision taken before a run, never after reading its data."""
+    assert LATENCY_DEGRADED_KIB_PER_MIN == 16 * 1024
+
+
+@pytest.mark.parametrize(
+    ("kib", "seconds", "degraded"),
+    [
+        (16384, 60, False),  # at the threshold: not over it
+        (16385, 60, True),
+        (16384, 59, True),  # a shorter sample at the same volume: a higher rate
+        (8192, 30, False),  # 16384 KiB/min exactly
+        (8193, 30, True),
+    ],
+)
+def test_a_sampled_minute_over_the_threshold_marks_the_snapshot_degraded(
+    kib: int, seconds: int, degraded: bool
+) -> None:
+    """The rate is the sample's KiB, in and out together, scaled to a minute."""
+    busy = HostSample(end=T + 3 * MIN, seconds=seconds, swap_in_kib=kib - 1, swap_out_kib=1)
+    annotation = swap_over([sample(-20), busy], REFERENCE, INCIDENT)
+    assert annotation.incident.latency_degraded is degraded
+    assert annotation.reference_window.latency_degraded is False
+    assert annotation.latency_degraded is degraded
+    assert annotation.incident.peak_kib_per_min == kib * 60 // seconds
+    if degraded:
+        assert describe(annotation).endswith(
+            "latencies: degraded (a sampled minute over 16384 KiB/min)"
+        )
+
+
+@given(SAMPLES, WINDOWS)
+def test_degraded_exactly_when_the_busiest_sample_is_over_the_threshold(
+    samples: list[HostSample], window: TimeWindow
+) -> None:
+    activity = swap_activity(samples, window)
+    kept = [s for s in samples if s.start < window.end and window.start < s.end]
+    rates = [(s.swap_in_kib + s.swap_out_kib) * 60 // s.seconds for s in kept]
+    assert activity.peak_kib_per_min == max(rates, default=0)
+    assert activity.latency_degraded is (
+        None if not kept else max(rates) > LATENCY_DEGRADED_KIB_PER_MIN
+    )
+    annotation = swap_over(samples, window, window)
+    assert annotation.latency_degraded is activity.latency_degraded
+
+
+NONE = {"samples": 0, "swapped_in_kib": 0, "swapped_out_kib": 0, "peak_kib_per_min": 0,
+        "active": None, "latency_degraded": None}  # fmt: skip
+IDLE = {"samples": 1, "swapped_in_kib": 0, "swapped_out_kib": 0, "peak_kib_per_min": 0,
+        "active": False, "latency_degraded": False}  # fmt: skip
+BUSY = {"samples": 1, "swapped_in_kib": 4, "swapped_out_kib": 0, "peak_kib_per_min": 4,
+        "active": True, "latency_degraded": False}  # fmt: skip
+THRASHING = {**BUSY, "swapped_in_kib": 20000, "peak_kib_per_min": 20000, "latency_degraded": True}
 
 
 @pytest.mark.parametrize(
     "fields",
     [
-        {"samples": 0, "swapped_in_kib": 0, "swapped_out_kib": 0, "active": False},
-        {"samples": 0, "swapped_in_kib": 4, "swapped_out_kib": 0, "active": None},
-        {"samples": 1, "swapped_in_kib": 0, "swapped_out_kib": 0, "active": None},
-        {"samples": 1, "swapped_in_kib": 0, "swapped_out_kib": 0, "active": True},
-        {"samples": 1, "swapped_in_kib": 4, "swapped_out_kib": 0, "active": False},
-        {"samples": 1, "swapped_in_kib": -4, "swapped_out_kib": 0, "active": True},
+        {**NONE, "active": False},
+        {**NONE, "swapped_in_kib": 4},
+        {**NONE, "peak_kib_per_min": 4},
+        {**NONE, "latency_degraded": False},
+        {**IDLE, "active": None},
+        {**IDLE, "active": True},
+        {**IDLE, "latency_degraded": None},
+        {**BUSY, "active": False},
+        {**BUSY, "swapped_in_kib": -4},
     ],
 )
 def test_an_inconsistent_activity_is_refused(fields: dict[str, object]) -> None:
     """`active` is never a free claim: a hand-edited meta.json cannot say idle over swapping."""
     with pytest.raises(ValidationError):
         SwapActivity.model_validate(fields)
+    for valid in (NONE, IDLE, BUSY, THRASHING):
+        SwapActivity.model_validate(valid)
+
+
+@pytest.mark.parametrize(
+    ("threshold", "flag", "reference", "incident"),
+    [
+        (16384, True, IDLE, BUSY),  # no window over the threshold
+        (16384, False, IDLE, THRASHING),  # one is
+        (16384, None, IDLE, NONE),  # a sampled window: never None
+        (16384, False, NONE, NONE),  # no sample anywhere: None
+        (30000, True, IDLE, THRASHING),  # the peak is under this threshold: the flags must say so
+        (0, False, NONE, NONE),  # no threshold
+    ],
+)
+def test_flags_that_contradict_the_recorded_threshold_are_refused(
+    threshold: int, flag: bool | None, reference: dict[str, object], incident: dict[str, object]
+) -> None:
+    """The rule travels with the data: the flags must follow the threshold meta.json names."""
+    fields = {"latency_degraded_above_kib_per_min": threshold, "latency_degraded": flag,
+              "reference_window": reference, "incident": incident}  # fmt: skip
+    with pytest.raises(ValidationError):
+        HostSwap.model_validate(fields)
+    degraded = HostSwap.model_validate({**fields, "latency_degraded": True, "incident": THRASHING,
+                                        "latency_degraded_above_kib_per_min": 16384})  # fmt: skip
+    assert degraded.latency_degraded is True

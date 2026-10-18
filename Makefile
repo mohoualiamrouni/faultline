@@ -110,15 +110,20 @@ verify-frozen: ## Checksum the frozen test split
 ## Services
 
 .PHONY: up
-up: ## Start Faultline core and LLMOps services and wait until healthy
+up: ## Start Faultline core and LLMOps services and wait until healthy (SERVICES="postgres" for some only)
 	deploy/disk_guard.sh $(UP_MIN_FREE_GB)
 	@docker network inspect faultline >/dev/null 2>&1 || docker network create faultline
-	$(CORE_COMPOSE) up -d --wait --wait-timeout 240
+	$(CORE_COMPOSE) up -d --wait --wait-timeout 240 $(SERVICES)
 	$(CORE_COMPOSE) ps --format 'table {{.Service}}\t{{.Status}}\t{{.Ports}}'
 
 .PHONY: down
 down: ## Stop Faultline core and LLMOps services (volumes are kept)
 	$(CORE_COMPOSE) down
+
+.PHONY: core-stop
+core-stop: ## Stop the core or LLMOps services named in SERVICES; the M1 acceptance run stops what it never uses
+	@test -n "$(SERVICES)" || { echo 'core-stop: set SERVICES, for example SERVICES="phoenix grafana"'; exit 2; }
+	$(CORE_COMPOSE) stop $(SERVICES)
 
 .PHONY: check-arch
 check-arch: ## Fail if a pinned image moved or lost its linux/arm64 manifest (network)

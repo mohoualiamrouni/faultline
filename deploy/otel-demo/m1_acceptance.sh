@@ -23,7 +23,9 @@
 #   power, and two readings in a row on battery stop the run, as does a level under 20% whatever
 #   the source says (a slow charger shows "plugged in" while the level falls). The source is
 #   Windows' AC line status first and Win32_Battery.BatteryStatus second (power_status.ps1,
-#   power_source). One reading a minute; five failed reads in a row also stop it.
+#   power_source). A source that stays unknown is tolerated while the level does not fall:
+#   five unknown readings in a row with the level below the streak's first stop the run. One
+#   reading a minute; five failed reads in a row also stop it.
 # - sleep: a Windows execution-state request (system and display required, wake_request.ps1)
 #   is held for the whole run and released at the end, since this machine enters modern standby
 #   when its screen turns off (docs/ENVIRONMENT.md); the preflight checks it is held and logs
@@ -37,10 +39,15 @@
 #   settings (hashed, secrets masked) must stay as they were at the start until the last test;
 #   bytecode goes to a fresh directory, so no .pyc left in the tree stands in for its source;
 #   `snapshot record` writes the commit into meta.json.
-# Logged, never a stop: the VM's swap activity and Windows' memory once a minute (host_sampler),
-# which `snapshot record --host-samples` sums over the case's windows into meta.json, a
-# data-quality annotation (owner, 2026-10-18: run 1 pushed the Windows page file to 27.7 GB and
-# the VM's swap to 3.8 GB).
+# Memory (owner, 2026-10-18: run 1 pushed the Windows page file to 27.7 GB and the VM's swap to
+# 3.8 GB, and swapped 71 GiB in and 43 GiB out, which is thrashing):
+# - the core services the run never uses (CORE_IDLE: Phoenix, Prometheus, Grafana, Redis) are
+#   stopped before the demo starts and started again at cleanup; postgres stays for the change
+#   feed and the ledger;
+# - logged, never a stop: the VM's swap activity and Windows' memory once a minute (host_sampler),
+#   which `snapshot record --host-samples` sums over the case's windows into meta.json, with the
+#   snapshot marked degraded for latencies above a fixed swap rate; and every container's memory
+#   once a minute (memory_sampler), with the peaks since start in the log at cleanup.
 # A stop takes effect at once during a wait, otherwise when the running command returns (bash
 # runs traps between commands). The WSL VM must stay up: keep a Windows terminal on the distro
 # open until the end.
@@ -72,6 +79,7 @@ LOG=$RUN_DIR/m1-$STAMP.log
 MEMORY_CSV=$RUN_DIR/m1-$STAMP-memory.csv
 POWER_CSV=$RUN_DIR/m1-$STAMP-power.csv
 HOST_CSV=$RUN_DIR/m1-$STAMP-host.csv
+CONTAINERS_CSV=$RUN_DIR/m1-$STAMP-containers.csv
 STOP_REASON=$RUN_DIR/m1-$STAMP-stop-reason
 WAKE_LOG=$RUN_DIR/m1-$STAMP-wake.log
 WAKE_PIPE=$RUN_DIR/m1-$STAMP-wake.pipe
@@ -80,12 +88,15 @@ POWER_SCRIPT=$REPO/deploy/otel-demo/power_status.ps1
 MEMORY_SCRIPT=$REPO/deploy/otel-demo/windows_memory.ps1
 VMSTAT_FILE=/proc/vmstat
 MEMINFO_FILE=/proc/meminfo
+CGROUP_ROOT=/sys/fs/cgroup/system.slice
 PAGE_KIB=$(( $(getconf PAGESIZE) / 1024 ))
+CORE_IDLE="phoenix prometheus grafana redis"  # core services the run never uses (owner, 2026-10-18)
 export PYTHONPYCACHEPREFIX=$RUN_DIR/m1-$STAMP-pycache  # (security review, 2026-10-17)
 exec >>"$LOG" 2>&1
 
 STEP=preflight
 DEMO_STARTED=0
+CORE_STOPPED=0
 FLAG_SET=0
 CHILDREN=()
 
@@ -256,10 +267,11 @@ release_wake_request() {
   rm -f "$WAKE_PIPE"
 }
 
-power_guard() {  # background: one reading a minute; on battery twice in a row, or below
-  # BATTERY_MIN whatever the source says, stop the whole run
+power_guard() {  # background: one reading a minute; on battery twice in a row, unknown five
+  # times in a row with the level falling, or below BATTERY_MIN whatever the source says, stop
+  # the whole run (owner, 2026-10-18)
   trap - ERR TERM INT; set +e
-  local STEP=power failures=0 discharging=0 reading ac percent status power
+  local STEP=power failures=0 discharging=0 unknown=0 unknown_level=0 reading ac percent status power
   echo "utc,ac_line_status,percent,battery_status,source" >"$POWER_CSV"
   while true; do
     if reading=$(power_read) && [[ $reading =~ ^([0-9]+)\ ([0-9]+)\ ([0-9]+)$ ]]; then
@@ -268,12 +280,18 @@ power_guard() {  # background: one reading a minute; on battery twice in a row, 
       power=$(power_source "$ac" "$status")
       echo "$(now),$ac,$percent,$status,$power" >>"$POWER_CSV"
       log "power: $power (AC line $ac, Win32_Battery.BatteryStatus $status), battery ${percent}%"
-      case $power in  # unknown is evidence of neither and leaves the count as it is
-        battery) discharging=$(( discharging + 1 )) ;;
-        mains) discharging=0 ;;
+      case $power in  # unknown is evidence of neither and leaves the battery count as it is
+        battery) discharging=$(( discharging + 1 )); unknown=0 ;;
+        mains) discharging=0; unknown=0 ;;
+        unknown) unknown=$(( unknown + 1 )); (( unknown == 1 )) && unknown_level=$percent ;;
       esac
       if (( discharging >= 2 )); then
         echo "on battery power (AC line $ac, status $status) for 2 readings in a row at $(now), ${percent}%" >"$STOP_REASON"
+        kill -TERM "$MAIN_PID"
+        return
+      fi
+      if (( unknown >= 5 && percent < unknown_level )); then
+        echo "power source unknown for $unknown readings in a row with the level falling from ${unknown_level}% to ${percent}% at $(now)" >"$STOP_REASON"
         kill -TERM "$MAIN_PID"
         return
       fi
@@ -369,19 +387,37 @@ host_report() {
     "$HOST_CSV" | stamp
 }
 
-memory_sampler() {  # background: VM and Jaeger memory every 15 s
+container_memory() {  # prints "<name> <current MiB> <peak MiB>" per running container, from its
+  # cgroup (memory.peak counts since the container started)
+  local id name scope
+  while read -r id name; do
+    scope=$CGROUP_ROOT/docker-$id.scope
+    [[ -r $scope/memory.current && -r $scope/memory.peak ]] || continue
+    echo "$name $(( $(cat "$scope/memory.current") / 1048576 )) $(( $(cat "$scope/memory.peak") / 1048576 ))"
+  done < <(docker ps --no-trunc --format '{{.ID}} {{.Names}}' 2>/dev/null)
+}
+
+memory_sampler() {  # background: VM and Jaeger memory every 15 s, every container once a minute
+  # (run 1 sampled the VM and Jaeger only, so it could not name the containers that consumed
+  # the most; owner, 2026-10-18)
   trap - ERR TERM INT; set +e
-  local total avail id jaeger
+  local total avail id jaeger tick=0 at
   echo "utc,vm_used_mib,jaeger_mib" >"$MEMORY_CSV"
+  echo "utc,name,current_mib,peak_mib" >"$CONTAINERS_CSV"
   while true; do
     total=$(awk '/^MemTotal:/ {print $2}' /proc/meminfo)
     avail=$(awk '/^MemAvailable:/ {print $2}' /proc/meminfo)
     jaeger=""
     if id=$(docker inspect -f '{{.Id}}' jaeger 2>/dev/null) \
-        && [[ -r /sys/fs/cgroup/system.slice/docker-$id.scope/memory.current ]]; then
-      jaeger=$(( $(cat "/sys/fs/cgroup/system.slice/docker-$id.scope/memory.current") / 1048576 ))
+        && [[ -r $CGROUP_ROOT/docker-$id.scope/memory.current ]]; then
+      jaeger=$(( $(cat "$CGROUP_ROOT/docker-$id.scope/memory.current") / 1048576 ))
     fi
     echo "$(now),$(( (total - avail) / 1024 )),$jaeger" >>"$MEMORY_CSV"
+    if (( tick % 4 == 0 )); then
+      at=$(now)
+      container_memory | awk -v at="$at" '{print at "," $1 "," $2 "," $3}' >>"$CONTAINERS_CSV"
+    fi
+    tick=$(( tick + 1 ))
     sleep 15
   done
 }
@@ -393,10 +429,14 @@ memory_report() {
     END {printf "sampled peaks over %d samples: VM used %d MiB at %s, Jaeger %d MiB at %s\n", n, vm, vt, j, jt}' \
     "$MEMORY_CSV" | stamp
   if id=$(docker inspect -f '{{.Id}}' jaeger 2>/dev/null) \
-      && [[ -r /sys/fs/cgroup/system.slice/docker-$id.scope/memory.peak ]]; then
-    peak=$(cat "/sys/fs/cgroup/system.slice/docker-$id.scope/memory.peak")
+      && [[ -r $CGROUP_ROOT/docker-$id.scope/memory.peak ]]; then
+    peak=$(cat "$CGROUP_ROOT/docker-$id.scope/memory.peak")
     log "Jaeger cgroup memory.peak since its start: $(( peak / 1048576 )) MiB"
   fi
+  log "containers by cgroup memory.peak since their start (name, current MiB, peak MiB), top 12:"
+  container_memory | sort -k3 -n -r | head -12 | stamp
+  log "VM processes by resident size (MiB), top 6:"
+  ps -eo rss=,args= --sort=-rss | head -6 | awk '{printf "%d %s\n", $1 / 1024, substr($0, index($0, $2), 70)}' | stamp
 }
 
 power_report() {
@@ -424,6 +464,10 @@ finish() {  # $1: exit code
   if (( DEMO_STARTED )); then
     memory_report
     run make demo-down
+  fi
+  if (( CORE_STOPPED )); then
+    log "starting the core services the run stopped: $CORE_IDLE"
+    run make up
   fi
   host_report
   power_report
@@ -480,7 +524,9 @@ main() {
   host_sampler & CHILDREN+=($!)
 
   STEP=make-up
-  run make up
+  run make core-stop SERVICES="$CORE_IDLE"
+  CORE_STOPPED=1
+  run make up SERVICES=postgres
   run uv run faultline db upgrade
 
   STEP=demo-restart

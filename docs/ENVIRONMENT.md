@@ -142,11 +142,33 @@ unknown level maps to 1.0. Each reading starts a `powershell.exe` from the distr
 Memory pressure: run 1 of the M1 acceptance (2026-10-18) pushed the Windows page file to 27.7 GB and
 the VM's swap to 3.8 GB (owner). At 13:30 UTC that day, 4 h 20 min after boot, the VM's counters stood
 at 18.7 million pages swapped in and 11.2 million out (71 GiB and 43 GiB in 4 KiB pages), with 1.5 GB
-of the 16.4 GB available on the Windows side and 7.7 GB of the page file in use. The acceptance run
-logs the VM's swap activity (`/proc/vmstat` pswpin and pswpout deltas, what vmstat shows as si and so),
-its swap in use, and Windows' available memory and page file once a minute (`host_sampler`), and
-`snapshot record --host-samples` writes whether the host swapped during the case's reference window
-and incident into `meta.json`: an annotation of data quality, never a refusal.
+of the 16.4 GB available on the Windows side and 7.7 GB of the page file in use: thrashing, not a
+little swap, concentrated in the run's 2 h 30 min (owner). Yet the VM's used memory (MemTotal minus
+MemAvailable, sampled every 15 s) peaked at 7,272 MiB of 10,934 at 11:27 UTC, so Linux had over
+3 GiB available while it swapped. The reading consistent with both facts: Windows itself was short of
+memory (page file at 27.7 GB, under 2 GB available), and `autoMemoryReclaim=gradual` reclaims the
+VM's memory through the cgroup `memory.reclaim` interface when the CPU looks idle, which pages
+anonymous memory out to the VM's swap and in again when the services touch it. To be confirmed from
+run 2's host CSV (`swap_used_mib` against `windows_available_mib`); `autoMemoryReclaim=dropcache`,
+which returns the page cache only, is the setting to try if it holds, by the owner, in `.wslconfig`.
+
+What the memory went to is only partly known: run 1 sampled the VM total and Jaeger (peak 764 MiB).
+The five core containers, up since 09:18 UTC that day, reached these cgroup peaks: Phoenix 763 MiB,
+Grafana 512 MiB, Prometheus 130 MiB, Postgres 114 MiB, Redis 36 MiB. Outside containers, at 18:30 UTC
+with the demo down: the VS Code server in the distro 0.9 GiB over three node processes, Claude Code
+0.4 GiB, Phoenix's server process 0.5 GiB. The per-container measurement of 2026-09-26 (above) is
+the best figure for the demo's own containers until run 2.
+
+The acceptance run now: stops Phoenix, Prometheus, Grafana and Redis before the demo starts (nothing
+reads Redis yet; `make core-stop`, started again with `make up` at cleanup; postgres stays for the
+change feed), samples every container's cgroup memory once a minute and prints the peaks since start
+at cleanup (`m1-<stamp>-containers.csv`), logs the VM's swap activity (`/proc/vmstat` pswpin and
+pswpout deltas, what vmstat shows as si and so), its swap in use, and Windows' available memory and
+page file once a minute (`host_sampler`), and `snapshot record --host-samples` writes whether the
+host swapped during the case's reference window and incident into `meta.json`, with the snapshot
+marked degraded for latencies when a sampled minute swapped more than 16 MiB (SPEC 5.5): an
+annotation of data quality, never a refusal. Not changed without the owner's decision: the demo's
+load, `DEMO_LITE` (about 1 GB: Kafka, accounting, fraud-detection), the VS Code server.
 
 ## Architecture: everything is native arm64
 

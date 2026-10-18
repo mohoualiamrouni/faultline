@@ -262,8 +262,11 @@ Campaigns run unattended and resume after interruption. Expect several hours per
   that differs from its commit), the sha256 of the alert rules, the extents of the data
   (metrics, events, topology), which bound what replay serves, and, when `snapshot record
   --host-samples` was given the acceptance run's samples, the recording host's swap activity over
-  the reference window and over the incident (`host_swap`: samples, KiB in and out, active or
-  not), a data-quality annotation that never refuses a case (owner, 2026-10-18).
+  the reference window and over the incident (`host_swap`: samples, KiB in and out, the busiest
+  minute's rate, active or not), with `latency_degraded` set when a sampled minute of either
+  window swapped more than 16 MiB in and out together (`LATENCY_DEGRADED_KIB_PER_MIN`, written
+  next to the flag so the snapshot carries its own rule): a data-quality annotation that never
+  refuses a case; M3 and M6 leave a degraded case out of latency analyses (owner, 2026-10-18).
 
 Every extent comes from the case's alert, never from T0 (ADR 0010): the data ends 5 minutes after
 the alert, while the fault is still on, and on replay now is that end. The recorder refuses a case

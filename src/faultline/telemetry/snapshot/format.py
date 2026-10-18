@@ -40,6 +40,13 @@ MIN_HISTORY: Final = timedelta(hours=2)
 DEFAULT_CONTROL = (timedelta(minutes=-32), timedelta(minutes=-12))  # relative to T0
 DEFAULT_INCIDENT_LEAD: Final = timedelta(minutes=2)
 
+# A sampled minute that swapped more than this, in and out together, marks the snapshot
+# degraded for latencies (owner, 2026-10-18, fixed before run 2 of the M1 acceptance): about 70
+# page reads a second on this machine's virtual disk, each a stall of the faulting thread, where
+# run 1 averaged over 700 MiB a minute. M3 and M6 leave such a case out of latency analyses. The
+# threshold is written into `meta.json` next to the flags, so a snapshot carries its own rule.
+LATENCY_DEGRADED_KIB_PER_MIN: Final = 16 * 1024
+
 CASE_FILE: Final = "case.yaml"
 META_FILE: Final = "meta.json"
 METRICS_FILE: Final = "metrics.parquet"
@@ -164,26 +171,48 @@ class SwapActivity(Contract):
     samples: Annotated[int, Field(ge=0)]  # samples whose interval overlaps the window
     swapped_in_kib: Annotated[int, Field(ge=0)]
     swapped_out_kib: Annotated[int, Field(ge=0)]
+    peak_kib_per_min: Annotated[int, Field(ge=0)]  # the busiest sample's rate, in and out together
     active: bool | None  # None without a sample over the window
+    latency_degraded: bool | None  # None without a sample; else the peak is over the threshold
 
     @model_validator(mode="after")
     def _active_follows_the_counts(self) -> Self:
         moved = self.swapped_in_kib + self.swapped_out_kib
-        if self.samples == 0 and moved:
+        if self.samples == 0 and (moved or self.peak_kib_per_min):
             raise ValueError("without a sample, nothing can have been swapped")
         expected = None if self.samples == 0 else moved > 0
         if self.active is not expected:
             raise ValueError("active must be None without a sample, else whether any KiB moved")
+        if (self.latency_degraded is None) != (self.samples == 0):
+            raise ValueError("latency_degraded is None exactly without a sample")
         return self
 
 
 class HostSwap(Contract):
     """`SwapActivity` over the case's reference window and over its incident window, cut at the
-    data's end when the incident outlasts the data. Evaluation side only: the incident window
+    data's end when the incident outlasts the data, and whether the snapshot is degraded for
+    latencies: a sampled minute of either window swapped more than the threshold written here
+    (`LATENCY_DEGRADED_KIB_PER_MIN` when recorded). Evaluation side only: the incident window
     is the case's."""
 
+    latency_degraded_above_kib_per_min: Annotated[int, Field(gt=0)]
+    latency_degraded: bool | None  # None without a sample over either window
     reference_window: SwapActivity
     incident: SwapActivity
+
+    @model_validator(mode="after")
+    def _flags_follow_the_rule(self) -> Self:
+        threshold = self.latency_degraded_above_kib_per_min
+        windows = (self.reference_window, self.incident)
+        for window in windows:
+            expected = None if window.samples == 0 else window.peak_kib_per_min > threshold
+            if window.latency_degraded is not expected:
+                raise ValueError("a window is degraded exactly when its peak is over the threshold")
+        sampled = [window for window in windows if window.samples]
+        expected = None if not sampled else any(window.latency_degraded for window in sampled)
+        if self.latency_degraded is not expected:
+            raise ValueError("the snapshot is degraded exactly when a sampled window is")
+        return self
 
 
 class SnapshotMeta(Contract):

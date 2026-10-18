@@ -591,6 +591,93 @@ def test_the_power_source_is_the_ac_line_first_and_the_battery_status_second() -
     assert seen == expected
 
 
+def power_guard(readings: list[str], tmp_path: Path) -> tuple[str, int]:
+    """The script's guard on canned readings ("<AC line> <percent> <BatteryStatus>", one a
+    call), without PowerShell, sleeps or signals: the stop reason and how many readings it
+    took. Once the readings run out, five failed reads stop it, so a run that reaches
+    "unreadable" accepted every reading."""
+    (tmp_path / "readings").write_text("".join(f"{r}\n" for r in readings), encoding="utf-8")
+    harness = "\n".join(
+        [
+            "set -u",
+            f"exec 3<{tmp_path}/readings",
+            "power_read() { local line; IFS= read -r line <&3 || return 1;"
+            " printf '%s\\n' \"$line\"; }",
+            "sleep() { :; }",
+            "kill() { :; }",
+            "log() { :; }",
+            "now() { echo T; }",
+            f"STOP_REASON={tmp_path}/stop; POWER_CSV={tmp_path}/power.csv",
+            "BATTERY_MIN=20; MAIN_PID=$$",
+            script_function("on_battery"),
+            script_function("on_mains"),
+            script_function("power_source"),
+            script_function("power_guard"),
+            "power_guard",
+            'cat "$STOP_REASON"',
+        ]
+    )
+    result = run_bash(harness)
+    assert result.returncode == 0, result.stderr
+    rows = (tmp_path / "power.csv").read_text(encoding="utf-8").splitlines()
+    return result.stdout.strip(), len(rows) - 1
+
+
+UNREADABLE = "power unreadable 5 times in a row at T"
+
+
+def unknown_fall(readings: int, first: int, last: int) -> str:
+    return (
+        f"power source unknown for {readings} readings in a row with the level falling"
+        f" from {first}% to {last}% at T"
+    )
+
+
+@pytest.mark.parametrize(
+    ("readings", "reason", "taken"),
+    [
+        (["1 100 2"] * 3, UNREADABLE, 3),  # mains: every reading accepted
+        (["255 80 10"] * 7, UNREADABLE, 7),  # unknown, the level stable: the run goes on
+        (["255 50 11"] * 5 + ["255 55 11"] * 2, UNREADABLE, 7),  # unknown, the level rising
+        (  # unknown five times in a row with the level below the streak's first reading
+            ["255 80 10", "255 79 10", "255 79 10", "255 78 10", "255 78 10"],
+            unknown_fall(5, 80, 78),
+            5,
+        ),
+        (  # the fall may come later in a longer streak
+            ["255 80 10"] * 6 + ["255 79 10"],
+            unknown_fall(7, 80, 79),
+            7,
+        ),
+        (  # a mains reading ends the streak; the next one starts from its own level
+            ["255 80 10", "255 79 10", "255 78 10", "255 77 10", "1 77 2"] + ["255 76 10"] * 4,
+            UNREADABLE,
+            9,
+        ),
+        (
+            [
+                "1 90 2",
+                "0 90 1",
+                "255 89 10",
+                "0 88 1",
+            ],  # unknown leaves the battery count as it is
+            "on battery power (AC line 0, status 1) for 2 readings in a row at T, 88%",
+            4,
+        ),
+        (["0 90 1", "1 90 2", "0 89 1", "1 89 2"], UNREADABLE, 4),  # never twice in a row
+        (["1 19 2"], "battery at 19% at T, under 20%", 1),  # the floor, whatever the source
+        (["255 19 10"], "battery at 19% at T, under 20%", 1),
+    ],
+)
+def test_the_power_guard_rules(
+    readings: list[str], reason: str, taken: int, tmp_path: Path
+) -> None:
+    """Two readings in a row on battery stop the run; an unknown source is tolerated while the
+    level does not fall, and five unknown readings in a row with a falling level stop it; the
+    20 % floor applies whatever the source says (owner, 2026-10-18)."""
+    assert power_guard(readings, tmp_path) == (reason, taken)
+
+
 def test_the_power_reader_prints_the_ac_line_status_first() -> None:
     text = (DEMO / "power_status.ps1").read_text(encoding="utf-8")
     assert "[int][System.Windows.Forms.SystemInformation]::PowerStatus.PowerLineStatus" in text
@@ -618,6 +705,77 @@ def test_the_power_and_memory_readers_answer_on_this_machine() -> None:
     power, memory = result.stdout.splitlines()
     assert re.fullmatch(r"(0|1|255) \d{1,3} \d{1,2}", power), power
     assert re.fullmatch(r"\d+ \d+ \d+", memory), memory
+
+
+def test_container_memory_reads_each_running_containers_cgroup(tmp_path: Path) -> None:
+    """Current and peak since start, in MiB, for every container docker lists that has a cgroup
+    (run 1 sampled the VM and Jaeger only; owner, 2026-10-18)."""
+    root = tmp_path / "cgroup"
+    for cid, current, peak in (("a" * 64, 300, 800), ("b" * 64, 5, 7)):
+        scope = root / f"docker-{cid}.scope"
+        scope.mkdir(parents=True)
+        (scope / "memory.current").write_text(f"{current * 1048576 + 1}\n", encoding="utf-8")
+        (scope / "memory.peak").write_text(f"{peak * 1048576}\n", encoding="utf-8")
+    harness = "\n".join(
+        [
+            "set -Eeuo pipefail",
+            f"CGROUP_ROOT={root}",
+            "docker() { printf '%s jaeger\\n%s frontend\\n%s gone\\n'"
+            f" {'a' * 64} {'b' * 64} {'c' * 64}; }}",
+            script_function("container_memory"),
+            "container_memory",
+        ]
+    )
+    result = run_bash(harness)
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.splitlines() == ["jaeger 300 800", "frontend 5 7"]
+    text = (DEMO / "m1_acceptance.sh").read_text(encoding="utf-8")
+    assert 'echo "utc,name,current_mib,peak_mib" >"$CONTAINERS_CSV"' in text
+
+
+def make_n(*args: str) -> str:
+    result = subprocess.run(  # noqa: S603
+        ["make", "-n", *args],  # noqa: S607
+        capture_output=True,
+        text=True,
+        timeout=60,
+        check=True,
+        cwd=REPO_ROOT,
+    )
+    return result.stdout
+
+
+def test_the_run_stops_the_core_services_it_never_uses_and_starts_them_again() -> None:
+    """Phoenix, Prometheus, Grafana and Redis (nothing reads Redis yet) go down before the demo
+    starts and come back at cleanup; postgres stays for the change feed (owner, 2026-10-18)."""
+    text = (DEMO / "m1_acceptance.sh").read_text(encoding="utf-8")
+    assert 'CORE_IDLE="phoenix prometheus grafana redis"' in text
+    assert 'run make core-stop SERVICES="$CORE_IDLE"' in text
+    assert "run make up SERVICES=postgres" in text
+    cleanup = script_function("finish")
+    assert "if (( CORE_STOPPED )); then" in cleanup
+    assert "run make up\n" in cleanup
+    assert text.index('run make core-stop SERVICES="$CORE_IDLE"') < text.index("run make demo-up")
+    compose = "docker compose -f deploy/compose/core.yml -f deploy/compose/llmops.yml"
+    assert f"{compose} stop phoenix prometheus grafana redis" in make_n(
+        "core-stop", "SERVICES=phoenix prometheus grafana redis"
+    )
+    assert f"{compose} up -d --wait --wait-timeout 240 postgres" in make_n(
+        "up", "SERVICES=postgres"
+    )
+    assert f"{compose} up -d --wait --wait-timeout 240" in [  # no service named: all of them
+        line.strip() for line in make_n("up").splitlines()
+    ]
+    refused = subprocess.run(
+        ["make", "core-stop"],  # noqa: S607
+        capture_output=True,
+        text=True,
+        timeout=60,
+        check=False,
+        cwd=REPO_ROOT,
+    )
+    assert refused.returncode != 0
+    assert "core-stop: set SERVICES" in refused.stdout
 
 
 def test_swap_activity_is_the_intervals_delta_of_the_kernel_counters_in_kib(

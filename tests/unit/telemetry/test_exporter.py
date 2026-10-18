@@ -191,17 +191,31 @@ async def test_the_hosts_swap_activity_is_written_over_the_cases_windows(tmp_pat
         _sample(grid - timedelta(minutes=22), swap_out=2048),  # in the reference window
         _sample(grid - timedelta(minutes=7)),  # between the two windows
         _sample(grid + timedelta(minutes=3), swap_in=4),  # in the incident
-        _sample(grid + timedelta(minutes=5, seconds=30), swap_in=16),  # straddles the data's end
+        _sample(grid + timedelta(minutes=5, seconds=30), swap_in=16385),  # straddles the end
         _sample(grid + timedelta(minutes=7), swap_in=64),  # in the case's incident, after the data
     ]
     await _record(FakeDemo.from_contents(spans=_steady_spans()), tmp_path, host_samples=samples)
     loaded = load_snapshot(tmp_path, "c1")
     assert loaded.case.windows.incident.end > grid + timedelta(minutes=5)  # the cut binds
     assert loaded.meta.host_swap == HostSwap(
+        latency_degraded_above_kib_per_min=16384,
+        latency_degraded=True,  # the straddling minute swapped more than 16 MiB
         reference_window=SwapActivity(
-            samples=1, swapped_in_kib=0, swapped_out_kib=2048, active=True
+            samples=1,
+            swapped_in_kib=0,
+            swapped_out_kib=2048,
+            peak_kib_per_min=2048,
+            active=True,
+            latency_degraded=False,
         ),
-        incident=SwapActivity(samples=2, swapped_in_kib=20, swapped_out_kib=0, active=True),
+        incident=SwapActivity(
+            samples=2,
+            swapped_in_kib=16389,
+            swapped_out_kib=0,
+            peak_kib_per_min=16385,
+            active=True,
+            latency_degraded=True,
+        ),
     )
     assert "host_swap" not in DataMeta.model_fields
     assert '"host_swap"' in (tmp_path / "c1" / "meta.json").read_text(encoding="utf-8")
