@@ -22,7 +22,8 @@ from faultline.ledger import commands
 from faultline.mcp_servers import telemetry as telemetry_server
 from faultline.observability.logging import configure_logging
 from faultline.telemetry.live import health
-from faultline.telemetry.snapshot import exporter
+from faultline.telemetry.snapshot import exporter, host
+from faultline.telemetry.snapshot.format import SnapshotMeta
 
 app = typer.Typer(
     name="faultline",
@@ -110,6 +111,12 @@ _CALL_ERRORS = (
 )  # fmt: skip
 MAX_PARAMS_BYTES = 64 * 1024
 RETRY_SECONDS = 10.0  # between rounds of `backends check`
+
+
+def _host_swap(meta: SnapshotMeta) -> str:
+    if meta.host_swap is None:
+        return "not sampled (no --host-samples when recording)"
+    return host.describe(meta.host_swap)
 
 
 def _fail(prefix: str, error: Exception) -> typer.Exit:
@@ -369,6 +376,14 @@ def snapshot_record(
             " control window's median (Jaeger forgot it); 0 turns it off."
         ),
     ] = exporter.DEFAULT_OPTIONS.min_trace_coverage,
+    host_samples: Annotated[
+        Path | None,
+        typer.Option(
+            help="The acceptance run's host samples (CSV columns utc, seconds, swap_in_kib,"
+            " swap_out_kib): meta.json then says whether the host swapped during the reference"
+            " window and the incident."
+        ),
+    ] = None,
 ) -> None:
     """Record a snapshot of the live demo under FAULTLINE_CASES_DIR: catalog series from 2 h
     before T0, traces, logs and changes from the control window (T0-32m to T0-12m) to the
@@ -382,7 +397,8 @@ def snapshot_record(
             commands.parse_scenario(scenario or []),
         )
         options = replace(exporter.DEFAULT_OPTIONS, min_trace_coverage=min_trace_coverage)
-        meta = asyncio.run(commands.record_snapshot(Settings(), case, options))
+        samples = None if host_samples is None else host.read_host_samples(host_samples)
+        meta = asyncio.run(commands.record_snapshot(Settings(), case, options, samples))
     except _CALL_ERRORS as error:
         raise _fail("snapshot record", error) from error
     typer.echo(
@@ -391,6 +407,7 @@ def snapshot_record(
     )
     for name, digest in sorted(meta.files.items()):
         typer.echo(f"  {name} sha256 {digest}")
+    typer.echo(f"  host swap: {_host_swap(meta)}")
 
 
 @snapshot_app.command("verify")
@@ -405,6 +422,7 @@ def snapshot_verify(snapshot_id: str) -> None:
     typer.echo(f"snapshot verify: OK: {snapshot_id}, T0 {summary.case.t0.isoformat()}")
     typer.echo(f"  recorded at {summary.meta.recorded_at.isoformat()} by commit"
                f" {summary.meta.faultline_commit or 'unknown (no commit recorded)'}")  # fmt: skip
+    typer.echo(f"  host swap: {_host_swap(summary.meta)}")
     for name in ("history", "control", "incident"):
         window = getattr(windows, name)
         typer.echo(f"  {name}: {window.start.isoformat()} to {window.end.isoformat()}")

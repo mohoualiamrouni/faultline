@@ -16,7 +16,7 @@ from faultline.domain.contracts import Alert, Severity
 from faultline.domain.errors import CaseRefused, SnapshotError
 from faultline.security.redaction import REDACTION_VERSION
 from faultline.telemetry.metric_catalog import STEP, align
-from faultline.telemetry.reference import data_windows, reference_window
+from faultline.telemetry.reference import anchor, data_windows, reference_window
 from faultline.telemetry.replay.backend import ReplayBackend
 from faultline.telemetry.snapshot.exporter import (
     REFUSALS_FILE,
@@ -25,10 +25,12 @@ from faultline.telemetry.snapshot.exporter import (
     chunks,
     coverage,
     default_case,
+    host_swap,
     record_snapshot,
     trigger_alert,
 )
-from faultline.telemetry.snapshot.format import MIN_HISTORY
+from faultline.telemetry.snapshot.format import MIN_HISTORY, DataMeta, HostSwap, SwapActivity
+from faultline.telemetry.snapshot.host import HostSample
 from faultline.telemetry.snapshot.store import (
     SnapshotContents,
     load_snapshot,
@@ -121,6 +123,7 @@ async def _record(demo: FakeDemo, tmp_path: Path, **options: object) -> None:
             tmp_path,
             now=options.pop("now", NOW),  # type: ignore[arg-type]
             faultline_commit=options.pop("faultline_commit", None),  # type: ignore[arg-type]
+            host_samples=options.pop("host_samples", None),  # type: ignore[arg-type]
             options=ExportOptions(**options),  # type: ignore[arg-type]
         )
     finally:
@@ -173,6 +176,42 @@ async def test_every_refused_case_is_journaled_with_its_reason(
     assert entry["t0"] == T0.isoformat()
     assert entry["scenario"] == {"flag": "paymentFailure"}
     assert not (tmp_path / "c1").exists()
+
+
+def _sample(end: datetime, swap_in: int = 0, swap_out: int = 0) -> HostSample:
+    return HostSample(end=end, seconds=60, swap_in_kib=swap_in, swap_out_kib=swap_out)
+
+
+async def test_the_hosts_swap_activity_is_written_over_the_cases_windows(tmp_path: Path) -> None:
+    """Over the reference window of the case's alert and over the incident window cut at the
+    data's end, A' + 5 min (owner, 2026-10-18): an annotation of data quality, never a refusal,
+    and no part of what the agent side reads."""
+    grid = anchor(ALERT.starts_at)
+    samples = [
+        _sample(grid - timedelta(minutes=22), swap_out=2048),  # in the reference window
+        _sample(grid - timedelta(minutes=7)),  # between the two windows
+        _sample(grid + timedelta(minutes=3), swap_in=4),  # in the incident
+        _sample(grid + timedelta(minutes=5, seconds=30), swap_in=16),  # straddles the data's end
+        _sample(grid + timedelta(minutes=7), swap_in=64),  # in the case's incident, after the data
+    ]
+    await _record(FakeDemo.from_contents(spans=_steady_spans()), tmp_path, host_samples=samples)
+    loaded = load_snapshot(tmp_path, "c1")
+    assert loaded.case.windows.incident.end > grid + timedelta(minutes=5)  # the cut binds
+    assert loaded.meta.host_swap == HostSwap(
+        reference_window=SwapActivity(
+            samples=1, swapped_in_kib=0, swapped_out_kib=2048, active=True
+        ),
+        incident=SwapActivity(samples=2, swapped_in_kib=20, swapped_out_kib=0, active=True),
+    )
+    assert "host_swap" not in DataMeta.model_fields
+    assert '"host_swap"' in (tmp_path / "c1" / "meta.json").read_text(encoding="utf-8")
+    await _record(FakeDemo.from_contents(spans=_steady_spans()), tmp_path / "unsampled")
+    assert load_snapshot(tmp_path / "unsampled", "c1").meta.host_swap is None
+
+
+def test_the_hosts_swap_activity_needs_the_cases_alert() -> None:
+    with pytest.raises(SnapshotError, match="needs the case's alert"):
+        host_swap([], default_case("c1", T0, END, "3.1.0"))
 
 
 async def test_an_alert_too_late_to_see_the_fault_is_refused(tmp_path: Path) -> None:

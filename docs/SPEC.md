@@ -259,8 +259,11 @@ Campaigns run unattended and resume after interruption. Expect several hours per
   12 minutes before it started (ADR 0010), the window the agent side derives from the alert alone.
 - `meta.json`: format version (2), tool versions, sampling rates, content hashes, metric catalog hash,
   redaction version, the commit of the code that recorded it (`snapshot record` refuses a checkout
-  that differs from its commit), the sha256 of the alert rules, and the extents of the data
-  (metrics, events, topology), which bound what replay serves.
+  that differs from its commit), the sha256 of the alert rules, the extents of the data
+  (metrics, events, topology), which bound what replay serves, and, when `snapshot record
+  --host-samples` was given the acceptance run's samples, the recording host's swap activity over
+  the reference window and over the incident (`host_swap`: samples, KiB in and out, active or
+  not), a data-quality annotation that never refuses a case (owner, 2026-10-18).
 
 Every extent comes from the case's alert, never from T0 (ADR 0010): the data ends 5 minutes after
 the alert, while the fault is still on, and on replay now is that end. The recorder refuses a case

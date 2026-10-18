@@ -9,6 +9,7 @@ sees the world as it was recorded. It never reads `case.yaml`.
 
 import hashlib
 import subprocess
+from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -35,6 +36,7 @@ from faultline.telemetry.live.flagd_sync import FlagdSyncClient
 from faultline.telemetry.replay.backend import ReplayBackend
 from faultline.telemetry.snapshot import exporter, parquet
 from faultline.telemetry.snapshot.format import SnapshotCase, SnapshotMeta
+from faultline.telemetry.snapshot.host import HostSample
 from faultline.telemetry.snapshot.store import PARQUET_FILES, load_snapshot
 from faultline.telemetry.timeparse import from_iso8601
 from faultline.telemetry.types import ChangeEvent
@@ -326,7 +328,10 @@ def snapshot_case(
 
 
 async def record_snapshot(
-    settings: Settings, case: SnapshotCase, options: exporter.ExportOptions
+    settings: Settings,
+    case: SnapshotCase,
+    options: exporter.ExportOptions,
+    host_samples: Sequence[HostSample] | None = None,
 ) -> SnapshotMeta:
     commit = recording_commit()  # before any read: a dirty checkout records nothing
     try:
@@ -346,6 +351,7 @@ async def record_snapshot(
             options=options,
             faultline_commit=commit,
             alert_rules_sha256=rules_sha256,
+            host_samples=host_samples,
         )
     finally:
         await alerts_http.aclose()

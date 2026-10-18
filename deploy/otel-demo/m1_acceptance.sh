@@ -20,9 +20,10 @@
 # just before T0: the case's alert must be the fault's (ADR 0010).
 # Guards, each a clean stop with its reason in the log:
 # - power (run 1 of 2026-10-18 was lost to an unplugged charger): the preflight requires mains
-#   power, and two Win32_Battery readings in a row on battery stop the run, as does a level
-#   under 20% whatever the status says (a slow charger shows "plugged in" while the level
-#   falls). One reading a minute; five failed reads in a row also stop it.
+#   power, and two readings in a row on battery stop the run, as does a level under 20% whatever
+#   the source says (a slow charger shows "plugged in" while the level falls). The source is
+#   Windows' AC line status first and Win32_Battery.BatteryStatus second (power_status.ps1,
+#   power_source). One reading a minute; five failed reads in a row also stop it.
 # - sleep: a Windows execution-state request (system and display required, wake_request.ps1)
 #   is held for the whole run and released at the end, since this machine enters modern standby
 #   when its screen turns off (docs/ENVIRONMENT.md); the preflight checks it is held and logs
@@ -36,6 +37,10 @@
 #   settings (hashed, secrets masked) must stay as they were at the start until the last test;
 #   bytecode goes to a fresh directory, so no .pyc left in the tree stands in for its source;
 #   `snapshot record` writes the commit into meta.json.
+# Logged, never a stop: the VM's swap activity and Windows' memory once a minute (host_sampler),
+# which `snapshot record --host-samples` sums over the case's windows into meta.json, a
+# data-quality annotation (owner, 2026-10-18: run 1 pushed the Windows page file to 27.7 GB and
+# the VM's swap to 3.8 GB).
 # A stop takes effect at once during a wait, otherwise when the running command returns (bash
 # runs traps between commands). The WSL VM must stay up: keep a Windows terminal on the distro
 # open until the end.
@@ -65,11 +70,17 @@ RUN_DIR=$REPO/logs/acceptance
 mkdir -p "$RUN_DIR"
 LOG=$RUN_DIR/m1-$STAMP.log
 MEMORY_CSV=$RUN_DIR/m1-$STAMP-memory.csv
-BATTERY_CSV=$RUN_DIR/m1-$STAMP-battery.csv
+POWER_CSV=$RUN_DIR/m1-$STAMP-power.csv
+HOST_CSV=$RUN_DIR/m1-$STAMP-host.csv
 STOP_REASON=$RUN_DIR/m1-$STAMP-stop-reason
 WAKE_LOG=$RUN_DIR/m1-$STAMP-wake.log
 WAKE_PIPE=$RUN_DIR/m1-$STAMP-wake.pipe
 WAKE_SCRIPT=$REPO/deploy/otel-demo/wake_request.ps1
+POWER_SCRIPT=$REPO/deploy/otel-demo/power_status.ps1
+MEMORY_SCRIPT=$REPO/deploy/otel-demo/windows_memory.ps1
+VMSTAT_FILE=/proc/vmstat
+MEMINFO_FILE=/proc/meminfo
+PAGE_KIB=$(( $(getconf PAGESIZE) / 1024 ))
 export PYTHONPYCACHEPREFIX=$RUN_DIR/m1-$STAMP-pycache  # (security review, 2026-10-17)
 exec >>"$LOG" 2>&1
 
@@ -195,17 +206,27 @@ expect_variant() {  # $1: variant; flagd's file watch takes about 1 s (plan, sli
   return 1
 }
 
-battery_read() {  # prints "<percent> <BatteryStatus>"
-  timeout 30 powershell.exe -NoProfile -NonInteractive -Command \
-    '$b = Get-CimInstance Win32_Battery; "$($b.EstimatedChargeRemaining) $($b.BatteryStatus)"' \
-    | tr -d '\r' | head -1
+power_read() {  # prints "<ACLineStatus> <percent> <BatteryStatus>" (power_status.ps1)
+  timeout 30 powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass \
+    -File "$(wslpath -w "$POWER_SCRIPT")" | tr -d '\r' | head -1
 }
 
-# Win32_Battery.BatteryStatus (Windows docs, read 2026-10-18): 1 discharging, 2 on AC power
-# (not necessarily charging), 3 fully charged, 4 low, 5 critical, 6 to 9 charging, 10 undefined,
-# 11 partially charged. Pure.
-on_battery() { [[ $1 == 1 || $1 == 4 || $1 == 5 ]]; }  # $1: status; discharging, low, critical
-on_mains() { [[ $1 == [236789] ]]; }  # $1: status; on AC, fully charged or charging
+# The power source (owner, 2026-10-18). Primary signal: Windows' AC line status
+# (GetSystemPowerStatus.ACLineStatus, read as SystemInformation.PowerStatus.PowerLineStatus:
+# 0 offline, 1 online, 255 unknown). Second: Win32_Battery.BatteryStatus (Windows docs, read
+# 2026-10-18: 1 discharging, 2 on AC power, not necessarily charging, 3 fully charged, 4 low,
+# 5 critical, 6 to 9 charging, 10 undefined, 11 partially charged), which mixes the battery's
+# state with the line's and leaves 10 and 11 unclassed, as some machines report on mains with
+# charging limited: it decides only when the line status is unknown. Pure.
+on_battery() { [[ $1 == 1 || $1 == 4 || $1 == 5 ]]; }  # $1: BatteryStatus
+on_mains() { [[ $1 == [236789] ]]; }  # $1: BatteryStatus
+power_source() {  # $1: ACLineStatus, $2: BatteryStatus; prints mains, battery or unknown
+  case $1 in
+    1) echo mains ;;
+    0) echo battery ;;
+    *) if on_mains "$2"; then echo mains; elif on_battery "$2"; then echo battery; else echo unknown; fi ;;
+  esac
+}
 
 wake_request() {  # hold a Windows execution-state request until the run ends (owner, 2026-10-18)
   local line
@@ -235,20 +256,24 @@ release_wake_request() {
   rm -f "$WAKE_PIPE"
 }
 
-battery_guard() {  # background: one reading a minute; on battery twice in a row, or below
-  # BATTERY_MIN whatever the status says, stop the whole run
+power_guard() {  # background: one reading a minute; on battery twice in a row, or below
+  # BATTERY_MIN whatever the source says, stop the whole run
   trap - ERR TERM INT; set +e
-  local STEP=battery failures=0 discharging=0 reading percent status
-  echo "utc,percent,battery_status" >"$BATTERY_CSV"
+  local STEP=power failures=0 discharging=0 reading ac percent status power
+  echo "utc,ac_line_status,percent,battery_status,source" >"$POWER_CSV"
   while true; do
-    if reading=$(battery_read) && [[ $reading =~ ^([0-9]+)\ ([0-9]+)$ ]]; then
+    if reading=$(power_read) && [[ $reading =~ ^([0-9]+)\ ([0-9]+)\ ([0-9]+)$ ]]; then
       failures=0
-      percent=${BASH_REMATCH[1]} status=${BASH_REMATCH[2]}
-      echo "$(now),$percent,$status" >>"$BATTERY_CSV"
-      log "battery ${percent}% (Win32_Battery.BatteryStatus ${status})"
-      if on_battery "$status"; then discharging=$(( discharging + 1 )); else discharging=0; fi
+      ac=${BASH_REMATCH[1]} percent=${BASH_REMATCH[2]} status=${BASH_REMATCH[3]}
+      power=$(power_source "$ac" "$status")
+      echo "$(now),$ac,$percent,$status,$power" >>"$POWER_CSV"
+      log "power: $power (AC line $ac, Win32_Battery.BatteryStatus $status), battery ${percent}%"
+      case $power in  # unknown is evidence of neither and leaves the count as it is
+        battery) discharging=$(( discharging + 1 )) ;;
+        mains) discharging=0 ;;
+      esac
       if (( discharging >= 2 )); then
-        echo "on battery power (status ${status}) for 2 readings in a row at $(now), ${percent}%" >"$STOP_REASON"
+        echo "on battery power (AC line $ac, status $status) for 2 readings in a row at $(now), ${percent}%" >"$STOP_REASON"
         kill -TERM "$MAIN_PID"
         return
       fi
@@ -259,9 +284,9 @@ battery_guard() {  # background: one reading a minute; on battery twice in a row
       fi
     else
       failures=$(( failures + 1 ))
-      log "battery read failed (${failures} in a row): ${reading:-no output}"
+      log "power read failed (${failures} in a row): ${reading:-no output}"
       if (( failures >= 5 )); then
-        echo "battery unreadable 5 times in a row at $(now)" >"$STOP_REASON"
+        echo "power unreadable 5 times in a row at $(now)" >"$STOP_REASON"
         kill -TERM "$MAIN_PID"
         return
       fi
@@ -299,6 +324,51 @@ death_guard() {  # background: a demo container that stops stays stopped (restar
   done
 }
 
+swap_counters() {  # pages swapped in and out since boot: the counters vmstat's si and so come from
+  awk '/^pswpin / {i = $2} /^pswpout / {o = $2} END {print i, o}' "$VMSTAT_FILE"
+}
+
+swap_delta() {  # $1, $2: "pswpin pswpout" before and after, in pages; prints "in_kib out_kib". Pure.
+  local bi bo ai ao
+  read -r bi bo <<<"$1"
+  read -r ai ao <<<"$2"
+  echo "$(( (ai - bi) * PAGE_KIB )) $(( (ao - bo) * PAGE_KIB ))"
+}
+
+swap_used_mib() {
+  awk '/^SwapTotal:/ {t = $2} /^SwapFree:/ {f = $2} END {print int((t - f) / 1024)}' "$MEMINFO_FILE"
+}
+
+windows_memory() {  # prints "<available MiB> <page file in use MiB> <page file size MiB>"
+  timeout 30 powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass \
+    -File "$(wslpath -w "$MEMORY_SCRIPT")" | tr -d '\r' | head -1
+}
+
+host_sampler() {  # background, once a minute: the VM's swap activity (what vmstat shows as si and
+  # so, from the same kernel counters, as the minute's totals in KiB), its swap in use, and
+  # Windows' available memory and page file (owner, 2026-10-18). `snapshot record --host-samples`
+  # reads the first four columns; the others are for the log.
+  trap - ERR TERM INT; set +e
+  local before after at_before at_after delta windows
+  echo "utc,seconds,swap_in_kib,swap_out_kib,swap_used_mib,windows_available_mib,windows_pagefile_mib,windows_pagefile_size_mib" >"$HOST_CSV"
+  before=$(swap_counters); at_before=$(date -u +%s)
+  while sleep 60; do
+    after=$(swap_counters); at_after=$(date -u +%s)
+    delta=$(swap_delta "$before" "$after")
+    windows=$(windows_memory) && [[ $windows =~ ^[0-9]+\ [0-9]+\ [0-9]+$ ]] || windows="  "
+    echo "$(iso "$at_after"),$(( at_after - at_before )),${delta// /,},$(swap_used_mib),${windows// /,}" >>"$HOST_CSV"
+    before=$after at_before=$at_after
+  done
+}
+
+host_report() {
+  [[ -s $HOST_CSV ]] || return 0
+  awk -F, 'NR > 1 {n++; in_kib += $3; out_kib += $4; if ($3 + $4 > 0) active++; if ($5 > swap) swap = $5
+      if ($6 != "" && (avail == "" || $6 < avail)) {avail = $6; at = $1}; if ($7 > pf) pf = $7}
+    END {if (n) printf "host: %d samples, swapped in %d KiB and out %d KiB, active in %d, VM swap in use up to %d MiB, Windows available down to %s MiB at %s, page file up to %d MiB\n", n, in_kib, out_kib, active, swap, avail, at, pf}' \
+    "$HOST_CSV" | stamp
+}
+
 memory_sampler() {  # background: VM and Jaeger memory every 15 s
   trap - ERR TERM INT; set +e
   local total avail id jaeger
@@ -329,11 +399,11 @@ memory_report() {
   fi
 }
 
-battery_report() {
-  [[ -s $BATTERY_CSV ]] || return 0
-  awk -F, 'NR == 2 {first = $2; ft = $1} NR > 1 {n++; last = $2; lt = $1; if (min == "" || $2 < min) min = $2}
-    END {if (n) printf "battery: %d readings, %s%% at %s, %s%% at %s, minimum %s%%\n", n, first, ft, last, lt, min}' \
-    "$BATTERY_CSV" | stamp
+power_report() {
+  [[ -s $POWER_CSV ]] || return 0
+  awk -F, 'NR == 2 {first = $3; ft = $1} NR > 1 {n++; last = $3; lt = $1; if (min == "" || $3 < min) min = $3; if ($5 != "mains") off++}
+    END {if (n) printf "power: %d readings, battery %s%% at %s, %s%% at %s, minimum %s%%, %d reading(s) not on mains\n", n, first, ft, last, lt, min, off}' \
+    "$POWER_CSV" | stamp
 }
 
 finish() {  # $1: exit code
@@ -355,7 +425,8 @@ finish() {  # $1: exit code
     memory_report
     run make demo-down
   fi
-  battery_report
+  host_report
+  power_report
   if (( code == 0 )); then
     log "RESULT: PASS (log $LOG)"
   else
@@ -390,11 +461,13 @@ main() {
 
   # Preflight: nothing is started when one of these fails.
   STEP=preflight
-  first=$(battery_read)
-  log "battery at start: $first (percent, Win32_Battery.BatteryStatus)"
-  [[ $first =~ ^([0-9]+)\ ([0-9]+)$ ]] || { echo "battery unreadable at start" >"$STOP_REASON"; false; }
-  (( ${first%% *} >= BATTERY_MIN )) || { echo "battery at ${first%% *}% at start" >"$STOP_REASON"; false; }
-  on_mains "${first##* }" || { echo "not on mains power at start (status ${first##* })" >"$STOP_REASON"; false; }
+  first=$(power_read)
+  log "power at start: $first (AC line status, battery percent, Win32_Battery.BatteryStatus)"
+  [[ $first =~ ^([0-9]+)\ ([0-9]+)\ ([0-9]+)$ ]] || { echo "power unreadable at start" >"$STOP_REASON"; false; }
+  ac=${BASH_REMATCH[1]} percent=${BASH_REMATCH[2]} status=${BASH_REMATCH[3]}
+  (( percent >= BATTERY_MIN )) || { echo "battery at ${percent}% at start" >"$STOP_REASON"; false; }
+  [[ $(power_source "$ac" "$status") == mains ]] \
+    || { echo "not on mains power at start (AC line $ac, status $status)" >"$STOP_REASON"; false; }
   wake_request || { echo "the wake request is not held (see $WAKE_LOG)" >"$STOP_REASON"; false; }
   run python3 -I deploy/otel-demo/check_flags.py "$FLAG_FILE"
   cases_dir=$(uv run python -c 'from faultline.config.settings import Settings; print(Settings().cases_dir)')
@@ -402,8 +475,9 @@ main() {
   [[ ! -e $cases_dir/$CASE_ID && -z $(git status --porcelain) ]]
   START_HEAD=$(git rev-parse HEAD)
   START_CODE=$(code_state)
-  battery_guard & CHILDREN+=($!)
+  power_guard & CHILDREN+=($!)
   memory_sampler & CHILDREN+=($!)
+  host_sampler & CHILDREN+=($!)
 
   STEP=make-up
   run make up
@@ -460,7 +534,7 @@ main() {
   check_code
   continuity $(( ( $(date -u -d "$T0" +%s) - HISTORY_SECONDS ) / 15 * 15 )) "$end_epoch"
   run uv run faultline snapshot record --case-id "$CASE_ID" --t0 "$T0" --incident-end "$INCIDENT_END" \
-    --scenario "flag=$FLAG" --scenario variant=50%
+    --scenario "flag=$FLAG" --scenario variant=50% --host-samples "$HOST_CSV"
   check_code
   run uv run faultline snapshot verify "$CASE_ID"
 

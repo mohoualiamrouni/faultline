@@ -167,3 +167,22 @@ def test_meta_refuses_anything_but_a_full_commit_id(commit: str) -> None:
     meta = load_snapshot(COMMITTED, fixture.SNAPSHOT_ID).meta.model_dump()
     with pytest.raises(ValidationError):
         SnapshotMeta.model_validate({**meta, "faultline_commit": commit})
+
+
+def test_meta_carries_the_hosts_swap_activity_only_on_the_evaluation_side() -> None:
+    """A data-quality annotation (owner, 2026-10-18): None for a generated fixture, read back
+    as written, and no part of what the agent side sees."""
+    meta = load_snapshot(COMMITTED, fixture.SNAPSHOT_ID).meta
+    assert meta.host_swap is None
+    idle = {"samples": 20, "swapped_in_kib": 0, "swapped_out_kib": 0, "active": False}
+    busy = {"samples": 3, "swapped_in_kib": 0, "swapped_out_kib": 4096, "active": True}
+    annotated = SnapshotMeta.model_validate(
+        {**meta.model_dump(), "host_swap": {"reference_window": idle, "incident": busy}}
+    )
+    assert annotated.host_swap is not None
+    assert (annotated.host_swap.reference_window.active, annotated.host_swap.incident.active) == (
+        False,
+        True,
+    )
+    assert "host_swap" not in DataMeta.model_fields
+    assert annotated.data_meta() == meta.data_meta()

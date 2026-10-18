@@ -71,7 +71,13 @@ from faultline.telemetry.reference import (
     reference_window,
 )
 from faultline.telemetry.sampling import OK_TRACE_SAMPLE_PCT, select_traces
-from faultline.telemetry.snapshot.format import SnapshotCase, SnapshotMeta, SnapshotWindows
+from faultline.telemetry.snapshot.format import (
+    HostSwap,
+    SnapshotCase,
+    SnapshotMeta,
+    SnapshotWindows,
+)
+from faultline.telemetry.snapshot.host import HostSample, swap_over
 from faultline.telemetry.snapshot.store import SnapshotContents, case_extents, write_snapshot
 from faultline.telemetry.types import (
     ChangeEvent,
@@ -421,9 +427,11 @@ async def record_snapshot(
     options: ExportOptions = DEFAULT_OPTIONS,
     faultline_commit: str | None = None,
     alert_rules_sha256: str | None = None,
+    host_samples: Sequence[HostSample] | None = None,
 ) -> SnapshotMeta:
     """Read the windows the case's alert anchors from the live backends and write the snapshot,
-    naming the commit of the recording code and the alert rules in `meta.json`."""
+    naming the commit of the recording code and the alert rules in `meta.json`, with the host's
+    swap activity over the case's windows when `host_samples` were given."""
     rules = redactor(REDACTION_VERSION)
     log.info("snapshot.record.start", case_id=case.case_id)
     try:
@@ -441,6 +449,9 @@ async def record_snapshot(
              logs=len(logs), changes=len(changes), edges=len(topology),
              alerts=len(alerts))  # fmt: skip
     check_names(series, spans, logs, changes, topology, rules)
+    swapped = None if host_samples is None else host_swap(host_samples, case)
+    if swapped is not None:
+        log.info("snapshot.record.host_swap", case_id=case.case_id, **swapped.model_dump())
 
     contents = SnapshotContents(
         case=case,
@@ -460,6 +471,19 @@ async def record_snapshot(
         max_bytes=options.max_bytes,
         faultline_commit=faultline_commit,
         alert_rules_sha256=alert_rules_sha256,
+        host_swap=swapped,
     )
     log.info("snapshot.record.done", case_id=case.case_id)
     return meta
+
+
+def host_swap(samples: Sequence[HostSample], case: SnapshotCase) -> HostSwap:
+    """The host's swap activity over the case's reference window and over its incident window,
+    cut at the data's end (the format's rule for an incident that outlasts the data). Pure."""
+    if case.trigger_alert is None:
+        raise SnapshotError("the host's swap activity needs the case's alert")
+    start = case.trigger_alert.starts_at
+    _, events = data_windows(start)
+    incident = case.windows.incident
+    cut = TimeWindow(start=incident.start, end=min(incident.end, events.end))
+    return swap_over(samples, reference_window(start), cut)

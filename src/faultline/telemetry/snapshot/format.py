@@ -6,8 +6,10 @@ A snapshot is a directory `<cases_dir>/<case_id>/` with these files:
   windows, decoy times, demo version, scenario parameters, the alert that starts the
   investigation, and the label when the chaos lab wrote one (M2). No agent-side code reads it;
 - `meta.json`: the manifest (`SnapshotMeta`): metric catalog hash, step, redaction version, OK
-  trace sampling rate, tool versions, the recording commit, the sha256 of every other file, and
-  the extents of the data (what the replay backend can serve);
+  trace sampling rate, tool versions, the recording commit, the sha256 of every other file, the
+  extents of the data (what the replay backend can serve) and, when the recorder was given the
+  host's samples, whether the host swapped during the reference window and the incident
+  (`HostSwap`, a data-quality annotation);
 - the data the agent side reads: `metrics.parquet`, `traces.parquet`, `logs.parquet` (SPEC 5.5
   columns, `parquet.py`), `alerts.json`, `changes.json`, `status.json`, `topology.json`.
 
@@ -152,6 +154,38 @@ class SnapshotExtents(Contract):
         return self
 
 
+class SwapActivity(Contract):
+    """The recording host's swap activity over one window of the case, summed from the samples
+    the acceptance run takes once a minute (`host.py`). Swapping slows every demo service and
+    the collector, so latencies, gaps in the series and dropped spans over the window may be the
+    host's, not the fault's: a data-quality annotation, never a reason to refuse a case (owner,
+    2026-10-18)."""
+
+    samples: Annotated[int, Field(ge=0)]  # samples whose interval overlaps the window
+    swapped_in_kib: Annotated[int, Field(ge=0)]
+    swapped_out_kib: Annotated[int, Field(ge=0)]
+    active: bool | None  # None without a sample over the window
+
+    @model_validator(mode="after")
+    def _active_follows_the_counts(self) -> Self:
+        moved = self.swapped_in_kib + self.swapped_out_kib
+        if self.samples == 0 and moved:
+            raise ValueError("without a sample, nothing can have been swapped")
+        expected = None if self.samples == 0 else moved > 0
+        if self.active is not expected:
+            raise ValueError("active must be None without a sample, else whether any KiB moved")
+        return self
+
+
+class HostSwap(Contract):
+    """`SwapActivity` over the case's reference window and over its incident window, cut at the
+    data's end when the incident outlasts the data. Evaluation side only: the incident window
+    is the case's."""
+
+    reference_window: SwapActivity
+    incident: SwapActivity
+
+
 class SnapshotMeta(Contract):
     format_version: Literal["2"]
     snapshot_id: SafeId
@@ -171,6 +205,9 @@ class SnapshotMeta(Contract):
     alert_rules_sha256: Sha256 | None = None
     extents: SnapshotExtents
     files: dict[str, Sha256]
+    # The host's swap activity over the case's windows (owner, 2026-10-18); None when the recorder
+    # was given no host samples, as for generated fixtures.
+    host_swap: HostSwap | None = None
 
     @model_validator(mode="after")
     def _lists_every_file(self) -> Self:

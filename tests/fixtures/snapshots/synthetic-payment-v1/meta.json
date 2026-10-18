@@ -26,6 +26,7 @@
   "traces.parquet": "522a5e3714d890db40af5b59349738eb06a099ed055fc9622e65c17503281c12"
  },
  "format_version": "2",
+ "host_swap": null,
  "metric_catalog_sha256": "85142a01616100dbfcea3912c87462c58985a6405cc59ce596214944c1fcf40c",
  "metric_step_s": 15,
  "ok_trace_sample_pct": 10,

@@ -21,6 +21,7 @@ import yaml
 
 from faultline.telemetry.metric_catalog import SPAN_METRICS_FLUSH_INTERVAL, template
 from faultline.telemetry.reference import INCIDENT_ALERTS, METRICS_LEAD, WATCHDOG_ALERTS
+from faultline.telemetry.snapshot.host import COLUMNS
 from tests.unit.conftest import REPO_ROOT
 
 DEMO = REPO_ROOT / "deploy" / "otel-demo"
@@ -563,23 +564,95 @@ def run_bash(script: str) -> subprocess.CompletedProcess[str]:
     )
 
 
-def test_power_states_are_read_as_the_windows_docs_define_them() -> None:
-    """Win32_Battery.BatteryStatus: the run stops on two readings in a row on battery (1, 4, 5)
-    and starts only on mains (2, 3, 6 to 9); 10 and 11 are neither (owner, 2026-10-18)."""
+def test_the_power_source_is_the_ac_line_first_and_the_battery_status_second() -> None:
+    """Windows' AC line status decides (0 offline, 1 online); Win32_Battery.BatteryStatus, which
+    mixes the battery's state with the line's, decides only when the line is unknown (255):
+    1, 4, 5 battery; 2, 3, 6 to 9 mains; 10 and 11 neither (owner, 2026-10-18)."""
     harness = "\n".join(
         [
             script_function("on_battery"),
             script_function("on_mains"),
-            "for s in 1 2 3 4 5 6 7 8 9 10 11; do printf '%s:' $s;"
-            " on_battery $s && printf ' battery'; on_mains $s && printf ' mains'; echo; done",
+            script_function("power_source"),
+            "for ac in 0 1 255; do for s in 1 2 3 4 5 6 7 8 9 10 11; do"
+            ' printf "%s/%s:%s\\n" $ac $s "$(power_source $ac $s)"; done; done',
         ]
     )
     result = run_bash(harness)
     assert result.returncode == 0, result.stderr
-    assert result.stdout.splitlines() == [
-        "1: battery", "2: mains", "3: mains", "4: battery", "5: battery", "6: mains",
-        "7: mains", "8: mains", "9: mains", "10:", "11:",
-    ]  # fmt: skip
+    seen = {}
+    for line in result.stdout.splitlines():
+        key, _, value = line.partition(":")
+        ac, status = key.split("/")
+        seen[int(ac), int(status)] = value
+    second = {1: "battery", 4: "battery", 5: "battery", 10: "unknown", 11: "unknown"}
+    expected = {(0, s): "battery" for s in range(1, 12)}
+    expected |= {(1, s): "mains" for s in range(1, 12)}
+    expected |= {(255, s): second.get(s, "mains") for s in range(1, 12)}
+    assert seen == expected
+
+
+def test_the_power_reader_prints_the_ac_line_status_first() -> None:
+    text = (DEMO / "power_status.ps1").read_text(encoding="utf-8")
+    assert "[int][System.Windows.Forms.SystemInformation]::PowerStatus.PowerLineStatus" in text
+    assert "[int]$battery.EstimatedChargeRemaining, [int]$battery.BatteryStatus" in text
+    assert "Set-StrictMode -Version Latest" in text
+    assert "BatteryLifePercent" not in text.split("Set-StrictMode")[1]  # the locale trap
+    settings = script_settings()
+    assert settings["POWER_SCRIPT"].endswith("power_status.ps1")
+    assert settings["MEMORY_SCRIPT"].endswith("windows_memory.ps1")
+
+
+@pytest.mark.skipif(shutil.which("powershell.exe") is None, reason="needs Windows interop")
+def test_the_power_and_memory_readers_answer_on_this_machine() -> None:
+    harness = "\n".join(
+        [
+            "set -Eeuo pipefail",
+            f"POWER_SCRIPT={DEMO}/power_status.ps1; MEMORY_SCRIPT={DEMO}/windows_memory.ps1",
+            script_function("power_read"),
+            script_function("windows_memory"),
+            "power_read; windows_memory",
+        ]
+    )
+    result = run_bash(harness)
+    assert result.returncode == 0, result.stdout + result.stderr
+    power, memory = result.stdout.splitlines()
+    assert re.fullmatch(r"(0|1|255) \d{1,3} \d{1,2}", power), power
+    assert re.fullmatch(r"\d+ \d+ \d+", memory), memory
+
+
+def test_swap_activity_is_the_intervals_delta_of_the_kernel_counters_in_kib(
+    tmp_path: Path,
+) -> None:
+    """What vmstat shows as si and so, from /proc/vmstat's pswpin and pswpout, as totals over the
+    interval in KiB (pages times the page size): the columns `snapshot record` reads."""
+    (tmp_path / "before").write_text(
+        "nr_free_pages 1\npswpin 1000\npswpout 250\n", encoding="utf-8"
+    )
+    (tmp_path / "after").write_text("pswpin 1003\npswpout 250\nnr_free_pages 2\n", encoding="utf-8")
+    (tmp_path / "meminfo").write_text(
+        "MemTotal: 11196256 kB\nSwapTotal: 6291456 kB\nSwapFree: 6236196 kB\n", encoding="utf-8"
+    )
+    harness = "\n".join(
+        [
+            "set -Eeuo pipefail",
+            f"PAGE_KIB=4; MEMINFO_FILE={tmp_path}/meminfo",
+            script_function("swap_counters"),
+            script_function("swap_delta"),
+            script_function("swap_used_mib"),
+            f"VMSTAT_FILE={tmp_path}/before; before=$(swap_counters)",
+            f"VMSTAT_FILE={tmp_path}/after; after=$(swap_counters)",
+            'echo "$before"; echo "$after"; swap_delta "$before" "$after"; swap_used_mib',
+        ]
+    )
+    result = run_bash(harness)
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.splitlines() == ["1000 250", "1003 250", "12 0", "53"]
+    sampler = script_function("host_sampler")
+    header = re.search(r'^  echo "([a-z_,]+)" >"\$HOST_CSV"$', sampler, flags=re.MULTILINE)
+    assert header is not None
+    assert tuple(header.group(1).split(",")[:4]) == COLUMNS
+    assert "while sleep 60; do" in sampler
+    assert '--host-samples "$HOST_CSV"' in (DEMO / "m1_acceptance.sh").read_text(encoding="utf-8")
 
 
 def test_the_wake_request_asks_for_system_and_display_and_checks_the_state() -> None:

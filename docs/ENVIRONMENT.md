@@ -128,6 +128,26 @@ fires. Three traps found while writing it (2026-10-18):
 A closed lid or the power button still puts the machine to sleep: the request only stops the
 idle timers.
 
+## Power source and memory pressure during a long run
+
+The acceptance run's power guard reads Windows' AC line status first
+(`SystemInformation.PowerStatus.PowerLineStatus`, GetSystemPowerStatus's ACLineStatus: 0 offline,
+1 online, 255 unknown) and `Win32_Battery.BatteryStatus` second (owner, 2026-10-18): the latter
+mixes the battery's state with the line's, and leaves 10 (undefined) and 11 (partially charged)
+unclassed, which some machines report on mains with charging limited. `PowerStatus.BatteryLifePercent`
+is not used: a float printed with the locale's decimal separator ("0,99" on this machine), and an
+unknown level maps to 1.0. Each reading starts a `powershell.exe` from the distro and takes about 1 s
+(`deploy/otel-demo/power_status.ps1`, `windows_memory.ps1`).
+
+Memory pressure: run 1 of the M1 acceptance (2026-10-18) pushed the Windows page file to 27.7 GB and
+the VM's swap to 3.8 GB (owner). At 13:30 UTC that day, 4 h 20 min after boot, the VM's counters stood
+at 18.7 million pages swapped in and 11.2 million out (71 GiB and 43 GiB in 4 KiB pages), with 1.5 GB
+of the 16.4 GB available on the Windows side and 7.7 GB of the page file in use. The acceptance run
+logs the VM's swap activity (`/proc/vmstat` pswpin and pswpout deltas, what vmstat shows as si and so),
+its swap in use, and Windows' available memory and page file once a minute (`host_sampler`), and
+`snapshot record --host-samples` writes whether the host swapped during the case's reference window
+and incident into `meta.json`: an annotation of data quality, never a refusal.
+
 ## Architecture: everything is native arm64
 
 Checked against the registries and package indexes: Docker Engine and Compose, the 25
