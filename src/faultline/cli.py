@@ -7,7 +7,7 @@ import time
 from dataclasses import replace
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Annotated, Any
+from typing import Annotated, Any, Literal
 
 import typer
 from pydantic import ValidationError
@@ -19,6 +19,7 @@ from faultline.config.settings import Settings
 from faultline.domain.errors import ConfigError, FaultlineError, FrozenManifestMismatch
 from faultline.evals.manifest import FROZEN_DIR, verify_frozen
 from faultline.ledger import commands
+from faultline.mcp_servers import telemetry as telemetry_server
 from faultline.observability.logging import configure_logging
 from faultline.telemetry.live import health
 from faultline.telemetry.snapshot import exporter
@@ -43,6 +44,8 @@ backends_app = typer.Typer(help="Check the live telemetry backends.", no_args_is
 app.add_typer(backends_app, name="backends")
 snapshot_app = typer.Typer(help="Record and verify incident snapshots.", no_args_is_help=True)
 app.add_typer(snapshot_app, name="snapshot")
+mcp_app = typer.Typer(help="Serve Faultline's tools to MCP clients.", no_args_is_help=True)
+app.add_typer(mcp_app, name="mcp")
 
 
 @app.callback()
@@ -425,3 +428,62 @@ def db_upgrade() -> None:
     except _CALL_ERRORS as error:
         raise _fail("db upgrade", error) from error
     typer.echo("db upgrade: OK")
+
+
+@mcp_app.command("telemetry")
+def mcp_telemetry(
+    mode: Annotated[str, typer.Option(help="replay (a snapshot) or live (the demo).")] = "replay",
+    snapshot: Annotated[
+        str | None, typer.Option(help="Snapshot id under FAULTLINE_CASES_DIR, in replay mode.")
+    ] = None,
+    alert: Annotated[
+        str | None,
+        typer.Option(
+            help="Fingerprint of the alert investigated; its start sets the windows (ADR 0010)."
+            " Replay: the alert the snapshot's data follows (the default). Live default: none,"
+            " the windows anchor at the time the server starts."
+        ),
+    ] = None,
+    ledger: Annotated[
+        str, typer.Option(help="Where evidence goes: postgres (needs `make up`) or memory.")
+    ] = "postgres",
+    port: Annotated[
+        int | None,
+        typer.Option(min=1024, max=65535, help="Port on 127.0.0.1. Default: FAULTLINE_MCP_PORT."),
+    ] = None,
+) -> None:
+    """Serve the telemetry tools over MCP: streamable HTTP on 127.0.0.1, every request with the
+    bearer token FAULTLINE_MCP_TOKEN. Runs until interrupted (Ctrl-C)."""
+    try:
+        settings = Settings()
+        asyncio.run(
+            telemetry_server.serve(
+                settings,
+                mode=_mode(mode),
+                snapshot=snapshot,
+                alert=alert,
+                ledger=_ledger(ledger),
+                port=port if port is not None else settings.mcp_port,
+                announce=lambda text: typer.echo(text, err=True),
+            )
+        )
+    except KeyboardInterrupt:
+        typer.echo("faultline-telemetry: stopped", err=True)
+    except _CALL_ERRORS as error:
+        raise _fail("mcp telemetry", error) from error
+
+
+def _mode(value: str) -> Literal["live", "replay"]:
+    if value == "live":
+        return "live"
+    if value == "replay":
+        return "replay"
+    raise ConfigError("--mode is live or replay")
+
+
+def _ledger(value: str) -> Literal["postgres", "memory"]:
+    if value == "postgres":
+        return "postgres"
+    if value == "memory":
+        return "memory"
+    raise ConfigError("--ledger is postgres or memory")

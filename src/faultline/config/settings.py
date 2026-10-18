@@ -88,6 +88,10 @@ class Settings(BaseSettings):
     # Security. Required by the approval and webhook paths only.
     approval_hmac_secret: SecretStr | None = None
     webhook_secret: SecretStr | None = None
+    # The `faultline-telemetry` MCP server (M1 slice 8): it refuses to start without a token of at
+    # least 32 characters, and answers 401 to a request that does not carry it.
+    mcp_token: SecretStr | None = None
+    mcp_port: int = Field(default=8765, ge=1024, le=65535)
 
     hf_token: SecretStr | None = Field(default=None, validation_alias="HF_TOKEN")
 

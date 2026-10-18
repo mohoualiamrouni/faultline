@@ -213,6 +213,13 @@ Acceptance criteria
 - Alert-storm suite: at least 95% of storms produce exactly one investigation.
 - Load test report and dashboards committed.
 
+Carried over from M1 (security review of slice 8, 2026-10-18): the `faultline-telemetry` MCP server
+takes one investigation per process, and a call may name another investigation id of the same form
+(`mcp_<ulid>`). Before several clients share a server, bind that id to the client that uses it:
+otherwise a client can write evidence rows into another client's investigation, and an identical
+later call there gets a pointer to evidence its agent never saw (repeated-call deduplication).
+Reading the other way leaks an evidence id and its outcome.
+
 Owner tasks: record the demo video; review the threat model.
 
 ---

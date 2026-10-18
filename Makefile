@@ -174,6 +174,10 @@ faultline-image: ## Build Faultline's runtime image (faultline:dev), used by the
 demo-down: ## Stop the OpenTelemetry Demo (volumes are kept)
 	$(DEMO_COMPOSE) down
 
+.PHONY: mcp-telemetry
+mcp-telemetry: ## Serve the telemetry tools over MCP on 127.0.0.1 (MCP_ARGS="--snapshot <id>" or "--mode live")
+	$(RUN) faultline mcp telemetry $(MCP_ARGS)
+
 .PHONY: demo-alert-test
 demo-alert-test: ## Send a test alert to Alertmanager and read it back with the watchdog
 	$(RUN) python deploy/otel-demo/alert_test.py

@@ -155,7 +155,7 @@ def test_the_scan_covers_the_agent_side() -> None:
     names = {path.relative_to(SRC).as_posix() for path in scanned_modules()}
     assert {"tools/registry.py", "tools/investigation.py", "tools/parity.py",
             "telemetry/replay/backend.py", "telemetry/reference.py", "telemetry/live/backend.py",
-            "llm/gateway.py"} <= names  # fmt: skip
+            "mcp_servers/telemetry.py", "llm/gateway.py"} <= names  # fmt: skip
 
 
 @pytest.mark.parametrize(

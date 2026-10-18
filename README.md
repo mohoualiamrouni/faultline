@@ -103,13 +103,61 @@ make up && make db-roles && make db-upgrade   # db-roles only for a volume creat
 export FAULTLINE_CASES_DIR=tests/fixtures/snapshots   # the synthetic snapshot
 uv run faultline tools list
 uv run faultline tools call metrics.service_kpis --snapshot synthetic-payment-v1 \
-  --params '{"service": "checkout", "window": {"start": "2026-09-27T11:58:00Z", "end": "2026-09-27T12:10:00Z"}}'
+  --params '{"service": "checkout", "window": {"start": "2026-09-27T11:58:00Z", "end": "2026-09-27T12:07:00Z"}}'
 uv run faultline evidence replay <ev_id printed above>   # recomputes the full result, compares hashes
 ```
 
 `--ledger memory` skips Postgres. The application connects as `faultline_app`, which can only read
 and append evidence; migrations connect as the owner. Full results go to `FAULTLINE_EVIDENCE_DIR`
 (default `data/evidence`).
+
+Windows come from the alert the snapshot's data follows, never from the case (ADR 0010): on the
+synthetic snapshot the alert started at 12:02, so "now" is 12:07, the end of the recorded data,
+and a window that ends later is refused.
+
+### Telemetry tools over MCP (M1)
+
+`faultline-telemetry` serves the same 14 tools to an MCP client such as Claude Code: streamable
+HTTP on 127.0.0.1 only, every request with the bearer token `FAULTLINE_MCP_TOKEN` (at least 32
+characters; `.env.example` shows how to make one). Set it in `.env` for the server, and export the
+same value in the shell where Claude Code runs.
+
+```bash
+# replay: a snapshot, from the alert its data follows
+FAULTLINE_CASES_DIR=tests/fixtures/snapshots \
+  make mcp-telemetry MCP_ARGS="--snapshot synthetic-payment-v1 --ledger memory"
+# live: the running demo (`make demo-up`), from an alert Alertmanager holds (--alert) or from now
+make mcp-telemetry MCP_ARGS="--mode live"
+```
+
+Then, in another terminal:
+
+```bash
+claude mcp add --transport http faultline-telemetry http://127.0.0.1:8765/mcp \
+  --header "Authorization: Bearer $FAULTLINE_MCP_TOKEN"
+```
+
+That stores the token in `~/.claude.json`. To keep it out of every file, put a `.mcp.json` in the
+directory where Claude Code starts; Claude Code expands the variable from its environment, and
+asks before it uses a server from a project's `.mcp.json`:
+
+```json
+{
+  "mcpServers": {
+    "faultline-telemetry": {
+      "type": "http",
+      "url": "http://127.0.0.1:8765/mcp",
+      "headers": { "Authorization": "Bearer ${FAULTLINE_MCP_TOKEN}" }
+    }
+  }
+}
+```
+
+One server process is one investigation (`mcp_<ulid>`, printed when it starts), with the tool
+call budget of `config/budgets.yaml`; a call can name another id of the same form with
+`investigation_id`. Every call writes one evidence row, as `faultline tools call` does, and
+`faultline evidence replay` recomputes it. On WSL 2, Windows programs (browsers included) reach
+127.0.0.1 ports of the Linux side through localhost forwarding: the token is the boundary.
 
 ### Later milestones
 
