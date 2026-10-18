@@ -19,9 +19,14 @@
 # demo's Prometheus must hold the incident rule, and no incident alert may be pending or firing
 # just before T0: the case's alert must be the fault's (ADR 0010).
 # Guards, each a clean stop with its reason in the log:
-# - battery: reads Win32_Battery every minute and stops the run below 20%, whatever the charging
-#   state says (a slow charger shows "plugged in" while the level falls). Five failed battery
-#   reads in a row also stop it.
+# - power (run 1 of 2026-10-18 was lost to an unplugged charger): the preflight requires mains
+#   power, and two Win32_Battery readings in a row on battery stop the run, as does a level
+#   under 20% whatever the status says (a slow charger shows "plugged in" while the level
+#   falls). One reading a minute; five failed reads in a row also stop it.
+# - sleep: a Windows execution-state request (system and display required, wake_request.ps1)
+#   is held for the whole run and released at the end, since this machine enters modern standby
+#   when its screen turns off (docs/ENVIRONMENT.md); the preflight checks it is held and logs
+#   the call's return values.
 # - containers: after make demo-up no demo container restarts by itself (docs/ENVIRONMENT.md,
 #   "Docker under WSL"), so one that dies stays dead and the run stops at once.
 # - sleep: a wait that overruns by more than CLOCK_SLACK stops the run, and so does a hole of more
@@ -62,6 +67,9 @@ LOG=$RUN_DIR/m1-$STAMP.log
 MEMORY_CSV=$RUN_DIR/m1-$STAMP-memory.csv
 BATTERY_CSV=$RUN_DIR/m1-$STAMP-battery.csv
 STOP_REASON=$RUN_DIR/m1-$STAMP-stop-reason
+WAKE_LOG=$RUN_DIR/m1-$STAMP-wake.log
+WAKE_PIPE=$RUN_DIR/m1-$STAMP-wake.pipe
+WAKE_SCRIPT=$REPO/deploy/otel-demo/wake_request.ps1
 export PYTHONPYCACHEPREFIX=$RUN_DIR/m1-$STAMP-pycache  # (security review, 2026-10-17)
 exec >>"$LOG" 2>&1
 
@@ -193,9 +201,44 @@ battery_read() {  # prints "<percent> <BatteryStatus>"
     | tr -d '\r' | head -1
 }
 
-battery_guard() {  # background: one reading a minute; below BATTERY_MIN, stop the whole run
+# Win32_Battery.BatteryStatus (Windows docs, read 2026-10-18): 1 discharging, 2 on AC power
+# (not necessarily charging), 3 fully charged, 4 low, 5 critical, 6 to 9 charging, 10 undefined,
+# 11 partially charged. Pure.
+on_battery() { [[ $1 == 1 || $1 == 4 || $1 == 5 ]]; }  # $1: status; discharging, low, critical
+on_mains() { [[ $1 == [236789] ]]; }  # $1: status; on AC, fully charged or charging
+
+wake_request() {  # hold a Windows execution-state request until the run ends (owner, 2026-10-18)
+  local line
+  rm -f "$WAKE_PIPE"
+  mkfifo "$WAKE_PIPE"
+  powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass \
+    -File "$(wslpath -w "$WAKE_SCRIPT")" <"$WAKE_PIPE" >"$WAKE_LOG" 2>&1 &
+  CHILDREN+=($!)
+  exec {WAKE_FD}>"$WAKE_PIPE"  # the request ends when this descriptor closes, at exit at the latest
+  for _ in $(seq 1 30); do
+    line=$(tr -d '\r' <"$WAKE_LOG" | head -1)
+    [[ -n $line ]] && break
+    sleep 1
+  done
+  log "wake request: ${line:-no answer from wake_request.ps1 within 30 s}"
+  [[ $line == HELD:* ]]
+}
+
+release_wake_request() {
+  [[ -n ${WAKE_FD:-} ]] || return 0
+  exec {WAKE_FD}>&-
+  for _ in 1 2 3 4 5; do
+    grep -q RELEASED "$WAKE_LOG" 2>/dev/null && break
+    sleep 1
+  done
+  log "wake request: $(tr -d '\r' <"$WAKE_LOG" | tail -1)"
+  rm -f "$WAKE_PIPE"
+}
+
+battery_guard() {  # background: one reading a minute; on battery twice in a row, or below
+  # BATTERY_MIN whatever the status says, stop the whole run
   trap - ERR TERM INT; set +e
-  local STEP=battery failures=0 reading percent status
+  local STEP=battery failures=0 discharging=0 reading percent status
   echo "utc,percent,battery_status" >"$BATTERY_CSV"
   while true; do
     if reading=$(battery_read) && [[ $reading =~ ^([0-9]+)\ ([0-9]+)$ ]]; then
@@ -203,6 +246,12 @@ battery_guard() {  # background: one reading a minute; below BATTERY_MIN, stop t
       percent=${BASH_REMATCH[1]} status=${BASH_REMATCH[2]}
       echo "$(now),$percent,$status" >>"$BATTERY_CSV"
       log "battery ${percent}% (Win32_Battery.BatteryStatus ${status})"
+      if on_battery "$status"; then discharging=$(( discharging + 1 )); else discharging=0; fi
+      if (( discharging >= 2 )); then
+        echo "on battery power (status ${status}) for 2 readings in a row at $(now), ${percent}%" >"$STOP_REASON"
+        kill -TERM "$MAIN_PID"
+        return
+      fi
       if (( percent < BATTERY_MIN )); then
         echo "battery at ${percent}% at $(now), under ${BATTERY_MIN}%" >"$STOP_REASON"
         kill -TERM "$MAIN_PID"
@@ -296,6 +345,7 @@ finish() {  # $1: exit code
   trap 'log "a TERM or INT during cleanup is ignored"' TERM INT
   set +e
   STEP=cleanup
+  release_wake_request
   for pid in "${CHILDREN[@]}"; do kill "$pid" 2>/dev/null; done
   if (( FLAG_SET )); then
     log "setting $FLAG back to off"
@@ -342,7 +392,10 @@ main() {
   STEP=preflight
   first=$(battery_read)
   log "battery at start: $first (percent, Win32_Battery.BatteryStatus)"
+  [[ $first =~ ^([0-9]+)\ ([0-9]+)$ ]] || { echo "battery unreadable at start" >"$STOP_REASON"; false; }
   (( ${first%% *} >= BATTERY_MIN )) || { echo "battery at ${first%% *}% at start" >"$STOP_REASON"; false; }
+  on_mains "${first##* }" || { echo "not on mains power at start (status ${first##* })" >"$STOP_REASON"; false; }
+  wake_request || { echo "the wake request is not held (see $WAKE_LOG)" >"$STOP_REASON"; false; }
   run python3 -I deploy/otel-demo/check_flags.py "$FLAG_FILE"
   cases_dir=$(uv run python -c 'from faultline.config.settings import Settings; print(Settings().cases_dir)')
   log "cases dir $cases_dir"

@@ -6,6 +6,7 @@ import io
 import json
 import os
 import re
+import shutil
 import stat
 import subprocess
 import sys
@@ -540,6 +541,87 @@ def test_the_incident_rule_check_prints_an_alert_on_one_line(tmp_path: Path) -> 
         'FaultlineErrorRatioHigh before T0: health "ok", 1 active:'
         ' ["firing", "x\\nRESULT: PASS", "2026-10-20T10:00:00Z"]'
     ]
+
+
+def script_function(name: str) -> str:
+    """The source of one function of the acceptance script."""
+    text = (DEMO / "m1_acceptance.sh").read_text(encoding="utf-8")
+    found = re.search(
+        rf"^{name}\(\) \{{.*?^\}}$|^{name}\(\) \{{[^\n]*\}}$", text, flags=re.MULTILINE | re.DOTALL
+    )
+    assert found is not None, name
+    return found.group(0)
+
+
+def run_bash(script: str) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(  # noqa: S603
+        ["bash", "-c", script],  # noqa: S607
+        capture_output=True,
+        text=True,
+        timeout=120,
+        check=False,
+    )
+
+
+def test_power_states_are_read_as_the_windows_docs_define_them() -> None:
+    """Win32_Battery.BatteryStatus: the run stops on two readings in a row on battery (1, 4, 5)
+    and starts only on mains (2, 3, 6 to 9); 10 and 11 are neither (owner, 2026-10-18)."""
+    harness = "\n".join(
+        [
+            script_function("on_battery"),
+            script_function("on_mains"),
+            "for s in 1 2 3 4 5 6 7 8 9 10 11; do printf '%s:' $s;"
+            " on_battery $s && printf ' battery'; on_mains $s && printf ' mains'; echo; done",
+        ]
+    )
+    result = run_bash(harness)
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.splitlines() == [
+        "1: battery", "2: mains", "3: mains", "4: battery", "5: battery", "6: mains",
+        "7: mains", "8: mains", "9: mains", "10:", "11:",
+    ]  # fmt: skip
+
+
+def test_the_wake_request_asks_for_system_and_display_and_checks_the_state() -> None:
+    """The script holds ES_CONTINUOUS | ES_SYSTEM_REQUIRED | ES_DISPLAY_REQUIRED and proves it
+    with a second call, whose return must be that state (owner, 2026-10-18)."""
+    text = (DEMO / "wake_request.ps1").read_text(encoding="utf-8")
+    assert "[uint32]$ES_CONTINUOUS = 2147483648" in text
+    assert "[uint32]$ES_SYSTEM_REQUIRED = 1" in text
+    assert "[uint32]$ES_DISPLAY_REQUIRED = 2" in text
+    assert "$now = [Wake]::SetThreadExecutionState($flags)" in text
+    assert "$now -ne $flags" in text
+    assert "Set-StrictMode -Version Latest" in text
+    assert "[Console]::In.ReadLine()" in text  # released when the run's pipe closes
+    settings = script_settings()
+    assert settings["WAKE_SCRIPT"].endswith("wake_request.ps1")
+    assert int(settings["BATTERY_MIN"]) == 20  # kept next to the power-source guard
+
+
+@pytest.mark.skipif(shutil.which("powershell.exe") is None, reason="needs Windows interop")
+def test_the_wake_request_is_held_and_released_on_this_machine(tmp_path: Path) -> None:
+    harness = "\n".join(
+        [
+            "set -Eeuo pipefail",
+            f"REPO={REPO_ROOT}",
+            f"WAKE_LOG={tmp_path}/wake.log; WAKE_PIPE={tmp_path}/wake.pipe;"
+            " WAKE_SCRIPT=$REPO/deploy/otel-demo/wake_request.ps1",
+            "CHILDREN=()",
+            "log() { printf '%s\\n' \"$*\"; }",
+            script_function("wake_request"),
+            script_function("release_wake_request"),
+            "wake_request",
+            "release_wake_request",
+        ]
+    )
+    result = run_bash(harness)
+    assert result.returncode == 0, result.stdout + result.stderr
+    lines = result.stdout.splitlines()
+    assert lines[0].startswith(
+        "wake request: HELD: SetThreadExecutionState(0x80000003) returned 0x"
+    )
+    assert lines[0].endswith("; the state is now 0x80000003")
+    assert lines[1] == "wake request: RELEASED: stdin closed"
 
 
 # Flags at their release default (owner, 2026-10-17: a case changes one variable)

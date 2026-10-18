@@ -102,6 +102,32 @@ demo container, the flag watcher included, to `no` once `make demo-check` passes
 during a session stays dead, and the M1 acceptance run stops at once. Faultline's core services
 keep `unless-stopped` and come back with dockerd.
 
+## Modern standby: the screen off puts the machine to sleep
+
+This machine enters modern standby when its screen turns off, with sleep set to Never. The
+Windows system journal (Kernel-Power 506, "Idle Timeout") shows it on 2026-10-18 at 11:48 and
+12:24 local time on mains, and at 13:56 on battery. What it does to the WSL VM depends on the
+power source, measured during run 1 of the M1 acceptance (memory sampled every 15 s, 505 samples):
+- on mains, the VM kept running through both sleeps: no gap in the samples;
+- on battery, the 13:56 sleep froze the VM for 7 min 42 s (the single gap, 11:56:18 to 12:04:00
+  UTC), the run's 30 s wait took 471 s, and the clock guard stopped the run before T0.
+
+The acceptance run holds a Windows execution-state request for its whole duration
+(`deploy/otel-demo/wake_request.ps1`: `SetThreadExecutionState` with `ES_CONTINUOUS`,
+`ES_SYSTEM_REQUIRED` and `ES_DISPLAY_REQUIRED`), so the screen stays on and the idle timer never
+fires. Three traps found while writing it (2026-10-18):
+- PowerShell 5.1 reads the literal `0x80000003` as a negative Int32, and a null flags value made
+  the call return a non-zero previous state while setting nothing: the return value alone proves
+  nothing. The script calls twice and requires the second return, the state after the first call,
+  to equal the flags; the run logs both values.
+- Killing the WSL side of an interop process (`powershell.exe` started from the distro) leaves
+  the Windows process alive. The request is released when the process's stdin closes: the run
+  holds the write end of a pipe, so the release follows a clean end, a kill, or the VM going away.
+- `powercfg /requests`, which would list the request, needs an elevated prompt; it is not used.
+
+A closed lid or the power button still puts the machine to sleep: the request only stops the
+idle timers.
+
 ## Architecture: everything is native arm64
 
 Checked against the registries and package indexes: Docker Engine and Compose, the 25
