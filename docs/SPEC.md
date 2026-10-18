@@ -265,8 +265,10 @@ Campaigns run unattended and resume after interruption. Expect several hours per
 Every extent comes from the case's alert, never from T0 (ADR 0010): the data ends 5 minutes after
 the alert, while the fault is still on, and on replay now is that end. The recorder refuses a case
 whose alert started before T0, more than 12 minutes after it (its reference window would reach
-the injection), or not more than 5 minutes before the end of the incident. The agent side reads
-only the data part of `meta.json`: not the recording time, nor the hash of `case.yaml`.
+the injection), or not more than 5 minutes before the end of the incident, and journals every
+case it refuses (`refused.jsonl` in the cases directory: reason code, alert delay), so refusals
+are counted per reason and family, never dropped in silence. The agent side reads only the data
+part of `meta.json`: not the recording time, nor the hash of `case.yaml`.
 
 Text (bodies, operations, attribute keys and values, change descriptions) is stored sanitized and
 redacted with the recorded redaction version, never cut. `faultline snapshot record` writes a

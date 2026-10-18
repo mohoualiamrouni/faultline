@@ -38,7 +38,7 @@ from pydantic import TypeAdapter, ValidationError
 from faultline import __version__
 from faultline.domain.base import TimeWindow
 from faultline.domain.contracts import Alert, SafeId
-from faultline.domain.errors import SnapshotError
+from faultline.domain.errors import CaseRefused, SnapshotError
 from faultline.observability.logging import get_logger
 from faultline.security.redaction import redactor
 from faultline.telemetry.metric_catalog import SPAN_METRICS_FLUSH_INTERVAL, STEP, catalog_sha256
@@ -151,7 +151,9 @@ def case_extents(case: SnapshotCase, alerts: Sequence[Alert]) -> SnapshotExtents
     15 minutes of margin are never short."""
     named = case.trigger_alert
     if named is None:
-        raise SnapshotError(f"snapshot {case.case_id}: the case names no alert to investigate")
+        raise CaseRefused(
+            "no_alert_named", f"snapshot {case.case_id}: the case names no alert to investigate"
+        )
     found = [
         alert
         for alert in alerts
@@ -159,31 +161,47 @@ def case_extents(case: SnapshotCase, alerts: Sequence[Alert]) -> SnapshotExtents
         and alert.name in INCIDENT_ALERTS
     ]
     if not found:
-        raise SnapshotError(
-            f"snapshot {case.case_id}: the case's alert is not one of its incident alerts"
+        raise CaseRefused(
+            "alert_not_incident",
+            f"snapshot {case.case_id}: the case's alert is not one of its incident alerts",
+            named.starts_at,
         )
     start = found[0].starts_at
     extents = alert_extents(start)
     windows = case.windows
-    problems = [
-        (start < case.t0, "the case's alert started before T0"),
+    problems = [  # (refused, reason code, message), in the order they are checked
+        (start < case.t0, "alert_before_t0", "the case's alert started before T0"),
         (
             extents.events.end >= windows.incident.end,
+            "fault_off_within_5_min",
             "the case's alert did not start more than 5 minutes before the incident's end, so the"
             " data would show the recovery",
         ),
-        (extents.topology.end > case.t0, "the alert's reference window reaches the injection"),
         (
-            windows.control.start < extents.events.start,
-            "the control window starts before the alert's events (the alert came more than 15"
+            extents.topology.end > case.t0,
+            "alert_after_12_min",
+            "the alert's reference window reaches the injection (the alert started more than 12"
             " minutes after T0)",
         ),
-        (windows.history != extents.metrics, "the case's history is not the alert's series"),
-        (extents.metrics.start > case.t0 - MIN_HISTORY, "less than 2 h of history before T0"),
+        (
+            windows.control.start < extents.events.start,
+            "control_before_events",
+            "the control window starts before the alert's events",
+        ),
+        (
+            windows.history != extents.metrics,
+            "history_not_alert_series",
+            "the case's history is not the alert's series",
+        ),
+        (
+            extents.metrics.start > case.t0 - MIN_HISTORY,
+            "history_under_2_h",
+            "less than 2 h of history before T0",
+        ),
     ]
-    for failed, reason in problems:
+    for failed, reason, message in problems:
         if failed:
-            raise SnapshotError(f"snapshot {case.case_id}: {reason}")
+            raise CaseRefused(reason, f"snapshot {case.case_id}: {message}", start)
     return extents
 
 

@@ -3,6 +3,7 @@
 import asyncio
 import hashlib
 import itertools
+import json
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
@@ -12,12 +13,13 @@ from hypothesis import strategies as st
 
 from faultline.domain.base import TimeWindow
 from faultline.domain.contracts import Alert, Severity
-from faultline.domain.errors import SnapshotError
+from faultline.domain.errors import CaseRefused, SnapshotError
 from faultline.security.redaction import REDACTION_VERSION
 from faultline.telemetry.metric_catalog import STEP, align
 from faultline.telemetry.reference import data_windows, reference_window
 from faultline.telemetry.replay.backend import ReplayBackend
 from faultline.telemetry.snapshot.exporter import (
+    REFUSALS_FILE,
     ExportOptions,
     check_trace_coverage,
     chunks,
@@ -130,6 +132,46 @@ async def test_data_that_has_not_settled_is_refused(tmp_path: Path) -> None:
     _, events = data_windows(ALERT.starts_at)
     with pytest.raises(SnapshotError, match="record at least 30 s after that"):
         await _record(FakeDemo(), tmp_path, now=events.end + timedelta(seconds=10))
+    assert not (tmp_path / "c1").exists()
+
+
+def _journal(cases_dir: Path) -> list[dict[str, object]]:
+    lines = (cases_dir / REFUSALS_FILE).read_text(encoding="utf-8").splitlines()
+    return [json.loads(line) for line in lines]
+
+
+@pytest.mark.parametrize(
+    ("after_t0", "incident_end", "reason"),
+    [
+        (timedelta(minutes=13), T0 + timedelta(minutes=30), "alert_after_12_min"),
+        (timedelta(minutes=6), END, "fault_off_within_5_min"),
+        (None, END, "no_incident_alert"),
+    ],
+)
+async def test_every_refused_case_is_journaled_with_its_reason(
+    tmp_path: Path, after_t0: timedelta | None, incident_end: datetime, reason: str
+) -> None:
+    """A refusal decides which faults reach the dataset: it is logged and appended to the
+    journal, never dropped in silence (owner, 2026-10-18)."""
+    demo = FakeDemo()
+    if after_t0 is not None:
+        demo.add_alert(_alert("FaultlineErrorRatioHigh", T0 + after_t0, "0123456789abcdef"))
+    live = demo.live_backend()
+    case = default_case("c1", T0, incident_end, "3.1.0").model_copy(
+        update={"scenario": {"flag": "paymentFailure"}}
+    )
+    try:
+        with pytest.raises(CaseRefused):
+            await record_snapshot(
+                live, demo.alertmanager(), case, tmp_path, now=T0 + timedelta(minutes=40)
+            )
+    finally:
+        await live.aclose()
+    [entry] = _journal(tmp_path)
+    delay = None if after_t0 is None else after_t0.total_seconds()
+    assert (entry["case_id"], entry["reason"], entry["alert_delay_s"]) == ("c1", reason, delay)
+    assert entry["t0"] == T0.isoformat()
+    assert entry["scenario"] == {"flag": "paymentFailure"}
     assert not (tmp_path / "c1").exists()
 
 

@@ -1,5 +1,7 @@
 """Typed exceptions. Every module raises one of these, never a bare Exception."""
 
+from datetime import datetime
+
 
 class FaultlineError(Exception):
     """Base class for every error Faultline raises on purpose."""
@@ -74,6 +76,19 @@ class ToolPermissionDenied(FaultlineError):
 
 class SnapshotError(FaultlineError):
     """A recorded snapshot is missing, malformed, or does not match its manifest."""
+
+
+class CaseRefused(SnapshotError):
+    """The recorder refuses a case under the rules of ADR 0010, so it is not recorded.
+
+    `reason` is a fixed code for the refusal journal; `alert_start` is the start of the case's
+    alert when one was chosen, so the journal can state how late it came.
+    """
+
+    def __init__(self, reason: str, message: str, alert_start: datetime | None = None) -> None:
+        super().__init__(message)
+        self.reason = reason
+        self.alert_start = alert_start
 
 
 class SnapshotCatalogMismatch(SnapshotError):

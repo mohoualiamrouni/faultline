@@ -40,9 +40,12 @@ Guards, each a refusal with a reason rather than a silent gap:
   the cap `load_snapshot` applies;
 - reading stops after `deadline` (30 minutes), `MAX_LOG_SEARCHES` log reads or `MAX_ROWS` rows;
 - a service, change target or graph name that redaction would change is not stored (`check_names`).
+A case refused by the rules of ADR 0010 is logged and appended to `REFUSALS_FILE`, with its reason
+and how late its alert came (`journal_refusal`).
 """
 
 import asyncio
+import json
 import math
 import statistics
 from collections.abc import Awaitable, Callable, Mapping, Sequence
@@ -53,7 +56,7 @@ from typing import Final
 
 from faultline.domain.base import TimeWindow
 from faultline.domain.contracts import Alert
-from faultline.domain.errors import BackendUnavailable, SnapshotError
+from faultline.domain.errors import BackendUnavailable, CaseRefused, SnapshotError
 from faultline.observability.logging import get_logger
 from faultline.security.redaction import REDACTION_VERSION, Redactor, redactor
 from faultline.security.sanitize import sanitize
@@ -82,6 +85,7 @@ from faultline.telemetry.types import (
 log = get_logger(__name__)
 
 LOG_CHUNK_LIMIT: Final = 10_000  # records per log read; a chunk that reaches it is split
+REFUSALS_FILE: Final = "refused.jsonl"  # in the cases directory: one line per refused case
 MAX_LOG_SEARCHES: Final = 5_000  # log reads per snapshot, splits included
 MAX_ROWS: Final = 2_000_000  # spans or log records per snapshot, the load side's row cap
 MIN_LOG_CHUNK: Final = timedelta(milliseconds=1)
@@ -294,11 +298,45 @@ def trigger_alert(alerts: Sequence[Alert], case: SnapshotCase) -> Alert:
         if alert.name in INCIDENT_ALERTS and case.t0 <= alert.starts_at <= case.windows.incident.end
     ]
     if not started:
-        raise SnapshotError(
+        raise CaseRefused(
+            "no_incident_alert",
             "no alert started from T0 to the end of the incident window: nothing starts an"
-            " investigation"
+            " investigation",
         )
     return started[0]
+
+
+def journal_refusal(
+    cases_dir: Path, case: SnapshotCase, refused: CaseRefused, now: datetime
+) -> None:
+    """Log a refused case and append it to `REFUSALS_FILE` in the cases directory, with its
+    reason code and how late its alert came: a refusal decides which faults reach the dataset,
+    so it is counted, never dropped in silence (owner, 2026-10-18)."""
+    start = refused.alert_start
+    delay = None if start is None else (start - case.t0).total_seconds()
+    log.warning(
+        "snapshot.record.refused", case_id=case.case_id, reason=refused.reason, alert_delay_s=delay
+    )
+    entry = {
+        "at": now.isoformat(),
+        "case_id": case.case_id,
+        "reason": refused.reason,
+        "message": str(refused),
+        "t0": case.t0.isoformat(),
+        "incident_end": case.windows.incident.end.isoformat(),
+        "alert_start": None if start is None else start.isoformat(),
+        "alert_delay_s": delay,
+        "scenario": case.scenario,
+    }
+    try:
+        cases_dir.mkdir(parents=True, exist_ok=True)
+        with (cases_dir / REFUSALS_FILE).open("a", encoding="utf-8") as journal:
+            journal.write(json.dumps(entry, sort_keys=True) + "\n")
+    except OSError as error:
+        log.error(
+            "snapshot.record.refusal_not_journaled", case_id=case.case_id,
+            error=type(error).__name__,
+        )  # fmt: skip
 
 
 async def _read(
@@ -395,6 +433,9 @@ async def record_snapshot(
         raise SnapshotError(
             f"reading the windows took more than {options.deadline.total_seconds():g} s"
         ) from error
+    except CaseRefused as refused:
+        journal_refusal(cases_dir, case, refused, now)
+        raise
     series, spans, logs, changes, topology, alerts, case = read
     log.info("snapshot.record.read", case_id=case.case_id, series=len(series), spans=len(spans),
              logs=len(logs), changes=len(changes), edges=len(topology),

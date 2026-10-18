@@ -13,7 +13,7 @@ from pydantic import ValidationError
 
 from faultline.domain.base import TimeWindow
 from faultline.domain.contracts import Alert, Severity
-from faultline.domain.errors import SnapshotError
+from faultline.domain.errors import CaseRefused, SnapshotError
 from faultline.telemetry.reference import data_windows
 from faultline.telemetry.snapshot.format import SnapshotCase, SnapshotWindows, TriggerAlert
 from faultline.telemetry.snapshot.store import alert_extents, case_extents
@@ -72,6 +72,24 @@ def test_a_kept_case_gets_its_alert_extents() -> None:
 )
 def test_the_limits_of_the_rule(after_t0: timedelta, incident_minutes: int, is_kept: bool) -> None:
     assert kept(T0 + after_t0, T0 + incident_minutes * MIN) is is_kept
+
+
+@pytest.mark.parametrize(
+    ("after_t0", "incident_minutes", "reason"),
+    [
+        (-STEP, 10, "alert_before_t0"),
+        (5 * MIN, 10, "fault_off_within_5_min"),
+        (12 * MIN + STEP, 30, "alert_after_12_min"),
+    ],
+)
+def test_each_refusal_names_its_reason_and_the_alert_start(
+    after_t0: timedelta, incident_minutes: int, reason: str
+) -> None:
+    """The refusal journal counts refusals by these codes (owner, 2026-10-18)."""
+    start = T0 + after_t0
+    with pytest.raises(CaseRefused) as refused:
+        case_extents(case_for(start, T0 + incident_minutes * MIN), [alert(start)])
+    assert (refused.value.reason, refused.value.alert_start) == (reason, start)
 
 
 def test_the_named_alert_must_be_an_incident_alert_the_snapshot_holds() -> None:
