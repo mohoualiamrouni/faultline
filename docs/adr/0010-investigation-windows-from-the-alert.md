@@ -1,8 +1,8 @@
 # 0010. An investigation's windows come from its alert, never from the case
 
 - Date: 2026-10-17
-- Status: Proposed (the rule is the owner's decision of 2026-10-17; the offsets and the alert rule
-  are this ADR's proposal)
+- Status: Accepted (2026-10-18, owner: the rule of 2026-10-17 with these offsets, and the known
+  limit below)
 
 ## Context
 Everything an agent sees during an evaluation must also exist in production (owner, 2026-10-17).
@@ -81,10 +81,18 @@ extents.
   developed after that, and evaluation code must cut the case's incident window at the data's
   end. Each snapshot holds 15 more minutes of series than the agent can reach, the margin that
   lets the case's windows fit.
+- Known limit, accepted with the ADR (owner, 2026-10-18): the 12-minute limit excludes faults
+  that start slowly, such as a memory leak whose alert fires 30 minutes after T0. In M2 that
+  would be a hidden selection filter, and it would make the benchmark easier. The recorder
+  therefore journals every case it refuses (`refused.jsonl` in the cases directory, with the
+  reason and the alert's delay), never in silence, and M2 acts before it collects: either windows
+  per fault family (the reference window's offsets set from the family's measured alert delays),
+  or a reference window the agent chooses among the series it has (any stretch of the 2 hours
+  before the alert), the two measured against each other on the dev split.
 - Bad: one alert rule pulled forward from M2, its threshold set from one fault-free hour.
 - Open for slice 8: live use without an alert (an ad hoc question) needs an anchor too.
 
 ## Revisit if
-- M2 campaigns refuse more than 10 % of cases for a late or missing alert.
+- M2 campaigns refuse more than 10 % of a family's cases for a late or missing alert.
 - M3 starts investigations from alert groups: the anchor becomes the group's first alert, and a
   snapshot may need the graph of each alert's reference window.
