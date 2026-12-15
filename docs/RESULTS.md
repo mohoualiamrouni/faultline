@@ -64,6 +64,45 @@ category's k templates, with the per-case rate given as a description only (owne
 4. Candidates from the trade-offs stated before the version 3 measurement. Random tokens with no
    context leak. Identifiers right after a secret word are masked. Digit-only UUIDs are masked by
    the card rule. Hexadecimal secrets with no context and IDN e-mail addresses leak by design.
+5. The card rule on runs of digit groups (2026-12-14; the rule is the same in versions 2 and 3).
+   Found through `test_ordinary_log_text_is_unchanged`, which failed on `42 42 42 42 42 42 42 42`
+   (M1 plan, slice 7, "Resumption of 2026-12-14"). The rule reads numbers in a row as one number,
+   with two effects, counted for version 3 on the 8,190 lists of 1 to 12 words drawn from `500`
+   and `42`, one space between words (`test_version_3_on_every_list_of_500_and_42`):
+   - Over-masking: 1,529 of the 8,190 lists are changed (18.7 %). In each, numbers in a row whose
+     digits together are a card by the rule (a first digit from 2 to 6, 13, 15, 16 or 19 digits,
+     the Luhn check) become `[CARD]`: eight `42` become `[CARD]`. A time loses its hour the same
+     way: `42 500 500 42 42 42 12:00:00` becomes `[CARD]:00:00`, the `12` ending the run (with
+     `12:00:00` after each list, 1,555 lists are changed, 26 of them up to the `12`).
+   - Under-masking, a leak: 3,203 of the 8,190 lists hold a card by the documented rule read on
+     every substring (`card_candidates` in the test: a digit from 2 to 6 that no letter or digit
+     precedes, digits with at most one space, dot or dash between them, no letter or digit after,
+     13, 15, 16 or 19 digits, the Luhn check). 1,674 of them come out unchanged, and 36 of the
+     1,529 changed lists still hold one. The expression takes at most 19 digits and ends a match
+     only where no letter or digit follows, its matches do not overlap, and inside a match the
+     run with the most whole groups that is a card takes the mark (the first one if several),
+     then the groups on each side are searched the same way. A card written in groups after
+     other numbers can therefore be missed, wholly or in part
+     (`test_a_grouped_card_after_other_numbers_is_missed_by_version_3`; security review of
+     2026-12-14). A match that starts 4 digits or more before a card of 16 digits cannot hold it
+     whole: `2025 4111 1111 1111 1111` and `500 500 4111 1111 1111 1111` come out unchanged, and
+     `2025 30000 4111 1111 1111 1111` becomes `[CARD] 1111 1111 1111`, the mark on
+     `2025 30000 4111` (13 digits that pass the Luhn check) and 12 of the card's 16 digits
+     visible after it. A match that holds the whole card can still give the mark to a run that
+     starts before the card and stops inside it, if that run has as many groups or more:
+     `204 4111 1111 1111 1111` becomes `[CARD] 1111`, the mark on `204 4111 1111 1111` (15
+     digits, 4 groups like the card). In the two lines masked in part, the digits left visible
+     are no card by the rule: a count of the cards left in the output, like the 36 above, does
+     not see them, and the lists of `500` and `42`, which hold no real card, do not show this
+     leak. A card in one piece is masked wherever it stands, since neither a match nor a run of
+     whole groups can stop inside it; the planted cards of `test_a_planted_secret_never_survives`
+     are all in one piece.
+
+   No line without such a card is changed by the card rule (the same tests). For version 4: mask
+   a card wherever it starts and whatever stands before it, plant cards in groups after other
+   numbers among the tests' secrets, and decide what tells a list of short numbers from a card.
+   Until then the tests' ordinary text leaves out the lines that hold a card by the documented
+   rule (owner's decision, 2026-12-14), and the 8,190 lists keep both counts in view.
 
 ### Redaction version 3 (before M1 slice 6)
 
